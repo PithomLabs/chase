@@ -1,0 +1,181 @@
+// Package providers contains CHASE's ordinary Go provider extensions,
+// constrained worker HTTP protocols, and local reference implementations.
+package providers
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	sdk "github.com/PithomLabs/miniapp-studio/sdk"
+)
+
+const (
+	CapabilityGmailSend = "chase.gmail.send"
+	ServiceHeader       = "X-Chase-Service-Token"
+)
+
+type BoxVerifyRequest struct {
+	TenantID     string `json:"tenant_id"`
+	BoxFileID    string `json:"box_file_id"`
+	BoxVersionID string `json:"box_version_id"`
+}
+
+type BoxVerifyResponse struct {
+	FileID    string `json:"file_id"`
+	VersionID string `json:"version_id"`
+	Name      string `json:"name"`
+	SHA256    string `json:"sha256"`
+	Bytes     int64  `json:"bytes"`
+	Pages     int    `json:"pages"`
+	Verified  bool   `json:"verified"`
+}
+
+type BoxUploadIndexRequest struct {
+	TenantID string `json:"tenant_id"`
+	FolderID string `json:"folder_id"`
+	Name     string `json:"name"`
+	Content  string `json:"content"`
+}
+
+type BoxUploadIndexResponse struct {
+	FileID    string `json:"file_id"`
+	VersionID string `json:"version_id"`
+	Bytes     int64  `json:"bytes"`
+}
+
+type VectorRecord struct {
+	ID           string `json:"id"`
+	ChunkID      string `json:"chunk_id"`
+	Text         string `json:"text"`
+	DocumentID   string `json:"document_id"`
+	BoxFileID    string `json:"box_file_id"`
+	BoxVersionID string `json:"box_version_id"`
+	ContentHash  string `json:"content_hash"`
+	Page         int    `json:"page"`
+	Section      string `json:"section"`
+	ChunkIndex   int    `json:"chunk_index"`
+}
+
+type PineconeUpsertRequest struct {
+	TenantID  string         `json:"tenant_id"`
+	Namespace string         `json:"namespace"`
+	Records   []VectorRecord `json:"records"`
+}
+
+type PineconeUpsertResponse struct {
+	Upserted int `json:"upserted"`
+}
+
+type PineconeQueryRequest struct {
+	TenantID  string `json:"tenant_id"`
+	Namespace string `json:"namespace"`
+	Query     string `json:"query"`
+	TopK      int    `json:"top_k"`
+}
+
+type PineconeCandidate struct {
+	ID           string  `json:"id"`
+	Score        float64 `json:"score"`
+	Text         string  `json:"text"`
+	DocumentID   string  `json:"document_id"`
+	BoxFileID    string  `json:"box_file_id"`
+	BoxVersionID string  `json:"box_version_id"`
+	ContentHash  string  `json:"content_hash"`
+	Page         int     `json:"page"`
+	Section      string  `json:"section"`
+}
+
+type PineconeQueryResponse struct {
+	Candidates []PineconeCandidate `json:"candidates"`
+}
+
+type StripeCheckoutRequest struct {
+	TenantID    string `json:"tenant_id"`
+	ClientEmail string `json:"client_email"`
+	Plan        string `json:"plan"`
+}
+
+type StripeCheckoutResponse struct {
+	SessionID string `json:"session_id"`
+	URL       string `json:"url"`
+}
+
+type ResendRequest struct {
+	TenantID string `json:"tenant_id"`
+	To       string `json:"to"`
+	Subject  string `json:"subject"`
+	Text     string `json:"text"`
+	Kind     string `json:"kind"`
+}
+
+type ResendResponse struct {
+	ProviderID string `json:"provider_id"`
+}
+
+type InferenceRequest struct {
+	TenantID   string   `json:"tenant_id"`
+	Purpose    string   `json:"purpose"`
+	Prompt     string   `json:"prompt"`
+	Evidence   []string `json:"evidence"`
+	InvoiceRef string   `json:"invoice_ref"`
+}
+
+type InferenceResponse struct {
+	Subject     string `json:"subject"`
+	Body        string `json:"body"`
+	Explanation string `json:"explanation"`
+	Limitations string `json:"limitations"`
+}
+
+// GmailSendRequest is the effect payload for an approved Gmail send.
+type GmailSendRequest struct {
+	TenantID      string `json:"tenant_id"`
+	InvoiceID     string `json:"invoice_id"`
+	ApprovalID    string `json:"approval_id"`
+	ProposalID    string `json:"proposal_id"`
+	Recipient     string `json:"recipient"`
+	Subject       string `json:"subject"`
+	Body          string `json:"body"`
+	PayloadDigest string `json:"payload_digest"`
+	MessageID     string `json:"message_id"`
+}
+
+type GmailSendResponse struct {
+	ProviderMessageID string `json:"provider_message_id"`
+	ThreadID          string `json:"thread_id"`
+	Status            string `json:"status"`
+	EffectID          string `json:"effect_id,omitempty"`
+}
+
+// ProviderHTTPError is returned by extension adapters when a provider
+// endpoint responds with a non-2xx status. It is intentionally conservative
+// about application state.
+type ProviderHTTPError struct {
+	Op     string
+	Status int
+	Body   string
+}
+
+func (e *ProviderHTTPError) Error() string {
+	return fmt.Sprintf("provider %s: HTTP %d: %s", e.Op, e.Status, e.Body)
+}
+
+func ClassifyProviderError(err error) sdk.Outcome {
+	if err == nil {
+		return sdk.OutcomeApplied
+	}
+	if pe, ok := err.(*ProviderHTTPError); ok {
+		switch pe.Status {
+		case 400, 401, 403, 404:
+			return sdk.OutcomeNotApplied
+		default:
+			return sdk.OutcomeUnknown
+		}
+	}
+	return sdk.OutcomeUnknown
+}
+
+func defaultHTTPTimeout() time.Duration { return 15 * time.Second }
+
+var _ = context.Background

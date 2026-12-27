@@ -1,0 +1,131 @@
+version: "3"
+
+vars:
+  PG_IMAGE: postgres@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+
+tasks:
+  deps:verify:
+    desc: Verify go.mod identity and downloaded module checksums
+    cmds:
+      - test "$(sed -n 's/^module //p' go.mod)" = "github.com/pithomlabs/chase"
+      - go mod verify
+
+  fmt:
+    desc: Fail if any Go source is not gofmt-clean
+    cmds:
+      - test -z "$(gofmt -l .)"
+
+  vet:
+    desc: Run go vet across the module
+    cmds:
+      - go vet ./...
+
+  build:
+    desc: Build all CHASE commands and packages
+    cmds:
+      - go build ./...
+
+  test:
+    desc: Hermetic unit tests (PostgreSQL-backed tests skip without TEST_CHASE_DATABASE_URL)
+    cmds:
+      - go test ./... -count=1
+
+  test:race:
+    desc: Hermetic race-enabled unit tests
+    cmds:
+      - go test -race ./... -count=1
+
+  test:db:
+    desc: Full test suite against a disposable local PostgreSQL 18 container
+    cmds:
+      - ./scripts/test-db.sh
+
+  test:race:db:
+    desc: Full race-enabled test suite against a disposable local PostgreSQL 18 container
+    cmds:
+      - ./scripts/test-db.sh -race
+
+  acceptance:
+    desc: Golden path + RLS + adversarial + provider tests on disposable PostgreSQL 18
+    cmds:
+      - ./scripts/test-db.sh -v -run 'TestGoldenPath|TestRole2A|TestTenantRLS|TestDashboardBlocked|TestPaymentClaim|TestStripe|TestHostBuild|TestGmailSync|TestWebhook|TestEmbeddedUI'
+
+  corpus:verify:
+    desc: Verify deterministic synthetic evidence corpus metadata
+    cmds:
+      - go run ./cmd/chase-core -verify-corpus
+
+  core:seed:
+    desc: Apply CHASE demo seed through Core (requires local/Neon PostgreSQL config)
+    cmds:
+      - CHASE_DB_MODE=local go run ./cmd/chase-core -seed-demo
+
+  core:run:
+    desc: Run CHASE Core HTTP server
+    cmds:
+      - go run ./cmd/chase-core
+
+  agent:run:
+    desc: Run Role 2a Personal Agent long-poll client
+    cmds:
+      - go run ./cmd/chase-agent
+
+  worker:provider:
+    desc: Run constrained Provider Connector Worker
+    cmds:
+      - go run ./cmd/chase-provider-worker
+
+  worker:provider:live:
+    desc: Run Provider Worker in live mode (requires owner credentials)
+    cmds:
+      - CHASE_PROVIDER_MODE=live go run ./cmd/chase-provider-worker
+
+  worker:notification:
+    desc: Run constrained Notification Worker
+    cmds:
+      - go run ./cmd/chase-notification-worker
+
+  worker:notification:live:
+    desc: Run Notification Worker in live mode (requires owner credentials)
+    cmds:
+      - CHASE_NOTIFICATION_MODE=live go run ./cmd/chase-notification-worker
+
+  worker:inference:
+    desc: Run constrained Inference Worker
+    cmds:
+      - go run ./cmd/chase-inference-worker
+
+  worker:inference:live:
+    desc: Run Inference Worker in live mode (requires owner credentials)
+    cmds:
+      - CHASE_INFERENCE_MODE=live go run ./cmd/chase-inference-worker
+
+  live:preflight:
+    desc: Check owner credentials for live gates (secret values are never printed)
+    cmds:
+      - ./scripts/live-preflight.sh
+
+  evidence:
+    desc: Run and capture local acceptance evidence
+    cmds:
+      - mkdir -p plans/evidence
+      - ./scripts/test-db.sh -v -run 'TestGoldenPath|TestRole2A|TestTenantRLS|TestDashboardBlocked|TestPaymentClaim|TestStripe|TestHostBuild|TestGmailSync|TestWebhook|TestEmbeddedUI' > "plans/evidence/acceptance-$(date -u +%Y%m%dT%H%M%SZ).log" 2>&1
+
+  verify:
+    desc: Static + hermetic test verification
+    deps: [deps:verify]
+    cmds:
+      - task: fmt
+      - task: vet
+      - task: build
+      - task: test
+
+  verify:db:
+    desc: Static + full PostgreSQL 18 and race verification
+    deps: [deps:verify]
+    cmds:
+      - task: fmt
+      - task: vet
+      - task: build
+      - task: test:db
+      - task: test:race:db

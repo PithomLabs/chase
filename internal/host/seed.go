@@ -1,0 +1,142 @@
+package host
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/PithomLabs/miniapp-studio/broker"
+
+	"github.com/pithomlabs/chase/internal/app"
+	"github.com/pithomlabs/chase/internal/evidence"
+	"github.com/pithomlabs/chase/internal/providers"
+	"github.com/pithomlabs/chase/internal/store"
+)
+
+const (
+	DemoTenantID       = "tenant-acme-demo"
+	DemoClientID       = "client-acme"
+	DemoInvoiceID      = "inv-acme-001"
+	DemoOwnerPrincipal = "chase-agent"
+)
+
+// SeedDemo inserts the one pre-provisioned tenant, Acme client, invoice, SOW
+// metadata, four document records, synthetic correspondence, grants, and the
+// broker budget row required by the governed host. It is idempotent.
+func (h *Host) SeedDemo(ctx context.Context) error {
+	tenant := h.Cfg.TenantID
+	owner := h.Cfg.OwnerEmail
+	if tenant == "" {
+		tenant = DemoTenantID
+	}
+	docs := evidence.DemoDocuments()
+	msgs := evidence.DemoMessages()
+	if err := store.InTenantTx(ctx, h.Pool, tenant, func(db store.DB) error {
+		if _, err := db.Exec(ctx, `
+INSERT INTO chase_tenants (id, name, owner_email, box_root_id, pinecone_namespace)
+VALUES ($1,$2,$3,$4,$5)
+ON CONFLICT (id) DO UPDATE SET
+  name = EXCLUDED.name, owner_email = EXCLUDED.owner_email,
+  box_root_id = EXCLUDED.box_root_id, pinecone_namespace = EXCLUDED.pinecone_namespace`,
+			tenant, "Acme Demo Tenant", owner, "box-folder-acme", tenant); err != nil {
+			return fmt.Errorf("seed tenant: %w", err)
+		}
+		if _, err := db.Exec(ctx, `
+INSERT INTO chase_memberships (tenant_id, principal, role) VALUES ($1,$2,'owner')
+ON CONFLICT (tenant_id, principal) DO UPDATE SET role = EXCLUDED.role`, tenant, owner); err != nil {
+			return fmt.Errorf("seed membership: %w", err)
+		}
+		if _, err := db.Exec(ctx, `
+INSERT INTO chase_clients (id, tenant_id, name, contact_email) VALUES ($1,$2,$3,$4)
+ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, contact_email = EXCLUDED.contact_email`,
+			DemoClientID, tenant, "Acme Studio", "billing@acme.test"); err != nil {
+			return fmt.Errorf("seed client: %w", err)
+		}
+		due := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+		if _, err := db.Exec(ctx, `
+INSERT INTO chase_invoices
+(id, tenant_id, client_id, number, amount_minor, currency, due_date, payment_state, collection_state, revision)
+VALUES ($1,$2,$3,'INV-001',600000,'USD',$4,'unpaid','disputed',1)
+ON CONFLICT (id) DO NOTHING`, DemoInvoiceID, tenant, DemoClientID, due); err != nil {
+			return fmt.Errorf("seed invoice: %w", err)
+		}
+		for _, d := range docs {
+			if _, err := db.Exec(ctx, `
+INSERT INTO chase_documents
+(id, tenant_id, client_id, relationship, title, box_folder_id, box_file_id, box_version_id, content_hash, verified, page_count)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,TRUE,$10)
+ON CONFLICT (id) DO UPDATE SET
+  relationship = EXCLUDED.relationship, title = EXCLUDED.title,
+  box_folder_id = EXCLUDED.box_folder_id, box_file_id = EXCLUDED.box_file_id,
+  box_version_id = EXCLUDED.box_version_id, content_hash = EXCLUDED.content_hash,
+  verified = TRUE, page_count = EXCLUDED.page_count`,
+				d.ID, tenant, DemoClientID, d.Relationship, d.Title,
+				d.BoxFolderID, d.BoxFileID, d.BoxVersionID, d.ContentHash(), len(d.Pages)); err != nil {
+				return fmt.Errorf("seed document %s: %w", d.ID, err)
+			}
+		}
+		sow := docs[0]
+		if _, err := db.Exec(ctx, `
+INSERT INTO chase_governing_sows
+(id, tenant_id, client_id, document_id, box_file_id, box_version_id, effective_from, effective_to, active, verified)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,TRUE,TRUE)
+ON CONFLICT (id) DO UPDATE SET
+  document_id = EXCLUDED.document_id, box_file_id = EXCLUDED.box_file_id,
+  box_version_id = EXCLUDED.box_version_id, effective_from = EXCLUDED.effective_from,
+  effective_to = EXCLUDED.effective_to, active = TRUE, verified = TRUE`,
+			"sow-acme-001", tenant, DemoClientID, sow.ID, sow.BoxFileID, sow.BoxVersionID,
+			time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+			time.Date(2026, 12, 31, 23, 59, 59, 0, time.UTC)); err != nil {
+			return fmt.Errorf("seed SOW: %w", err)
+		}
+		for _, m := range msgs {
+			at, perr := time.Parse(time.RFC3339, m.ReceivedAt)
+			if perr != nil {
+				return perr
+			}
+			if _, err := db.Exec(ctx, `
+INSERT INTO chase_gmail_messages
+(tenant_id, id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+ON CONFLICT (tenant_id, id) DO NOTHING`,
+				tenant, m.ID, m.ThreadID, m.From, m.To, m.Subject, m.Snippet, m.Body, at); err != nil {
+				return fmt.Errorf("seed gmail %s: %w", m.ID, err)
+			}
+		}
+		if _, err := db.Exec(ctx, `
+UPDATE chase_gmail_connections SET status = 'connected', updated_at = now()
+WHERE tenant_id = $1`, tenant); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	// API v3 grants for the Owner UI operations.
+	grants := []struct {
+		principal, op, perm string
+	}{
+		{owner, app.OpDashboardGet, app.PermDashboard},
+		{owner, app.OpProposalGet, app.PermDashboard},
+		{owner, app.OpRunRequest, app.PermRunRequest},
+		{owner, app.OpApprovalDecide, app.PermApprovalDecide},
+		{owner, app.OpEscalate, app.PermEscalate},
+		{owner, app.OpGmailSendFlow, app.PermGmailSend},
+		{owner, app.OpGmailSendFlow, app.PermApprovalDecide},
+		{owner, app.OpStripeCheckout, app.PermStripeCheckout},
+		{DemoOwnerPrincipal, app.OpProposalSubmit, app.PermProposalSubmit},
+		{DemoOwnerPrincipal, app.OpGmailSendFlow, "start"},
+		{DemoOwnerPrincipal, app.OpGmailSendFlow, app.PermGmailSend},
+		{DemoOwnerPrincipal, app.OpGmailSendFlow, app.PermApprovalDecide},
+	}
+	for _, g := range grants {
+		if err := h.Grants.Grant(ctx, tenant, g.principal, "op:"+g.op, g.perm); err != nil {
+			return fmt.Errorf("seed grant %s/%s: %w", g.principal, g.op, err)
+		}
+	}
+	if err := broker.SetBudget(ctx, h.Pool, tenant, providers.CapabilityGmailSend, 100000); err != nil {
+		return fmt.Errorf("seed gmail budget: %w", err)
+	}
+	return nil
+}

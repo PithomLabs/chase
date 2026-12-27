@@ -1,0 +1,168 @@
+package app
+
+import (
+	"time"
+
+	"github.com/pithomlabs/chase/internal/domain"
+	"github.com/pithomlabs/chase/internal/providers"
+)
+
+const (
+	AppName = "chase"
+
+	ApprovalSignalName = "chase.send.approval"
+
+	OpDashboardGet     = "chase.dashboard.get"
+	OpProposalGet      = "chase.proposal.get"
+	OpRunRequest       = "chase.agent.run.request"
+	OpProposalSubmit   = "chase.agent.proposal.submit"
+	OpApprovalDecide   = "chase.approval.decide"
+	OpEscalate         = "chase.case.escalate"
+	OpGmailSendFlow    = "chase.gmail.send.flow"
+	OpStripeCheckout   = "chase.stripe.checkout"
+	OpNotificationSend = "chase.notification.approval"
+
+	PermDashboard      = "chase.case.read"
+	PermRunRequest     = "chase.run.request"
+	PermProposalSubmit = "chase.proposal.submit"
+	PermApprovalDecide = "chase.approval.decide"
+	PermEscalate       = "chase.case.escalate"
+	PermGmailSend      = "chase.gmail.send"
+	PermStripeCheckout = "chase.stripe.checkout"
+	PermNotify         = "chase.notification.approval"
+)
+
+type DashboardInput struct {
+	InvoiceID string `json:"invoice_id"`
+}
+
+type ProposalInput struct {
+	InvoiceID string `json:"invoice_id"`
+}
+
+type RunRequestInput struct {
+	InvoiceID string `json:"invoice_id"`
+}
+
+type RunRequestOutput struct {
+	RunID  string `json:"run_id"`
+	Status string `json:"status"`
+}
+
+type ProposalSubmitInput struct {
+	RunID    string               `json:"run_id"`
+	Proposal domain.AgentProposal `json:"proposal"`
+}
+
+type ProposalSubmitOutput struct {
+	ProposalID      string         `json:"proposal_id"`
+	ApprovalID      string         `json:"approval_id"`
+	PayloadDigest   string         `json:"payload_digest"`
+	ShortDigest     string         `json:"short_digest"`
+	ExecRef         string         `json:"exec_ref,omitempty"`
+	AlreadyRecorded bool           `json:"-"`
+	SendInput       GmailSendInput `json:"-"`
+}
+
+type ApprovalDecision struct {
+	Decision      string `json:"decision"` // approve | reject
+	Owner         string `json:"owner"`
+	PayloadDigest string `json:"payload_digest"`
+	Reason        string `json:"reason,omitempty"`
+}
+
+type ApprovalView struct {
+	ApprovalID    string `json:"approval_id"`
+	InvoiceID     string `json:"invoice_id"`
+	InvoiceNumber string `json:"invoice_number"`
+	Recipient     string `json:"recipient"`
+	Subject       string `json:"subject"`
+	Body          string `json:"body"`
+	PayloadDigest string `json:"payload_digest"`
+	ExpiresAt     string `json:"expires_at"`
+}
+
+type ApprovalDecisionInput struct {
+	InvoiceID     string `json:"invoice_id"`
+	ApprovalID    string `json:"approval_id"`
+	Decision      string `json:"decision"` // approve | reject | escalate
+	Reason        string `json:"reason,omitempty"`
+	PayloadDigest string `json:"payload_digest,omitempty"`
+}
+
+type ApprovalDecisionOutput struct {
+	ApprovalID string `json:"approval_id"`
+	Status     string `json:"status"`
+}
+
+type EscalationInput struct {
+	InvoiceID string `json:"invoice_id"`
+	Reason    string `json:"reason"`
+}
+
+type EscalationOutput struct {
+	InvoiceID       string `json:"invoice_id"`
+	CollectionState string `json:"collection_state"`
+	PauseReason     string `json:"pause_reason"`
+}
+
+type GmailSendInput struct {
+	TenantID      string `json:"tenant_id"`
+	InvoiceID     string `json:"invoice_id"`
+	ProposalID    string `json:"proposal_id"`
+	ApprovalID    string `json:"approval_id"`
+	ActionID      string `json:"action_id"`
+	Recipient     string `json:"recipient"`
+	Subject       string `json:"subject"`
+	Body          string `json:"body"`
+	PayloadDigest string `json:"payload_digest"`
+	MessageID     string `json:"message_id"`
+}
+
+type GmailSendOutput struct {
+	Status            string `json:"status"`
+	ProviderMessageID string `json:"provider_message_id,omitempty"`
+	ThreadID          string `json:"thread_id,omitempty"`
+	ActionID          string `json:"action_id,omitempty"`
+	EffectID          string `json:"effect_id,omitempty"`
+}
+
+type StripeCheckoutOutput struct {
+	SessionID string `json:"session_id"`
+	URL       string `json:"url"`
+}
+
+type NotificationInput struct {
+	InvoiceID string `json:"invoice_id"`
+}
+
+type AgentContextOutput struct {
+	RunID    string                   `json:"run_id"`
+	Invoice  domain.Invoice           `json:"invoice"`
+	Client   domain.Client            `json:"client"`
+	Messages []providers.GmailMessage `json:"messages"`
+}
+
+type EvidenceSearchInput struct {
+	RunID string `json:"run_id"`
+	Query string `json:"query"`
+}
+
+type EvidenceSearchOutput struct {
+	Candidates []domain.EvidenceRef `json:"candidates"`
+}
+
+type AgentDraftInput struct {
+	Query        string               `json:"query"`
+	EvidenceRefs []domain.EvidenceRef `json:"evidence_refs"`
+}
+
+type AgentProposalResponse struct {
+	Accepted      bool   `json:"accepted"`
+	ProposalID    string `json:"proposal_id,omitempty"`
+	ApprovalID    string `json:"approval_id,omitempty"`
+	PayloadDigest string `json:"payload_digest,omitempty"`
+	Status        string `json:"status"`
+}
+
+type NowFunc func() time.Time

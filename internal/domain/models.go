@@ -1,0 +1,292 @@
+// Package domain contains CHASE's business vocabulary and pure rules.
+// It deliberately has no database, HTTP, or provider dependencies.
+package domain
+
+import "time"
+
+const (
+	// Payment states. A correspondence claim alone never changes these.
+	PaymentUnpaid = "unpaid"
+	PaymentPaid   = "paid"
+
+	// Collection states for the January 1 demo.
+	CollectionDisputed = "disputed"
+	CollectionPaused   = "paused"
+
+	// Agent run states. Core owns every transition.
+	RunQueued    = "queued"
+	RunClaimed   = "claimed"
+	RunRunning   = "running"
+	RunCompleted = "completed"
+	RunFailed    = "failed"
+
+	// Actual step events exposed to the UI.
+	StepGmailRetrieving   = "gmail.retrieving"
+	StepEvidenceSearching = "evidence.searching"
+	StepEvidenceVerifying = "evidence.verifying"
+	StepProposalDrafting  = "proposal.drafting"
+
+	// Proposal/approval/action states.
+	ProposalPending   = "pending"
+	ProposalApproved  = "approved"
+	ProposalRejected  = "rejected"
+	ProposalEscalated = "escalated"
+
+	ApprovalPending  = "pending"
+	ApprovalApproved = "approved"
+	ApprovalRejected = "rejected"
+	ApprovalExpired  = "expired"
+	ApprovalConsumed = "consumed"
+
+	ActionPending = "pending"
+	ActionApplied = "applied"
+	ActionUnknown = "unknown"
+	ActionFailed  = "failed"
+)
+
+// Document relationship kinds.
+const (
+	DocGoverningSOW       = "governing_sow"
+	DocRateCard           = "rate_card"
+	DocInvoice            = "invoice"
+	DocDeliveryAcceptance = "delivery_acceptance"
+)
+
+// Blocked reasons (the UI's six explicit reasons).
+const (
+	BlockedGmailExpired           = "gmail_expired"
+	BlockedBoxUnverifiable        = "box_unverifiable"
+	BlockedPineconeNoCandidate    = "pinecone_no_candidate"
+	BlockedGoverningSOWAmbiguous  = "governing_sow_ambiguous"
+	BlockedApprovalPayloadChanged = "approval_payload_changed"
+	BlockedGmailOutcomeUnknown    = "gmail_outcome_unknown"
+)
+
+// BlockedMessage returns the required user-facing message for a blocked reason.
+func BlockedMessage(reason string) string {
+	switch reason {
+	case BlockedGmailExpired:
+		return "Gmail authorization expired — reconnect the mailbox."
+	case BlockedBoxUnverifiable:
+		return "Box document unverifiable — source/version cross-check failed."
+	case BlockedPineconeNoCandidate:
+		return "No matching evidence found — Owner review required."
+	case BlockedGoverningSOWAmbiguous:
+		return "Governing SOW ambiguous — no response can be authorized."
+	case BlockedApprovalPayloadChanged:
+		return "Approved message changed — previous approval is invalid."
+	case BlockedGmailOutcomeUnknown:
+		return "Gmail send outcome UNKNOWN — do not retry automatically."
+	default:
+		return "Blocked — Owner review required."
+	}
+}
+
+type Tenant struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	OwnerEmail string `json:"owner_email"`
+	BoxRootID  string `json:"box_root_id"`
+	PineconeNS string `json:"pinecone_namespace"`
+}
+
+type Client struct {
+	ID           string `json:"id"`
+	TenantID     string `json:"tenant_id"`
+	Name         string `json:"name"`
+	ContactEmail string `json:"contact_email"`
+}
+
+type Invoice struct {
+	ID              string    `json:"id"`
+	TenantID        string    `json:"tenant_id"`
+	ClientID        string    `json:"client_id"`
+	Number          string    `json:"number"`
+	AmountMinor     int64     `json:"amount_minor"`
+	Currency        string    `json:"currency"`
+	DueDate         time.Time `json:"due_date"`
+	PaymentState    string    `json:"payment_state"`
+	CollectionState string    `json:"collection_state"`
+	PauseReason     string    `json:"pause_reason,omitempty"`
+	Revision        int64     `json:"revision"`
+}
+
+type Document struct {
+	ID           string `json:"id"`
+	TenantID     string `json:"tenant_id"`
+	ClientID     string `json:"client_id"`
+	Relationship string `json:"relationship"`
+	BoxFolderID  string `json:"box_folder_id"`
+	BoxFileID    string `json:"box_file_id"`
+	BoxVersionID string `json:"box_version_id"`
+	ContentHash  string `json:"content_hash"`
+	Verified     bool   `json:"verified"`
+	PageCount    int    `json:"page_count"`
+}
+
+type GoverningSOW struct {
+	ID            string    `json:"id"`
+	TenantID      string    `json:"tenant_id"`
+	ClientID      string    `json:"client_id"`
+	DocumentID    string    `json:"document_id"`
+	BoxFileID     string    `json:"box_file_id"`
+	BoxVersionID  string    `json:"box_version_id"`
+	EffectiveFrom time.Time `json:"effective_from"`
+	EffectiveTo   time.Time `json:"effective_to"`
+	Active        bool      `json:"active"`
+	Verified      bool      `json:"verified"`
+}
+
+type EvidenceRef struct {
+	ID           string `json:"id"`
+	TenantID     string `json:"tenant_id"`
+	DocumentID   string `json:"document_id"`
+	BoxFileID    string `json:"box_file_id"`
+	BoxVersionID string `json:"box_version_id"`
+	ContentHash  string `json:"content_hash"`
+	Page         int    `json:"page"`
+	Section      string `json:"section"`
+	Passage      string `json:"passage"`
+	Verified     bool   `json:"verified"`
+	Reason       string `json:"reason"`
+}
+
+type GmailConnection struct {
+	TenantID     string    `json:"tenant_id"`
+	OwnerEmail   string    `json:"owner_email"`
+	Status       string    `json:"status"`
+	KeyVersion   string    `json:"key_version"`
+	TokenVersion int       `json:"token_version"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type GmailMessageRef struct {
+	ID         string    `json:"id"`
+	ThreadID   string    `json:"thread_id"`
+	From       string    `json:"from"`
+	To         string    `json:"to"`
+	Subject    string    `json:"subject"`
+	Snippet    string    `json:"snippet"`
+	ReceivedAt time.Time `json:"received_at"`
+}
+
+type AgentRun struct {
+	ID         string    `json:"id"`
+	TenantID   string    `json:"tenant_id"`
+	InvoiceID  string    `json:"invoice_id"`
+	Status     string    `json:"status"`
+	ClaimedBy  string    `json:"claimed_by"`
+	LeaseUntil time.Time `json:"lease_until"`
+	ErrorCode  string    `json:"error_code,omitempty"`
+	Revision   int64     `json:"revision"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+type AgentRunEvent struct {
+	RunID     string    `json:"run_id"`
+	Seq       int       `json:"seq"`
+	Step      string    `json:"step"`
+	Status    string    `json:"status"`
+	Detail    string    `json:"detail"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type Proposal struct {
+	ID           string        `json:"id"`
+	TenantID     string        `json:"tenant_id"`
+	RunID        string        `json:"run_id"`
+	InvoiceID    string        `json:"invoice_id"`
+	BaseRevision int64         `json:"base_revision"`
+	ClientEmail  string        `json:"client_email"`
+	Subject      string        `json:"subject"`
+	Body         string        `json:"body"`
+	Action       string        `json:"action"`
+	Facts        []DisputeFact `json:"facts"`
+	EvidenceRefs []EvidenceRef `json:"evidence_refs"`
+	Explanation  string        `json:"explanation"`
+	Limitations  string        `json:"limitations"`
+	Digest       string        `json:"digest"`
+	Status       string        `json:"status"`
+	CreatedAt    time.Time     `json:"created_at"`
+}
+
+type DisputeFact struct {
+	Fact          string `json:"fact"`
+	SourceMessage string `json:"source_message"`
+	SourceThread  string `json:"source_thread"`
+}
+
+// AgentProposal is the only proposal shape Role 2a may return. It carries
+// no tenant authority, credentials, arbitrary endpoints, or executable tools.
+type AgentProposal struct {
+	RunRef       string        `json:"run_ref"`
+	InvoiceRef   string        `json:"invoice_ref"`
+	BaseRevision int64         `json:"base_revision"`
+	DisputeFacts []DisputeFact `json:"dispute_facts"`
+	EvidenceRefs []EvidenceRef `json:"evidence_refs"`
+	Subject      string        `json:"draft_subject"`
+	Body         string        `json:"draft_body"`
+	Action       string        `json:"proposed_action"`
+	Explanation  string        `json:"explanation"`
+	Limitations  string        `json:"limitations"`
+}
+
+type ApprovalPayload struct {
+	TenantID        string `json:"tenant_id"`
+	Owner           string `json:"owner"`
+	Action          string `json:"action"`
+	Recipient       string `json:"recipient"`
+	Subject         string `json:"subject"`
+	Body            string `json:"body"`
+	InvoiceID       string `json:"invoice_id"`
+	InvoiceNumber   string `json:"invoice_number"`
+	InvoiceRevision int64  `json:"invoice_revision"`
+}
+
+type Approval struct {
+	ID              string     `json:"id"`
+	TenantID        string     `json:"tenant_id"`
+	ProposalID      string     `json:"proposal_id"`
+	Owner           string     `json:"owner"`
+	Action          string     `json:"action"`
+	Recipient       string     `json:"recipient"`
+	Subject         string     `json:"subject"`
+	BodyDigest      string     `json:"body_digest"`
+	PayloadDigest   string     `json:"payload_digest"`
+	FlowExecRef     string     `json:"flow_exec_ref,omitempty"`
+	InvoiceRevision int64      `json:"invoice_revision"`
+	Status          string     `json:"status"`
+	ExpiresAt       time.Time  `json:"expires_at"`
+	ConsumedAt      *time.Time `json:"consumed_at"`
+	CreatedAt       time.Time  `json:"created_at"`
+}
+
+type ExternalAction struct {
+	ID          string    `json:"id"`
+	TenantID    string    `json:"tenant_id"`
+	ApprovalID  string    `json:"approval_id"`
+	EffectID    string    `json:"effect_id"`
+	Provider    string    `json:"provider"`
+	Status      string    `json:"status"`
+	ProviderRef string    `json:"provider_ref"`
+	ThreadID    string    `json:"thread_id"`
+	Evidence    string    `json:"evidence"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type DashboardState struct {
+	Tenant          Tenant            `json:"tenant"`
+	Client          Client            `json:"client"`
+	Invoice         Invoice           `json:"invoice"`
+	Run             *AgentRun         `json:"run,omitempty"`
+	Events          []AgentRunEvent   `json:"events,omitempty"`
+	Proposal        *Proposal         `json:"proposal,omitempty"`
+	Approval        *Approval         `json:"approval,omitempty"`
+	Action          *ExternalAction   `json:"action,omitempty"`
+	GmailConnection GmailConnection   `json:"gmail_connection"`
+	DisputeMessages []GmailMessageRef `json:"dispute_messages,omitempty"`
+	BlockedReason   string            `json:"blocked_reason,omitempty"`
+	BlockedMessage  string            `json:"blocked_message,omitempty"`
+	UIState         string            `json:"ui_state"`
+}

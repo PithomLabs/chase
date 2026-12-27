@@ -1,0 +1,48 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/pithomlabs/chase/internal/evidence"
+	"github.com/pithomlabs/chase/internal/host"
+)
+
+func main() {
+	cfg := host.LoadConfig()
+	seed := flag.Bool("seed-demo", false, "seed the single Acme demo tenant and return")
+	verifyCorpus := flag.Bool("verify-corpus", false, "verify deterministic demo corpus metadata and return")
+	flag.Parse()
+	if *verifyCorpus {
+		docs := evidence.DemoDocuments()
+		for _, d := range docs {
+			fmt.Printf("%s\t%s\t%s\t%s\tpages=%d\n", d.ID, d.BoxFileID, d.BoxVersionID, d.ContentHash(), len(d.Pages))
+		}
+		fmt.Printf("corpus documents=%d messages=%d\n", len(docs), len(evidence.DemoMessages()))
+		return
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	h, err := host.Build(ctx, cfg)
+	if err != nil {
+		log.Fatalf("chase-core: %v", err)
+	}
+	defer h.Close()
+	if *seed {
+		if err := h.SeedDemo(ctx); err != nil {
+			log.Fatalf("chase-core seed: %v", err)
+		}
+		fmt.Println("seeded demo tenant", h.Cfg.TenantID)
+		return
+	}
+	log.Printf("chase-core listening on %s (tenant=%s)", h.Cfg.HTTPAddr, h.Cfg.TenantID)
+	if err := h.Run(ctx); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("chase-core: %v", err)
+	}
+}

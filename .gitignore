@@ -1,0 +1,7 @@
+/chase-core
+/chase-agent
+/chase-provider-worker
+/chase-notification-worker
+/chase-inference-worker
+*.test
+.plans-tmp/
