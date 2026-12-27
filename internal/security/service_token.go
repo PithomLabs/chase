@@ -33,6 +33,7 @@ var (
 	ErrCoreTokenExpired      = errors.New("security: Core token expired")
 	ErrCoreTokenAudience     = errors.New("security: Core token audience mismatch")
 	ErrCoreTokenOperation    = errors.New("security: Core token operation not permitted")
+	ErrCoreTokenReplay       = errors.New("security: Core token replay rejected")
 	ErrComponentTokenInvalid = errors.New("security: component token invalid")
 	ErrComponentTokenExpired = errors.New("security: component token expired")
 )

@@ -158,6 +158,7 @@ type GmailSendResponse struct {
 	ThreadID          string `json:"thread_id"`
 	Status            string `json:"status"`
 	EffectID          string `json:"effect_id,omitempty"`
+	Reconciled        bool   `json:"reconciled,omitempty"`
 }
 
 // ProviderHTTPError is returned by extension adapters when a provider

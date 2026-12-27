@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"strings"
 	"time"
@@ -99,11 +100,55 @@ func (h *Host) SyncGmail(ctx context.Context, tenantID string) (int, error) {
 		return 0, err
 	}
 	if err := store.InTenantTx(ctx, h.Pool, tenantID, func(db store.DB) error {
+		candidates, err := store.ListCaseCandidates(ctx, db, tenantID)
+		if err != nil {
+			return err
+		}
+		threads := map[string][]providers.GmailMessage{}
 		for _, m := range msgs {
-			if err := store.InsertGmailMessage(ctx, db, tenantID, store.GmailMessageFull{
+			threadID := strings.TrimSpace(m.ThreadID)
+			if threadID == "" {
+				threadID = m.ID
+			}
+			threads[threadID] = append(threads[threadID], m)
+		}
+		bindings := map[string]*store.GmailThreadBinding{}
+		for threadID, threadMsgs := range threads {
+			b, berr := store.GetGmailThreadBinding(ctx, db, tenantID, threadID)
+			if berr != nil {
+				return berr
+			}
+			if b == nil {
+				if cand, ok := h.matchCaseThread(threadMsgs, candidates); ok {
+					now := time.Now().UTC()
+					b = &store.GmailThreadBinding{
+						TenantID: tenantID, ThreadID: threadID,
+						ClientID: cand.ClientID, InvoiceID: cand.InvoiceID,
+						BindingSource: "config", ConfirmedAt: &now,
+					}
+					if err := store.BindGmailThread(ctx, db, *b); err != nil {
+						return err
+					}
+				}
+			}
+			if b != nil {
+				bindings[threadID] = b
+			}
+		}
+		for _, m := range msgs {
+			threadID := strings.TrimSpace(m.ThreadID)
+			if threadID == "" {
+				threadID = m.ID
+			}
+			full := store.GmailMessageFull{
 				GmailMessageRef: domainGmailRef(m),
 				BodyText:        m.Body,
-			}); err != nil {
+			}
+			if b := bindings[threadID]; b != nil {
+				full.ClientID = b.ClientID
+				full.InvoiceID = b.InvoiceID
+			}
+			if err := store.InsertGmailMessage(ctx, db, tenantID, full); err != nil {
 				return err
 			}
 		}
@@ -114,12 +159,128 @@ func (h *Host) SyncGmail(ctx context.Context, tenantID string) (int, error) {
 	return len(msgs), nil
 }
 
+func (h *Host) clientSenderEmails() []string {
+	var out []string
+	for _, part := range strings.Split(h.Cfg.ClientSenderEmails, ",") {
+		if e := strings.ToLower(strings.TrimSpace(part)); e != "" {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func messageParticipants(m providers.GmailMessage) []string {
+	var out []string
+	for _, raw := range []string{m.From, m.To} {
+		addrs, err := mail.ParseAddressList(raw)
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if e := strings.ToLower(strings.TrimSpace(a.Address)); e != "" {
+				out = append(out, e)
+			}
+		}
+	}
+	return out
+}
+
+func (h *Host) matchCaseThread(msgs []providers.GmailMessage, candidates []store.CaseCandidate) (store.CaseCandidate, bool) {
+	if len(msgs) == 0 || len(candidates) == 0 {
+		return store.CaseCandidate{}, false
+	}
+	participants := map[string]bool{}
+	var text strings.Builder
+	for _, m := range msgs {
+		for _, p := range messageParticipants(m) {
+			participants[p] = true
+		}
+		text.WriteString(strings.ToLower(m.Subject + " " + m.Snippet + " " + m.Body + " "))
+	}
+	body := text.String()
+	extra := map[string]bool{}
+	for _, e := range h.clientSenderEmails() {
+		extra[e] = true
+	}
+	var matches []store.CaseCandidate
+	for _, c := range candidates {
+		senderAllowed := extra[strings.ToLower(c.ContactEmail)] || participants[strings.ToLower(c.ContactEmail)]
+		if !senderAllowed {
+			// configured extra sender email still requires an independent
+			// invoice/client signal below.
+			anyExtra := false
+			for e := range extra {
+				if participants[e] {
+					anyExtra = true
+					break
+				}
+			}
+			if !anyExtra {
+				continue
+			}
+		}
+		signals := 0
+		if strings.Contains(body, strings.ToLower(c.InvoiceNumber)) {
+			signals++
+		}
+		if strings.Contains(body, strings.ToLower(c.ClientName)) {
+			signals++
+		}
+		if strings.Contains(body, "invoice") {
+			signals++
+		}
+		if signals == 0 {
+			continue
+		}
+		matches = append(matches, c)
+	}
+	if len(matches) != 1 {
+		return store.CaseCandidate{}, false
+	}
+	return matches[0], true
+}
+
 // domainGmailRef keeps the provider type conversion in one place.
 func domainGmailRef(m providers.GmailMessage) (ref domain.GmailMessageRef) {
 	ref.ID, ref.ThreadID = m.ID, m.ThreadID
 	ref.From, ref.To, ref.Subject = m.From, m.To, m.Subject
 	ref.Snippet, ref.ReceivedAt = m.Snippet, m.ReceivedAt
 	return ref
+}
+
+// recordGmailNotApplied persists a definite not-applied Gmail rejection
+// (4xx) without marking the send UNKNOWN. The approval remains consumed; a
+// fresh review/approval is required to try again, and nothing is resent
+// automatically.
+func (h *Host) recordGmailNotApplied(ctx context.Context, req providers.GmailSendRequest, detail string) {
+	if len(detail) > 500 {
+		detail = detail[:500]
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = store.InTenantTx(cleanupCtx, h.Pool, req.TenantID, func(db store.DB) error {
+		actionID := "act_" + req.ProposalID
+		n, err := db.Exec(cleanupCtx, `UPDATE chase_external_actions
+SET status = 'failed', evidence = $1, updated_at = now()
+WHERE tenant_id = $2 AND id = $3 AND status = 'pending'`, detail, req.TenantID, actionID)
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return fmt.Errorf("not-applied Gmail action row not found")
+		}
+		var runID string
+		if err := db.QueryRow(cleanupCtx, `SELECT run_id FROM chase_proposals
+WHERE tenant_id = $1 AND id = $2`, req.TenantID, req.ProposalID).Scan(&runID); err != nil {
+			return err
+		}
+		if err := store.AddRunEvent(cleanupCtx, db, req.TenantID, runID,
+			domain.StepGmailSend, "blocked", detail); err != nil {
+			return err
+		}
+		return store.AddAudit(cleanupCtx, db, req.TenantID, "chase-core",
+			"gmail.not_applied", actionID, map[string]any{"detail": detail})
+	})
 }
 
 // recordGmailUnknown persists the ambiguous-send business state and evidence.
@@ -135,7 +296,7 @@ func (h *Host) recordGmailUnknown(ctx context.Context, req providers.GmailSendRe
 		actionID := "act_" + req.ProposalID
 		n, err := db.Exec(cleanupCtx, `UPDATE chase_external_actions
 SET status = 'unknown', evidence = $1, updated_at = now()
-WHERE tenant_id = $2 AND id = $3`, detail, req.TenantID, actionID)
+WHERE tenant_id = $2 AND id = $3 AND status IN ('pending','unknown')`, detail, req.TenantID, actionID)
 		if err != nil {
 			return err
 		}

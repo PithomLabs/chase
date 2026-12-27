@@ -90,14 +90,23 @@ func (h *Host) registerRoutes() {
 	mux.HandleFunc("POST /api/escalate", h.handleEscalate)
 	mux.HandleFunc("POST /api/stripe/checkout", h.handleStripeCheckout)
 	mux.HandleFunc("POST /api/gmail/sync", h.handleGmailSync)
+	mux.HandleFunc("POST /api/gmail/bind-thread", h.handleGmailBindThread)
 	mux.HandleFunc("POST /internal/agent/poll", h.handleAgentPoll)
 	mux.HandleFunc("POST /internal/agent/context", h.handleAgentContext)
 	mux.HandleFunc("POST /internal/agent/evidence/search", h.handleAgentEvidenceSearch)
 	mux.HandleFunc("POST /internal/agent/draft", h.handleAgentDraft)
 	mux.HandleFunc("POST /internal/agent/proposal", h.handleAgentProposal)
+	mux.HandleFunc("POST /internal/service-token/consume", h.handleServiceTokenConsume)
 	mux.HandleFunc("POST /webhooks/stripe", h.handleStripeWebhook)
 	mux.HandleFunc("POST /webhooks/resend", h.handleResendWebhook)
 	h.registerAuthRoutes(mux)
+}
+
+func randomHexOrTime() string {
+	if s, err := randomSecretHex(16); err == nil {
+		return s
+	}
+	return fmt.Sprintf("time-%d", time.Now().UnixNano())
 }
 
 func (h *Host) session(r *http.Request) (webauth.Session, error) {
@@ -154,10 +163,17 @@ func (h *Host) sessionOwner(r *http.Request) (webauth.Session, error) {
 	return sess, nil
 }
 
+func ownerErrorStatus(err error) int {
+	if errors.Is(err, webauth.ErrInvalidSession) {
+		return http.StatusUnauthorized
+	}
+	return http.StatusForbidden
+}
+
 func (h *Host) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	sess, err := h.sessionOwner(r)
 	if err != nil {
-		writeErr(w, http.StatusForbidden, err)
+		writeErr(w, ownerErrorStatus(err), err)
 		return
 	}
 	state, err := execa.InvokeQuery(r.Context(), h.Exec, h.Bundle.DashboardOp,
@@ -173,7 +189,7 @@ func (h *Host) handleDashboard(w http.ResponseWriter, r *http.Request) {
 func (h *Host) handleRunAgent(w http.ResponseWriter, r *http.Request) {
 	sess, err := h.sessionOwner(r)
 	if err != nil {
-		writeErr(w, http.StatusForbidden, err)
+		writeErr(w, ownerErrorStatus(err), err)
 		return
 	}
 	if !h.checkCSRF(r, sess) {
@@ -198,7 +214,7 @@ func (h *Host) handleDecision(decision string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		sess, err := h.sessionOwner(r)
 		if err != nil {
-			writeErr(w, http.StatusForbidden, err)
+			writeErr(w, ownerErrorStatus(err), err)
 			return
 		}
 		if !h.checkCSRF(r, sess) {
@@ -224,7 +240,7 @@ func (h *Host) handleDecision(decision string) http.HandlerFunc {
 func (h *Host) handleEscalate(w http.ResponseWriter, r *http.Request) {
 	sess, err := h.sessionOwner(r)
 	if err != nil {
-		writeErr(w, http.StatusForbidden, err)
+		writeErr(w, ownerErrorStatus(err), err)
 		return
 	}
 	if !h.checkCSRF(r, sess) {
@@ -248,15 +264,49 @@ func (h *Host) handleEscalate(w http.ResponseWriter, r *http.Request) {
 func (h *Host) handleGmailSync(w http.ResponseWriter, r *http.Request) {
 	sess, err := h.sessionOwner(r)
 	if err != nil {
-		writeErr(w, http.StatusForbidden, err)
+		writeErr(w, ownerErrorStatus(err), err)
 		return
 	}
 	if !h.checkCSRF(r, sess) {
 		writeErr(w, http.StatusForbidden, fmt.Errorf("CSRF/origin validation failed"))
 		return
 	}
+	in := app.GmailSyncInput{SyncID: randomHexOrTime()}
+	if r.ContentLength != 0 {
+		if err := decodeJSON(r, &in); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if strings.TrimSpace(in.SyncID) == "" {
+			in.SyncID = randomHexOrTime()
+		}
+	}
 	out, err := execa.InvokeCommand(r.Context(), h.Exec, h.Bundle.GmailSyncOp,
-		sess.Tenant, sess.Principal, app.GmailSyncInput{})
+		sess.Tenant, sess.Principal, in)
+	if err != nil {
+		writeErr(w, statusForError(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Host) handleGmailBindThread(w http.ResponseWriter, r *http.Request) {
+	sess, err := h.sessionOwner(r)
+	if err != nil {
+		writeErr(w, ownerErrorStatus(err), err)
+		return
+	}
+	if !h.checkCSRF(r, sess) {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("CSRF/origin validation failed"))
+		return
+	}
+	var in app.GmailBindThreadInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	out, err := execa.InvokeCommand(r.Context(), h.Exec, h.Bundle.GmailBindThreadOp,
+		sess.Tenant, sess.Principal, in)
 	if err != nil {
 		writeErr(w, statusForError(err), err)
 		return
@@ -267,7 +317,7 @@ func (h *Host) handleGmailSync(w http.ResponseWriter, r *http.Request) {
 func (h *Host) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 	sess, err := h.sessionOwner(r)
 	if err != nil {
-		writeErr(w, http.StatusForbidden, err)
+		writeErr(w, ownerErrorStatus(err), err)
 		return
 	}
 	if !h.checkCSRF(r, sess) {
@@ -278,6 +328,9 @@ func (h *Host) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(r, &in); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
+	}
+	if strings.TrimSpace(in.CheckoutID) == "" {
+		in.CheckoutID = randomHexOrTime()
 	}
 	out, err := execa.InvokeCommand(r.Context(), h.Exec, h.Bundle.StripeCheckoutOp,
 		sess.Tenant, sess.Principal, in)
@@ -373,7 +426,55 @@ func (h *Host) runClaims(r *http.Request, operation string) (security.CoreTokenC
 	if raw == "" {
 		return security.CoreTokenClaims{}, fmt.Errorf("run bearer token required")
 	}
-	return h.CoreVerifier.Verify(r.Context(), raw, security.AudienceAgentRun, operation)
+	claims, err := h.CoreVerifier.Verify(r.Context(), raw, security.AudienceAgentRun, operation)
+	if err != nil {
+		return security.CoreTokenClaims{}, err
+	}
+	fresh, err := store.ConsumeCoreTokenNonce(r.Context(), h.Pool, claims.Tenant, claims.TokenID,
+		claims.Audience, operation, time.Unix(claims.ExpiresAt, 0))
+	if err != nil {
+		return security.CoreTokenClaims{}, err
+	}
+	if !fresh {
+		return security.CoreTokenClaims{}, security.ErrCoreTokenReplay
+	}
+	return claims, nil
+}
+
+func (h *Host) handleServiceTokenConsume(w http.ResponseWriter, r *http.Request) {
+	if h.CoreVerifier == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("Core token verifier unavailable"))
+		return
+	}
+	var in struct {
+		Audience  string `json:"audience"`
+		Operation string `json:"operation"`
+	}
+	if err := decodeJSON(r, &in); err != nil || in.Audience == "" || in.Operation == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("audience and operation required"))
+		return
+	}
+	raw := bearer(r)
+	if raw == "" {
+		writeErr(w, http.StatusUnauthorized, fmt.Errorf("service token required"))
+		return
+	}
+	claims, err := h.CoreVerifier.Verify(r.Context(), raw, in.Audience, in.Operation)
+	if err != nil {
+		writeErr(w, statusForError(err), err)
+		return
+	}
+	fresh, err := store.ConsumeCoreTokenNonce(r.Context(), h.Pool, claims.Tenant, claims.TokenID,
+		claims.Audience, in.Operation, time.Unix(claims.ExpiresAt, 0))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !fresh {
+		writeErr(w, http.StatusUnauthorized, security.ErrCoreTokenReplay)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"consumed": true, "audience": in.Audience, "operation": in.Operation})
 }
 
 func (h *Host) handleAgentContext(w http.ResponseWriter, r *http.Request) {
@@ -449,8 +550,8 @@ func (h *Host) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if len(in.EvidenceRefs) == 0 {
-		writeErr(w, http.StatusUnprocessableEntity, fmt.Errorf("verified evidence_refs required before drafting"))
+	if len(in.EvidenceIDs) == 0 {
+		writeErr(w, http.StatusUnprocessableEntity, fmt.Errorf("verified evidence_ids required before drafting"))
 		return
 	}
 	var out providers.InferenceResponse
@@ -467,14 +568,11 @@ func (h *Host) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		docs, err := store.ListDocuments(r.Context(), db, claims.Tenant, inv.ClientID)
+		refs, err := h.Service.ResolveEvidenceForRun(r.Context(), db, claims.Tenant, claims.RunID, in.EvidenceIDs)
 		if err != nil {
 			return err
 		}
-		if err := domain.ValidateEvidence(claims.Tenant, in.EvidenceRefs, store.DocumentMap(docs)); err != nil {
-			return err
-		}
-		msgs, err := store.ListGmailMessages(r.Context(), db, claims.Tenant, 15)
+		msgs, err := store.ListGmailMessagesForCase(r.Context(), db, claims.Tenant, client.ID, inv.ID, 15)
 		if err != nil {
 			return err
 		}
@@ -492,8 +590,8 @@ func (h *Host) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(&prompt, "- [%s] %s | %s | %s\n", m.ID, m.From, m.Subject, truncateForPrompt(m.Snippet, 400))
 		}
 		prompt.WriteString("Verified evidence passages:\n")
-		passages := make([]string, 0, len(in.EvidenceRefs))
-		for _, ev := range in.EvidenceRefs {
+		passages := make([]string, 0, len(refs))
+		for _, ev := range refs {
 			passages = append(passages, ev.Passage)
 			fmt.Fprintf(&prompt, "- Box %s@%s page %d: %s\n", ev.BoxFileID, ev.BoxVersionID, ev.Page, truncateForPrompt(ev.Passage, 1200))
 		}
@@ -757,11 +855,13 @@ func statusForError(err error) int {
 	case errors.Is(err, domain.ErrApprovalPayloadChanged), errors.Is(err, domain.ErrApprovalExpired), errors.Is(err, domain.ErrApprovalConsumed):
 		return http.StatusConflict
 	case errors.Is(err, domain.ErrInvalidProposal), errors.Is(err, domain.ErrInvalidApprovalPayload),
-		errors.Is(err, domain.ErrEscalationReasonRequired):
+		errors.Is(err, domain.ErrEscalationReasonRequired), errors.Is(err, domain.ErrUnverifiedEvidence),
+		errors.Is(err, app.ErrEvidenceUnverifiable), errors.Is(err, domain.ErrCrossTenant):
 		return http.StatusUnprocessableEntity
 	case errors.Is(err, security.ErrComponentTokenInvalid), errors.Is(err, security.ErrComponentTokenExpired),
 		errors.Is(err, security.ErrCoreTokenInvalid), errors.Is(err, security.ErrCoreTokenExpired),
-		errors.Is(err, security.ErrCoreTokenAudience), errors.Is(err, security.ErrCoreTokenOperation):
+		errors.Is(err, security.ErrCoreTokenAudience), errors.Is(err, security.ErrCoreTokenOperation),
+		errors.Is(err, security.ErrCoreTokenReplay):
 		return http.StatusUnauthorized
 	case errors.Is(err, execa.ErrDenied):
 		return http.StatusForbidden

@@ -211,7 +211,9 @@ func InsertGmailMessage(ctx context.Context, e Execer, tenantID string, m GmailM
 INSERT INTO chase_gmail_messages
 (tenant_id, id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at, client_id, invoice_id)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-ON CONFLICT (tenant_id, id) DO NOTHING`,
+ON CONFLICT (tenant_id, id) DO UPDATE SET
+  client_id = CASE WHEN EXCLUDED.client_id <> '' THEN EXCLUDED.client_id ELSE chase_gmail_messages.client_id END,
+  invoice_id = CASE WHEN EXCLUDED.invoice_id <> '' THEN EXCLUDED.invoice_id ELSE chase_gmail_messages.invoice_id END`,
 		tenantID, m.ID, m.ThreadID, m.From, m.To, m.Subject, m.Snippet, m.BodyText,
 		m.ReceivedAt, m.ClientID, m.InvoiceID)
 	return err
@@ -638,12 +640,16 @@ ORDER BY a.updated_at DESC LIMIT 1`, tenantID, invoiceID).Scan(
 }
 
 func InsertEvidenceRef(ctx context.Context, e Execer, ref domain.EvidenceRef) error {
+	return InsertEvidenceRefForRun(ctx, e, ref, "")
+}
+
+func InsertEvidenceRefForRun(ctx context.Context, e Execer, ref domain.EvidenceRef, runID string) error {
 	_, err := e.Exec(ctx, `
 INSERT INTO chase_evidence_refs
-(id, tenant_id, document_id, box_file_id, box_version_id, content_hash, page, section, passage, verified, reason)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+(id, tenant_id, document_id, box_file_id, box_version_id, content_hash, page, section, passage, verified, reason, run_id)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
 		ref.ID, ref.TenantID, ref.DocumentID, ref.BoxFileID, ref.BoxVersionID,
-		ref.ContentHash, ref.Page, ref.Section, ref.Passage, ref.Verified, ref.Reason)
+		ref.ContentHash, ref.Page, ref.Section, ref.Passage, ref.Verified, ref.Reason, runID)
 	return err
 }
 
@@ -672,6 +678,27 @@ func GetEvidenceRefs(ctx context.Context, q Queryer, tenantID string, ids []stri
 	}
 	rows, err := q.Query(ctx, `SELECT `+evidenceRefCols+`
 FROM chase_evidence_refs WHERE tenant_id = $1 AND id = ANY($2)`, tenantID, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.EvidenceRef
+	for rows.Next() {
+		r, err := scanEvidenceRef(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func GetEvidenceRefsForRun(ctx context.Context, q Queryer, tenantID, runID string, ids []string) ([]domain.EvidenceRef, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := q.Query(ctx, `SELECT `+evidenceRefCols+`
+FROM chase_evidence_refs WHERE tenant_id = $1 AND run_id = $2 AND id = ANY($3)`, tenantID, runID, ids)
 	if err != nil {
 		return nil, err
 	}

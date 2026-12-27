@@ -223,6 +223,13 @@ func TestGmailUnknownOutcomePersistsAndBlocksUI(t *testing.T) {
 	if gw.gmailHits.Load() != 1 {
 		t.Fatalf("Gmail hits = %d, want exactly 1", gw.gmailHits.Load())
 	}
+	reconcileDeadline := time.Now().Add(5 * time.Second)
+	for gw.gmailReconcileHits.Load() == 0 {
+		if time.Now().After(reconcileDeadline) {
+			t.Fatal("malformed Gmail success never attempted authoritative reconciliation")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	time.Sleep(600 * time.Millisecond)
 	if gw.gmailHits.Load() != 1 {
 		t.Fatalf("Gmail was retried after UNKNOWN: hits=%d", gw.gmailHits.Load())
@@ -401,7 +408,7 @@ func TestFlowApplyHelperSingleUseAndIncompleteReceipt(t *testing.T) {
 	}
 	if err := store.InTenantTx(ctx, h.Pool, tenantID, func(db store.DB) error {
 		return h.Service.RecordGmailResult(ctx, db, in, providers.GmailSendResponse{
-			ProviderMessageID: "gm-1", ThreadID: "th-1", Status: "applied",
+			ProviderMessageID: "gm-1", ThreadID: "th-1", Status: "applied", EffectID: "effect-1",
 		})
 	}); err != nil {
 		t.Fatalf("record valid result: %v", err)

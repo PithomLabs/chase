@@ -75,7 +75,7 @@ func decodeBounded(w http.ResponseWriter, r *http.Request, out any) bool {
 	return true
 }
 
-func serviceClaims(r *http.Request, verifier *security.CoreTokenVerifier, audience, operation string) (security.CoreTokenClaims, error) {
+func serviceClaims(r *http.Request, verifier *security.CoreTokenVerifier, replay ReplayChecker, audience, operation string) (security.CoreTokenClaims, error) {
 	if verifier == nil {
 		return security.CoreTokenClaims{}, fmt.Errorf("Core token verifier unavailable")
 	}
@@ -83,7 +83,17 @@ func serviceClaims(r *http.Request, verifier *security.CoreTokenVerifier, audien
 	if tok == "" {
 		return security.CoreTokenClaims{}, fmt.Errorf("Core token missing")
 	}
-	return verifier.Verify(r.Context(), tok, audience, operation)
+	claims, err := verifier.Verify(r.Context(), tok, audience, operation)
+	if err != nil {
+		return security.CoreTokenClaims{}, err
+	}
+	if replay == nil {
+		return security.CoreTokenClaims{}, fmt.Errorf("Core token replay checker unavailable")
+	}
+	if err := replay.Check(r.Context(), tok, audience, operation); err != nil {
+		return security.CoreTokenClaims{}, err
+	}
+	return claims, nil
 }
 
 func tenantNamespace(tenant string) string {
@@ -104,6 +114,7 @@ func rejectTenantMismatch(w http.ResponseWriter, bodyTenant, tokenTenant string)
 
 type ProviderServer struct {
 	Tokens   *security.CoreTokenVerifier
+	Replay   ReplayChecker
 	Box      BoxOps
 	Pinecone PineconeOps
 	Stripe   StripeOps
@@ -122,7 +133,7 @@ func (s *ProviderServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/box/verify", func(w http.ResponseWriter, r *http.Request) {
 		var req BoxVerifyRequest
-		claims, err := serviceClaims(r, s.Tokens, ProviderAudience, "box.verify")
+		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "box.verify")
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
@@ -147,7 +158,7 @@ func (s *ProviderServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/box/evidence-index", func(w http.ResponseWriter, r *http.Request) {
 		var req BoxUploadIndexRequest
-		claims, err := serviceClaims(r, s.Tokens, ProviderAudience, "box.evidence-index")
+		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "box.evidence-index")
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
@@ -172,7 +183,7 @@ func (s *ProviderServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/pinecone/upsert", func(w http.ResponseWriter, r *http.Request) {
 		var req PineconeUpsertRequest
-		claims, err := serviceClaims(r, s.Tokens, ProviderAudience, "pinecone.upsert")
+		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "pinecone.upsert")
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
@@ -203,7 +214,7 @@ func (s *ProviderServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/pinecone/query", func(w http.ResponseWriter, r *http.Request) {
 		var req PineconeQueryRequest
-		claims, err := serviceClaims(r, s.Tokens, ProviderAudience, "pinecone.query")
+		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "pinecone.query")
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
@@ -234,7 +245,7 @@ func (s *ProviderServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/stripe/checkout", func(w http.ResponseWriter, r *http.Request) {
 		var req StripeCheckoutRequest
-		claims, err := serviceClaims(r, s.Tokens, ProviderAudience, "stripe.checkout")
+		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "stripe.checkout")
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
@@ -262,6 +273,7 @@ func (s *ProviderServer) Handler() http.Handler {
 
 type NotificationServer struct {
 	Tokens     *security.CoreTokenVerifier
+	Replay     ReplayChecker
 	Resend     ResendOps
 	OwnerEmail string
 }
@@ -273,7 +285,7 @@ func (s *NotificationServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/resend/approval-needed", func(w http.ResponseWriter, r *http.Request) {
 		var req ResendRequest
-		claims, err := serviceClaims(r, s.Tokens, NotificationAudience, "resend.approval-needed")
+		claims, err := serviceClaims(r, s.Tokens, s.Replay, NotificationAudience, "resend.approval-needed")
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
@@ -321,6 +333,7 @@ func (s *NotificationServer) Handler() http.Handler {
 
 type InferenceServer struct {
 	Tokens    *security.CoreTokenVerifier
+	Replay    ReplayChecker
 	Inference InferenceOps
 }
 
@@ -331,7 +344,7 @@ func (s *InferenceServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/infer", func(w http.ResponseWriter, r *http.Request) {
 		var req InferenceRequest
-		claims, err := serviceClaims(r, s.Tokens, InferenceAudience, "infer")
+		claims, err := serviceClaims(r, s.Tokens, s.Replay, InferenceAudience, "infer")
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return

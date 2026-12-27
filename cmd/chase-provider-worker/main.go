@@ -60,7 +60,11 @@ func main() {
 	default:
 		log.Fatalf("chase-provider-worker: unknown CHASE_PROVIDER_MODE %q (want local|live)", mode)
 	}
-	server := &providers.ProviderServer{Tokens: verifier, Box: box, Pinecone: pine, Stripe: stripe}
+	coreURL := os.Getenv("CHASE_CORE_URL")
+	if coreURL == "" {
+		coreURL = "http://127.0.0.1:8080"
+	}
+	server := &providers.ProviderServer{Tokens: verifier, Replay: providers.NewHTTPReplayChecker(coreURL, nil), Box: box, Pinecone: pine, Stripe: stripe}
 	addr := os.Getenv("CHASE_HTTP_ADDR")
 	if addr == "" {
 		addr = "127.0.0.1:8091"

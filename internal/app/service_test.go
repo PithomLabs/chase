@@ -58,7 +58,7 @@ func newEvidenceServiceForTest(t *testing.T) (*Service, map[string]domain.Docume
 		}
 	}
 	providerSrv := httptest.NewServer((&providers.ProviderServer{
-		Tokens: verifier, Box: box, Pinecone: providers.NewLocalPineconeOps(),
+		Tokens: verifier, Replay: providers.AllowAllReplay{}, Box: box, Pinecone: providers.NewLocalPineconeOps(),
 	}).Handler())
 	t.Cleanup(providerSrv.Close)
 	conn, err := fx.NewConn(&http.Client{Timeout: 5 * time.Second}, providerSrv.URL, 1<<20)

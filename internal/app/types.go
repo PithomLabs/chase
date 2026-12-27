@@ -20,6 +20,7 @@ const (
 	OpEscalate         = "chase.case.escalate"
 	OpGmailSendFlow    = "chase.gmail.send.flow"
 	OpGmailSync        = "chase.gmail.sync"
+	OpGmailBindThread  = "chase.gmail.bind.thread"
 	OpStripeCheckout   = "chase.stripe.checkout"
 	OpNotificationSend = "chase.notification.approval"
 
@@ -30,6 +31,7 @@ const (
 	PermEscalate       = "chase.case.escalate"
 	PermGmailSend      = "chase.gmail.send"
 	PermGmailSync      = "chase.gmail.sync"
+	PermGmailBind      = "chase.gmail.bind"
 	PermStripeCheckout = "chase.stripe.checkout"
 	PermNotify         = "chase.notification.approval"
 )
@@ -135,13 +137,27 @@ type StripeCheckoutOutput struct {
 }
 
 type StripeCheckoutInput struct {
-	Plan string `json:"plan"`
+	Plan       string `json:"plan"`
+	CheckoutID string `json:"checkout_id,omitempty"`
 }
 
-type GmailSyncInput struct{}
+type GmailSyncInput struct {
+	SyncID string `json:"sync_id,omitempty"`
+}
 
 type GmailSyncOutput struct {
 	Fetched int `json:"fetched"`
+}
+
+type GmailBindThreadInput struct {
+	ThreadID  string `json:"thread_id"`
+	InvoiceID string `json:"invoice_id"`
+}
+
+type GmailBindThreadOutput struct {
+	ThreadID  string `json:"thread_id"`
+	InvoiceID string `json:"invoice_id"`
+	ClientID  string `json:"client_id"`
 }
 
 type NotificationInput struct {
@@ -165,8 +181,8 @@ type EvidenceSearchOutput struct {
 }
 
 type AgentDraftInput struct {
-	Query        string               `json:"query"`
-	EvidenceRefs []domain.EvidenceRef `json:"evidence_refs"`
+	Query       string   `json:"query"`
+	EvidenceIDs []string `json:"evidence_ids"`
 }
 
 type AgentProposalResponse struct {

@@ -146,8 +146,12 @@ func (c *Client) ExecuteRun(ctx context.Context, assignment *PollResponse) (Exec
 		return zero, fmt.Errorf("evidence search: no verified candidates")
 	}
 	var draft providers.InferenceResponse
+	evidenceIDs := make([]string, 0, len(search.Candidates))
+	for _, ref := range search.Candidates {
+		evidenceIDs = append(evidenceIDs, ref.ID)
+	}
 	if err := c.post(ctx, "/internal/agent/draft", token,
-		app.AgentDraftInput{Query: query, EvidenceRefs: search.Candidates}, &draft); err != nil {
+		app.AgentDraftInput{Query: query, EvidenceIDs: evidenceIDs}, &draft); err != nil {
 		return zero, fmt.Errorf("draft: %w", err)
 	}
 	proposal, err := buildProposal(caseCtx, search.Candidates, draft, runID)

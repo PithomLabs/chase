@@ -63,6 +63,7 @@ const (
 	BlockedGmailOutcomeUnknown    = "gmail_outcome_unknown"
 	BlockedGmailNoCorrespondence  = "gmail_no_correspondence"
 	BlockedGmailDecisionPending   = "gmail_decision_pending"
+	BlockedGmailNotApplied        = "gmail_not_applied"
 )
 
 // BlockedMessage returns the required user-facing message for a blocked reason.
@@ -84,6 +85,8 @@ func BlockedMessage(reason string) string {
 		return "No Gmail correspondence found for this case — Owner review required."
 	case BlockedGmailDecisionPending:
 		return "Gmail sending is disabled — Owner must choose Option A (real send) or Option B (no-send demo)."
+	case BlockedGmailNotApplied:
+		return "Gmail did not accept the message — nothing was sent. Start a new review to prepare a fresh approval."
 	default:
 		return "Blocked — Owner review required."
 	}
@@ -282,19 +285,29 @@ type ExternalAction struct {
 	UpdatedAt   time.Time `json:"updated_at"`
 }
 
+type UnboundGmailThread struct {
+	ThreadID     string    `json:"thread_id"`
+	Subject      string    `json:"subject"`
+	From         string    `json:"from"`
+	Snippet      string    `json:"snippet"`
+	ReceivedAt   time.Time `json:"received_at"`
+	MessageCount int       `json:"message_count"`
+}
+
 type DashboardState struct {
-	Tenant          Tenant            `json:"tenant"`
-	Client          Client            `json:"client"`
-	Invoice         Invoice           `json:"invoice"`
-	Run             *AgentRun         `json:"run,omitempty"`
-	Events          []AgentRunEvent   `json:"events,omitempty"`
-	Proposal        *Proposal         `json:"proposal,omitempty"`
-	Approval        *Approval         `json:"approval,omitempty"`
-	Action          *ExternalAction   `json:"action,omitempty"`
-	GmailConnection GmailConnection   `json:"gmail_connection"`
-	DisputeMessages []GmailMessageRef `json:"dispute_messages,omitempty"`
-	BlockedReason   string            `json:"blocked_reason,omitempty"`
-	BlockedMessage  string            `json:"blocked_message,omitempty"`
-	UIState         string            `json:"ui_state"`
-	CSRFToken       string            `json:"csrf_token,omitempty"`
+	Tenant          Tenant               `json:"tenant"`
+	Client          Client               `json:"client"`
+	Invoice         Invoice              `json:"invoice"`
+	Run             *AgentRun            `json:"run,omitempty"`
+	Events          []AgentRunEvent      `json:"events,omitempty"`
+	Proposal        *Proposal            `json:"proposal,omitempty"`
+	Approval        *Approval            `json:"approval,omitempty"`
+	Action          *ExternalAction      `json:"action,omitempty"`
+	GmailConnection GmailConnection      `json:"gmail_connection"`
+	DisputeMessages []GmailMessageRef    `json:"dispute_messages,omitempty"`
+	UnboundThreads  []UnboundGmailThread `json:"unbound_threads,omitempty"`
+	BlockedReason   string               `json:"blocked_reason,omitempty"`
+	BlockedMessage  string               `json:"blocked_message,omitempty"`
+	UIState         string               `json:"ui_state"`
+	CSRFToken       string               `json:"csrf_token,omitempty"`
 }

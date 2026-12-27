@@ -38,12 +38,12 @@ approved Gmail send. Stripe and Resend are separate supporting demonstrations.
 - `internal/app/` — Miniapp Studio API v3 registration and approval Flow
 - `internal/host/` — Core composition, HTTP API, sessions, seed
 - `internal/providers/` — ordinary Go provider extensions and worker contracts
-- `internal/security/` — Gmail token vault and internal service tokens
+- `internal/security/` — Gmail token vault and Core/Agent Ed25519 service tokens
 - `internal/evidence/` — deterministic PDF extraction and demo corpus
 - `internal/agent/` — Role 2a long-poll and proposal runner
 - `docs/` — instruction discovery, architecture record, corpus notes
 
-## Taskfile-first commands
+## Taskfile-first commands (coding-agent operations)
 
 ```sh
 task deps:verify     # module identity + go mod verify
@@ -57,8 +57,15 @@ task test:race:db   # full race suite on disposable Docker PostgreSQL 18
 task acceptance      # golden path + RLS + blocked reasons + webhooks
 task evidence        # capture local acceptance evidence under plans/evidence/
 task corpus:verify   # deterministic corpus metadata
-task live:preflight  # report missing owner credentials (never prints values)
+task live:preflight  # CONFIGURED/MISSING/INVALID setting names only (never prints values)
+task keys:provision  # agent-run Core/Agent Ed25519 provisioning (never prints keys)
+task owner:fly-auth  # browser-mediated Fly auth fallback initiated by coding agent
 ```
+
+The UI has a local headless-Chrome smoke test (`TestBrowserSmokeSignInPermissionAndCaseStates`)
+using the environment's existing Chrome binary; if unavailable it skips with a
+truthful `NOT RUN` reason. The final live Owner-browser acceptance checklist is
+in `docs/owner-setup-checklist.md`.
 
 Local database tests require Docker and use the canonical PostgreSQL 18 image
 digest. Live Fly/Neon/provider gates require owner-held credentials and are
@@ -66,11 +73,11 @@ never satisfied by local fixtures.
 
 ## Environment (names only; never commit values)
 
-Core: `CHASE_DATABASE_URL`, `CHASE_DB_MODE=local|neon`,
+Core: `CHASE_DATABASE_URL`, `CHASE_MIGRATION_DATABASE_URL`, `CHASE_DB_MODE=local|neon`,
 `CHASE_CORE_SIGNING_KEY`, `CHASE_CORE_SIGNING_KID`,
 `CHASE_CORE_PUBLIC_KEYS`, `CHASE_AGENT_PUBLIC_KEY`,
 `CHASE_PROVIDER_PUBLIC_KEY`, `CHASE_NOTIFICATION_PUBLIC_KEY`,
-`CHASE_INFERENCE_PUBLIC_KEY`, `CHASE_OWNER_GOOGLE_SUB`,
+`CHASE_INFERENCE_PUBLIC_KEY`, `CHASE_OWNER_GOOGLE_SUB`, `CHASE_CLIENT_SENDER_EMAILS`,
 `CHASE_GMAIL_SEND_MODE=disabled|option-a|local`,
 `CHASE_TENANT_ID`, `CHASE_OWNER_EMAIL`, `CHASE_HTTP_ADDR`,
 `CHASE_PROVIDER_WORKER_URL`, `CHASE_NOTIFICATION_WORKER_URL`,
@@ -80,7 +87,7 @@ Core: `CHASE_DATABASE_URL`, `CHASE_DB_MODE=local|neon`,
 `GOOGLE_TOKENINFO_URL`, `CHASE_OIDC_REDIRECT_URL`,
 `CHASE_GMAIL_REDIRECT_URL`.
 
-Workers: `CHASE_CORE_PUBLIC_KEYS`, `CHASE_AGENT_PRIVATE_KEY`,
+Workers: `CHASE_CORE_PUBLIC_KEYS`, `CHASE_CORE_URL`, `CHASE_AGENT_PRIVATE_KEY`,
 `CHASE_HTTP_ADDR`, `CHASE_PROVIDER_MODE=local|live`,
 `CHASE_NOTIFICATION_MODE=local|live`, `CHASE_INFERENCE_MODE=local|live`,
 `CHASE_OWNER_EMAIL`, `BOX_ACCESS_TOKEN`, `PINECONE_API_KEY`,
@@ -92,6 +99,7 @@ Webhooks: `STRIPE_WEBHOOK_SECRET`, `RESEND_WEBHOOK_SECRET`.
 
 ## Known limits
 
+- The Owner is browser/chat-only; Taskfile commands are coding-agent operations. No Owner CLI or secret entry is required.
 - Live Fly/Neon/OIDC/Box/Pinecone/Stripe/Resend/Gmail paths are NOT RUN in
   the sandbox without owner credentials.
 - Gmail send is wired through the API v3 `sdk.Flow` + `sdk.TxApprovalAs` +
@@ -105,3 +113,6 @@ Webhooks: `STRIPE_WEBHOOK_SECRET`, `RESEND_WEBHOOK_SECRET`.
 - The published t1 v0.2.12 module contains a test-only import of the retired root
   `store` package; `go mod tidy -e` is used to resolve the module graph without
   modifying Miniapp Studio.
+- Local Flow recovery evidence and limitations are recorded in `docs/recovery.md`;
+  live Fly/Neon recovery, deployment, corpus delivery, and provider verification
+  remain `BLOCKED`/`NOT RUN` until Owner authorization.

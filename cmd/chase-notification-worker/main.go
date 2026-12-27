@@ -44,7 +44,11 @@ func main() {
 	if ownerEmail == "" {
 		log.Fatalf("chase-notification-worker: CHASE_OWNER_EMAIL required for approved template recipient")
 	}
-	server := &providers.NotificationServer{Tokens: verifier, Resend: backend, OwnerEmail: ownerEmail}
+	coreURL := os.Getenv("CHASE_CORE_URL")
+	if coreURL == "" {
+		coreURL = "http://127.0.0.1:8080"
+	}
+	server := &providers.NotificationServer{Tokens: verifier, Replay: providers.NewHTTPReplayChecker(coreURL, nil), Resend: backend, OwnerEmail: ownerEmail}
 	addr := os.Getenv("CHASE_HTTP_ADDR")
 	if addr == "" {
 		addr = "127.0.0.1:8092"

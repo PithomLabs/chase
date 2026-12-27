@@ -13,6 +13,8 @@ This packet is prepared by the coding agent; **the Owner sends the messages thro
 
 All messages are addressed to the **CHASE demo receiver mailbox**. The Owner should confirm the actual addresses before sending; no credentials or secret values belong in this file.
 
+Core's deterministic demo-scoped binding trusts only the controlled client sender address (configured in `CHASE_CLIENT_SENDER_EMAILS`, with `CHASE_CORPUS_CLIENT_SENDER` as the compatibility fallback) plus independent invoice/client signals. Do not add the distractor or AP sender addresses to `CHASE_CLIENT_SENDER_EMAILS`: their threads are stored but remain unbound and excluded from the case. Any still-unmapped thread can be linked once by the Owner in the CHASE dashboard and is then remembered.
+
 ## Message sequence (14 messages, 5 threads)
 
 Send in this order using normal Gmail compose/reply so Gmail creates real message IDs, thread IDs, timestamps, and headers.

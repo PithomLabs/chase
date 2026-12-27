@@ -19,14 +19,15 @@ type Bundle struct {
 	App     *sdk.App
 	Service *Service
 
-	DashboardOp      execa.QueryOp[DashboardInput, domain.DashboardState]
-	ProposalGetOp    execa.QueryOp[ProposalInput, domain.Proposal]
-	RunRequestOp     execa.CommandOp[RunRequestInput, RunRequestOutput]
-	SubmitProposalOp execa.CommandOp[ProposalSubmitInput, ProposalSubmitOutput]
-	DecideApprovalOp execa.CommandOp[ApprovalDecisionInput, ApprovalDecisionOutput]
-	EscalateOp       execa.CommandOp[EscalationInput, EscalationOutput]
-	GmailSyncOp      execa.CommandOp[GmailSyncInput, GmailSyncOutput]
-	StripeCheckoutOp execa.CommandOp[StripeCheckoutInput, StripeCheckoutOutput]
+	DashboardOp       execa.QueryOp[DashboardInput, domain.DashboardState]
+	ProposalGetOp     execa.QueryOp[ProposalInput, domain.Proposal]
+	RunRequestOp      execa.CommandOp[RunRequestInput, RunRequestOutput]
+	SubmitProposalOp  execa.CommandOp[ProposalSubmitInput, ProposalSubmitOutput]
+	DecideApprovalOp  execa.CommandOp[ApprovalDecisionInput, ApprovalDecisionOutput]
+	EscalateOp        execa.CommandOp[EscalationInput, EscalationOutput]
+	GmailSyncOp       execa.CommandOp[GmailSyncInput, GmailSyncOutput]
+	GmailBindThreadOp execa.CommandOp[GmailBindThreadInput, GmailBindThreadOutput]
+	StripeCheckoutOp  execa.CommandOp[StripeCheckoutInput, StripeCheckoutOutput]
 
 	GmailSendFlowRef      sdk.AsyncOperationRef[GmailSendInput]
 	GmailSendFlowSpec     sdk.Spec[GmailSendInput]
@@ -213,7 +214,13 @@ func Build(svc *Service) (*Bundle, error) {
 
 	syncSpec := sdk.Spec[GmailSyncInput]{
 		Permission: PermGmailSync,
-		LogicalKey: func(in GmailSyncInput) string { return "gmail-sync" },
+		LogicalKey: func(in GmailSyncInput) string {
+			id := in.SyncID
+			if id == "" {
+				id = fmt.Sprintf("auto-%d", time.Now().UnixNano())
+			}
+			return "gmail-sync:" + id
+		},
 	}
 	syncHandler := func(ctx sdk.Writer, in GmailSyncInput) (GmailSyncOutput, error) {
 		if svc.SyncGmail == nil {
@@ -230,9 +237,30 @@ func Build(svc *Service) (*Bundle, error) {
 		Spec: syncSpec, Handler: syncHandler,
 	}
 
+	bindSpec := sdk.Spec[GmailBindThreadInput]{
+		Permission: PermGmailBind,
+		LogicalKey: func(in GmailBindThreadInput) string {
+			return "gmail-bind:" + in.ThreadID + ":" + in.InvoiceID
+		},
+	}
+	bindHandler := func(ctx sdk.Writer, in GmailBindThreadInput) (GmailBindThreadOutput, error) {
+		db := store.FromSDKWrite(ctx.DB())
+		return svc.BindGmailThread(ctx.Context(), db, ctx.Identity().Tenant, ctx.Identity().Principal, in.ThreadID, in.InvoiceID)
+	}
+	b.GmailBindThreadOp = execa.CommandOp[GmailBindThreadInput, GmailBindThreadOutput]{
+		Ref:  sdk.Command[GmailBindThreadInput, GmailBindThreadOutput](b.App, OpGmailBindThread, bindSpec, bindHandler),
+		Spec: bindSpec, Handler: bindHandler,
+	}
+
 	stripeSpec := sdk.Spec[StripeCheckoutInput]{
 		Permission: PermStripeCheckout,
-		LogicalKey: func(in StripeCheckoutInput) string { return "chase-saas-subscription" },
+		LogicalKey: func(in StripeCheckoutInput) string {
+			id := in.CheckoutID
+			if id == "" {
+				id = fmt.Sprintf("auto-%d", time.Now().UnixNano())
+			}
+			return "chase-saas-subscription:" + id
+		},
 	}
 	stripeHandler := func(ctx sdk.Writer, in StripeCheckoutInput) (StripeCheckoutOutput, error) {
 		db := store.FromSDKWrite(ctx.DB())

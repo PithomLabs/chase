@@ -92,6 +92,8 @@ ON CONFLICT (id) DO UPDATE SET
 			time.Date(2026, 12, 31, 23, 59, 59, 0, time.UTC)); err != nil {
 			return fmt.Errorf("seed SOW: %w", err)
 		}
+		byThread := map[string][]providers.GmailMessage{}
+		var demoIDs []string
 		for _, m := range msgs {
 			at, perr := time.Parse(time.RFC3339, m.ReceivedAt)
 			if perr != nil {
@@ -100,11 +102,57 @@ ON CONFLICT (id) DO UPDATE SET
 			if _, err := db.Exec(ctx, `
 INSERT INTO chase_gmail_messages
 (tenant_id, id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at, client_id, invoice_id)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'','')
 ON CONFLICT (tenant_id, id) DO NOTHING`,
-				tenant, m.ID, m.ThreadID, m.From, m.To, m.Subject, m.Snippet, m.Body, at,
-				DemoClientID, DemoInvoiceID); err != nil {
+				tenant, m.ID, m.ThreadID, m.From, m.To, m.Subject, m.Snippet, m.Body, at); err != nil {
 				return fmt.Errorf("seed gmail %s: %w", m.ID, err)
+			}
+			demoIDs = append(demoIDs, m.ID)
+			byThread[m.ThreadID] = append(byThread[m.ThreadID], providers.GmailMessage{
+				ID: m.ID, ThreadID: m.ThreadID, From: m.From, To: m.To,
+				Subject: m.Subject, Snippet: m.Snippet, Body: m.Body, ReceivedAt: at,
+			})
+		}
+		candidates, err := store.ListCaseCandidates(ctx, db, tenant)
+		if err != nil {
+			return err
+		}
+		unbound := map[string]bool{}
+		for threadID, threadMsgs := range byThread {
+			b, berr := store.GetGmailThreadBinding(ctx, db, tenant, threadID)
+			if berr != nil {
+				return berr
+			}
+			if b == nil {
+				if cand, ok := h.matchCaseThread(threadMsgs, candidates); ok {
+					now := time.Now().UTC()
+					b = &store.GmailThreadBinding{
+						TenantID: tenant, ThreadID: threadID,
+						ClientID: cand.ClientID, InvoiceID: cand.InvoiceID,
+						BindingSource: "config", ConfirmedAt: &now,
+					}
+				}
+			}
+			if b == nil {
+				unbound[threadID] = true
+				continue
+			}
+			if berr := store.BindGmailThread(ctx, db, *b); berr != nil {
+				return berr
+			}
+		}
+		var clearIDs []string
+		for _, id := range demoIDs {
+			for _, m := range msgs {
+				if m.ID == id && unbound[m.ThreadID] {
+					clearIDs = append(clearIDs, id)
+				}
+			}
+		}
+		if len(clearIDs) > 0 {
+			if _, err := db.Exec(ctx, `UPDATE chase_gmail_messages SET client_id='', invoice_id=''
+WHERE tenant_id=$1 AND id = ANY($2)`, tenant, clearIDs); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -125,6 +173,7 @@ ON CONFLICT (tenant_id, id) DO NOTHING`,
 		{owner, app.OpGmailSendFlow, app.PermApprovalDecide},
 		{owner, app.OpStripeCheckout, app.PermStripeCheckout},
 		{owner, app.OpGmailSync, app.PermGmailSync},
+		{owner, app.OpGmailBindThread, app.PermGmailBind},
 		{DemoOwnerPrincipal, app.OpProposalSubmit, app.PermProposalSubmit},
 		{DemoOwnerPrincipal, app.OpGmailSendFlow, "start"},
 		{DemoOwnerPrincipal, app.OpGmailSendFlow, app.PermGmailSend},

@@ -41,7 +41,11 @@ func main() {
 	default:
 		log.Fatalf("chase-inference-worker: unknown CHASE_INFERENCE_MODE %q", mode)
 	}
-	server := &providers.InferenceServer{Tokens: verifier, Inference: backend}
+	coreURL := os.Getenv("CHASE_CORE_URL")
+	if coreURL == "" {
+		coreURL = "http://127.0.0.1:8080"
+	}
+	server := &providers.InferenceServer{Tokens: verifier, Replay: providers.NewHTTPReplayChecker(coreURL, nil), Inference: backend}
 	addr := os.Getenv("CHASE_HTTP_ADDR")
 	if addr == "" {
 		addr = "127.0.0.1:8093"

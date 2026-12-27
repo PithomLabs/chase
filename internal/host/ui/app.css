@@ -5,6 +5,9 @@
   header h1 { margin:0; font-size:22px; letter-spacing:.04em; }
   header .sub { color:var(--muted); font-size:13px; }
   main { max-width: 960px; margin: 24px auto; padding: 0 18px 48px; }
+  .header-actions { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .button-link { display:inline-block; text-decoration:none; border-radius:8px; padding:8px 12px; background:var(--accent); color:#fff; font-weight:600; }
+  button { padding:8px 12px; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px 22px; margin-bottom:18px; box-shadow:0 1px 2px rgba(16,24,40,.04); }
   .row { display:flex; gap:16px; flex-wrap:wrap; align-items:flex-start; justify-content:space-between; }
   .muted { color:var(--muted); }

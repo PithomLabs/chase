@@ -51,14 +51,14 @@ tasks:
       - ./scripts/test-db.sh -v
 
   security:test:
-    desc: P0 identity, component-token, Gmail and worker negative tests on disposable PostgreSQL 18
+    desc: Identity, durable JTI replay, component-token, Gmail and worker negative tests on disposable PostgreSQL 18
     cmds:
-      - ./scripts/test-db.sh -v -run 'TestOIDC|TestGoogleOIDC|TestCoreToken|TestComponentCannot|TestProviderWorker|TestNotificationWorker|TestGmailOAuth|TestCSRF|TestGmailCapabilityRejects'
+      - ./scripts/test-db.sh -v -run 'TestOIDC|TestGoogleOIDC|TestCoreToken|TestComponentCannot|TestServiceTokenReplay|TestAgentRunTokensReplay|TestWorkerTokenReplay|TestProviderWorker|TestNotificationWorker|TestGmailOAuth|TestGmailDisconnectRequiresOwnerMembership|TestDashboardWithoutSession|TestCSRF|TestGmailCapabilityRejects'
 
   rls:test:
-    desc: Full-table NOBYPASSRLS tenant isolation and composite FK matrix on disposable PostgreSQL 18
+    desc: Full-table NOBYPASSRLS tenant isolation, composite FKs, and runtime role separation on disposable PostgreSQL 18
     cmds:
-      - ./scripts/test-db.sh -v -run 'TestFullTenantRLSMatrix|TestTenantRLSIsolation'
+      - ./scripts/test-db.sh -v -run 'TestFullTenantRLSMatrix|TestTenantRLSIsolation|TestVerifyRuntimeRole|TestBuildRequiresSeparate'
 
   admission:check:
     desc: P2-07 admission applicability check (standalone host is documented N/A)
@@ -116,8 +116,18 @@ tasks:
     cmds:
       - CHASE_INFERENCE_MODE=live go run ./cmd/chase-inference-worker
 
+  keys:provision:
+    desc: Agent-run Ed25519 key generation and Fly secret installation (never prints key values)
+    cmds:
+      - ./scripts/keys-provision.sh
+
+  owner:fly-auth:
+    desc: Browser-mediated Fly authentication initiated by the coding agent for key provisioning/deploy
+    cmds:
+      - fly auth login
+
   live:preflight:
-    desc: Check owner credentials for live gates (secret values are never printed)
+    desc: Coding-agent credential preflight; reports setting names and CONFIGURED/MISSING/INVALID only
     cmds:
       - ./scripts/live-preflight.sh
 

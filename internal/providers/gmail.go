@@ -26,6 +26,9 @@ type GmailSendCapability struct {
 	// provider error leaves application state ambiguous. It never receives
 	// token material.
 	UnknownRecorder func(ctx context.Context, req GmailSendRequest, detail string)
+	// NotAppliedRecorder durably marks a definite not-applied provider
+	// rejection (e.g. HTTP 400/401/403/404) without claiming UNKNOWN.
+	NotAppliedRecorder func(ctx context.Context, req GmailSendRequest, detail string)
 }
 
 func NewGmailSendCapability() *GmailSendCapability {
@@ -86,15 +89,23 @@ func (c *GmailSendCapability) Call(ctx any, conn sdk.Connection, req GmailSendRe
 		Body:   body,
 	})
 	if err != nil {
-		c.recordUnknown(cctx, req, "Gmail transport error after send attempt")
+		switch c.Classify(err) {
+		case sdk.OutcomeUnknown:
+			c.recordUnknown(cctx, req, "Gmail transport error after send attempt")
+		case sdk.OutcomeNotApplied:
+			c.recordNotApplied(cctx, req, "Gmail send was rejected before application: "+err.Error())
+		}
 		return GmailSendResponse{}, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		c.recordUnknown(cctx, req, fmt.Sprintf("Gmail send returned HTTP %d", resp.StatusCode))
-		return GmailSendResponse{}, &ProviderHTTPError{
-			Op: "gmail.send", Status: resp.StatusCode,
-			Body: truncateBody(resp.Body),
+		pe := &ProviderHTTPError{Op: "gmail.send", Status: resp.StatusCode, Body: truncateBody(resp.Body)}
+		switch c.Classify(pe) {
+		case sdk.OutcomeUnknown:
+			c.recordUnknown(cctx, req, fmt.Sprintf("Gmail send returned HTTP %d", resp.StatusCode))
+		case sdk.OutcomeNotApplied:
+			c.recordNotApplied(cctx, req, fmt.Sprintf("Gmail send was rejected (HTTP %d); not applied", resp.StatusCode))
 		}
+		return GmailSendResponse{}, pe
 	}
 	var wire struct {
 		ID       string `json:"id"`
@@ -104,9 +115,9 @@ func (c *GmailSendCapability) Call(ctx any, conn sdk.Connection, req GmailSendRe
 		c.recordUnknown(cctx, req, "Gmail send response was malformed")
 		return GmailSendResponse{}, fmt.Errorf("gmail: decode send response: %w", err)
 	}
-	if wire.ID == "" {
-		c.recordUnknown(cctx, req, "Gmail send response lacked message id")
-		return GmailSendResponse{}, fmt.Errorf("gmail: send response lacked message id")
+	if wire.ID == "" || wire.ThreadID == "" {
+		c.recordUnknown(cctx, req, "Gmail send response lacked message or thread id")
+		return GmailSendResponse{}, fmt.Errorf("gmail: send response lacked message id or thread id")
 	}
 	return GmailSendResponse{
 		ProviderMessageID: wire.ID,
@@ -146,10 +157,15 @@ func (c *GmailSendCapability) Reconcile(ctx any, conn sdk.Connection, req GmailS
 		return GmailSendResponse{}, sdk.OutcomeUnknown, err
 	}
 	if len(found.Messages) == 1 {
+		if found.Messages[0].ID == "" || found.Messages[0].ThreadID == "" {
+			return GmailSendResponse{}, sdk.OutcomeUnknown, fmt.Errorf("gmail: reconcile response missing message or thread id")
+		}
 		return GmailSendResponse{
 			ProviderMessageID: found.Messages[0].ID,
 			ThreadID:          found.Messages[0].ThreadID,
 			Status:            "applied",
+			EffectID:          string(id),
+			Reconciled:        true,
 		}, sdk.OutcomeApplied, nil
 	}
 	// Zero results may be eventual consistency; never assume NotApplied.
@@ -163,6 +179,12 @@ func (c *GmailSendCapability) Classify(err error) sdk.Outcome {
 func (c *GmailSendCapability) recordUnknown(ctx context.Context, req GmailSendRequest, detail string) {
 	if c.UnknownRecorder != nil {
 		c.UnknownRecorder(ctx, req, detail)
+	}
+}
+
+func (c *GmailSendCapability) recordNotApplied(ctx context.Context, req GmailSendRequest, detail string) {
+	if c.NotAppliedRecorder != nil {
+		c.NotAppliedRecorder(ctx, req, detail)
 	}
 }
 

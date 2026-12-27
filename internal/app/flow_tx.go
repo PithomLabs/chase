@@ -96,14 +96,15 @@ WHERE tenant_id = $1 AND id = $2`, in.TenantID, in.ActionID).Scan(&existingAppro
 // recordGmailResultTx validates the complete provider result and persists the
 // applied action, receipt, and audit relationship.
 func recordGmailResultTx(ctx context.Context, db store.DB, in GmailSendInput, resp providers.GmailSendResponse) (GmailSendOutput, error) {
-	if resp.Status != "applied" || resp.ProviderMessageID == "" || resp.ThreadID == "" {
-		return GmailSendOutput{}, fmt.Errorf("incomplete Gmail success result (provider_message_id/thread_id required)")
+	if resp.Status != "applied" || resp.ProviderMessageID == "" || resp.ThreadID == "" || resp.EffectID == "" {
+		return GmailSendOutput{}, fmt.Errorf("incomplete Gmail success result (provider_message_id/thread_id/effect_id required)")
 	}
 	rows, err := db.Exec(ctx, `UPDATE chase_external_actions
 SET status = 'applied', provider_ref = $1, thread_id = $2, effect_id = $3,
     evidence = 'gmail:applied', updated_at = now()
-WHERE tenant_id = $4 AND id = $5 AND status IN ('pending','applied')`,
-		resp.ProviderMessageID, resp.ThreadID, resp.EffectID, in.TenantID, in.ActionID)
+WHERE tenant_id = $4 AND id = $5
+  AND (status IN ('pending','applied') OR (status = 'unknown' AND $6::boolean))`,
+		resp.ProviderMessageID, resp.ThreadID, resp.EffectID, in.TenantID, in.ActionID, resp.Reconciled)
 	if err != nil {
 		return GmailSendOutput{}, err
 	}

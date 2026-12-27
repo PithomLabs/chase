@@ -12,6 +12,7 @@ import (
 
 type Config struct {
 	DatabaseURL           string
+	MigrationDatabaseURL  string
 	LocalDB               bool
 	TenantID              string
 	OwnerEmail            string
@@ -30,6 +31,7 @@ type Config struct {
 	NotificationPublicKey string
 	InferencePublicKey    string
 	OwnerGoogleSub        string
+	ClientSenderEmails    string
 	OIDCVerifier          security.OIDCVerifier
 	GoogleClientID        string
 	GoogleClientSecret    string
@@ -52,6 +54,7 @@ type Config struct {
 func LoadConfig() Config {
 	cfg := Config{
 		DatabaseURL:           os.Getenv("CHASE_DATABASE_URL"),
+		MigrationDatabaseURL:  os.Getenv("CHASE_MIGRATION_DATABASE_URL"),
 		LocalDB:               strings.EqualFold(os.Getenv("CHASE_DB_MODE"), "local"),
 		TenantID:              getenv("CHASE_TENANT_ID", "tenant-acme-demo"),
 		OwnerEmail:            getenv("CHASE_OWNER_EMAIL", "owner@acme-demo.test"),
@@ -70,6 +73,7 @@ func LoadConfig() Config {
 		NotificationPublicKey: os.Getenv("CHASE_NOTIFICATION_PUBLIC_KEY"),
 		InferencePublicKey:    os.Getenv("CHASE_INFERENCE_PUBLIC_KEY"),
 		OwnerGoogleSub:        os.Getenv("CHASE_OWNER_GOOGLE_SUB"),
+		ClientSenderEmails:    getenv("CHASE_CLIENT_SENDER_EMAILS", os.Getenv("CHASE_CORPUS_CLIENT_SENDER")),
 		GoogleClientID:        os.Getenv("GOOGLE_CLIENT_ID"),
 		GoogleClientSecret:    os.Getenv("GOOGLE_CLIENT_SECRET"),
 		GoogleIssuer:          getenv("GOOGLE_ISSUER", "https://accounts.google.com"),

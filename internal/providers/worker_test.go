@@ -59,7 +59,7 @@ func TestProviderWorkerRequiresCoreToken(t *testing.T) {
 	iss, ver := testCoreTokens(t)
 	box := NewLocalBoxOps()
 	box.PutFileInFolder("f1", "v1", "tenant-root", "SOW", "hello")
-	ts := httptest.NewServer((&ProviderServer{Tokens: ver, Box: box}).Handler())
+	ts := httptest.NewServer((&ProviderServer{Tokens: ver, Replay: AllowAllReplay{}, Box: box}).Handler())
 	defer ts.Close()
 	conn, err := fxConnForTest(ts.URL)
 	if err != nil {
@@ -83,7 +83,7 @@ func TestProviderWorkerRejectsWrongTenantAndOperation(t *testing.T) {
 	iss, ver := testCoreTokens(t)
 	box := NewLocalBoxOps()
 	box.PutFileInFolder("f1", "v1", "tenant-root", "SOW", "hello")
-	ts := httptest.NewServer((&ProviderServer{Tokens: ver, Box: box}).Handler())
+	ts := httptest.NewServer((&ProviderServer{Tokens: ver, Replay: AllowAllReplay{}, Box: box}).Handler())
 	defer ts.Close()
 	conn, _ := fxConnForTest(ts.URL)
 	fixedTenantResolver := func(ctx context.Context, tenant, operation string) (string, error) {
@@ -109,7 +109,7 @@ func TestNotificationWorkerRequiresTemplateOnly(t *testing.T) {
 	iss, ver := testCoreTokens(t)
 	resend := NewLocalResendOps()
 	ts := httptest.NewServer((&NotificationServer{
-		Tokens: ver, Resend: resend, OwnerEmail: "owner@acme.test",
+		Tokens: ver, Replay: AllowAllReplay{}, Resend: resend, OwnerEmail: "owner@acme.test",
 	}).Handler())
 	defer ts.Close()
 	conn, _ := fxConnForTest(ts.URL)
@@ -252,7 +252,7 @@ func TestDecodeBoundedRejectsEmptyAndTrailing(t *testing.T) {
 
 func TestInferenceWorkerRejectsMalformedAndOversize(t *testing.T) {
 	iss, ver := testCoreTokens(t)
-	ts := httptest.NewServer((&InferenceServer{Tokens: ver, Inference: NewLocalInferenceOps()}).Handler())
+	ts := httptest.NewServer((&InferenceServer{Tokens: ver, Replay: AllowAllReplay{}, Inference: NewLocalInferenceOps()}).Handler())
 	defer ts.Close()
 	tok, err := iss.Sign(security.CoreTokenClaims{
 		Audience: InferenceAudience, Subject: security.ComponentInference,

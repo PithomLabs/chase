@@ -29,7 +29,7 @@ Per the final critical-path amendment in `plans/prompt3_min2_review.md`:
 - `doc-invoice` — invoice INV-001
 - `doc-delivery` — delivery acceptance
 
-`internal/evidence.DemoMessages()` supplies a small coherent synthetic mailbox fixture for local tests. The live seed task will deliver the full 12–18-message corpus from controlled sender accounts through Gmail; it will verify existing state before sending and never write fake Gmail messages into the business database.
+`internal/evidence.DemoMessages()` supplies a small coherent synthetic mailbox fixture for local tests. For the live demo, the Owner sends the prepared 14-message/5-thread packet in `docs/demo-corpus-delivery.md` through the normal Gmail browser UI from controlled sender accounts; Core retrieves the real Gmail IDs/threads/timestamps through its authorized read path and never writes fake Gmail rows into the business database.
 
 `internal/evidence/pdf.go` builds and extracts text-native PDFs with page boundaries; OCR is deliberately out of scope. `internal/evidence.DemoChunks` keeps document ID, Box file/version, content hash, chunk ID, page, and section with every chunk.
 

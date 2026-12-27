@@ -306,11 +306,15 @@ func (h *Host) handleGmailConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setOAuthCookie(w, browser, int(oauthStateTTL.Seconds()))
+	scope := "openid email https://www.googleapis.com/auth/gmail.readonly"
+	if h.Cfg.GmailSendMode == "option-a" || h.Cfg.GmailSendMode == "local" {
+		scope += " https://www.googleapis.com/auth/gmail.send"
+	}
 	q := url.Values{
 		"client_id":             {h.Cfg.GoogleClientID},
 		"redirect_uri":          {h.Cfg.GmailRedirectURL},
 		"response_type":         {"code"},
-		"scope":                 {"openid email https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send"},
+		"scope":                 {scope},
 		"state":                 {state},
 		"nonce":                 {nonce},
 		"code_challenge":        {security.PKCEChallenge(verifier)},
@@ -406,9 +410,9 @@ SET google_sub = $1, mailbox_email = $2, revoked_at = NULL WHERE tenant_id = $3`
 }
 
 func (h *Host) handleGmailDisconnect(w http.ResponseWriter, r *http.Request) {
-	sess, err := h.session(r)
+	sess, err := h.sessionOwner(r)
 	if err != nil {
-		writeErr(w, http.StatusUnauthorized, webauth.ErrInvalidSession)
+		writeErr(w, ownerErrorStatus(err), err)
 		return
 	}
 	if !h.checkCSRF(r, sess) {

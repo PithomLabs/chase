@@ -34,28 +34,29 @@ import (
 )
 
 type Host struct {
-	Cfg          Config
-	Pool         *pgxpool.Pool
-	KS           *pgstore.Store
-	Grants       *fx.GrantStore
-	Stores       *minirun.Stores
-	Driver       *fx.Driver
-	Execb        *execb.Host
-	Sweep        *execb.SweepWorker
-	Exec         *execa.Executor
-	Bundle       *app.Bundle
-	Service      *app.Service
-	Sessions     *store.SessionStore
-	FlowRT       *tdurable.Runtime
-	FlowSt       *tdurable.PGStore
-	River        *river.Client[pgx.Tx]
-	OpsRiver     *river.Client[pgx.Tx]
-	HTTP         *httpbound.Server
-	Tokens       *security.CoreTokenIssuer
-	CoreVerifier *security.CoreTokenVerifier
-	Components   *security.ComponentVerifier
-	OIDC         security.OIDCVerifier
-	Vault        *security.GmailVault
+	Cfg           Config
+	Pool          *pgxpool.Pool
+	MigrationPool *pgxpool.Pool
+	KS            *pgstore.Store
+	Grants        *fx.GrantStore
+	Stores        *minirun.Stores
+	Driver        *fx.Driver
+	Execb         *execb.Host
+	Sweep         *execb.SweepWorker
+	Exec          *execa.Executor
+	Bundle        *app.Bundle
+	Service       *app.Service
+	Sessions      *store.SessionStore
+	FlowRT        *tdurable.Runtime
+	FlowSt        *tdurable.PGStore
+	River         *river.Client[pgx.Tx]
+	OpsRiver      *river.Client[pgx.Tx]
+	HTTP          *httpbound.Server
+	Tokens        *security.CoreTokenIssuer
+	CoreVerifier  *security.CoreTokenVerifier
+	Components    *security.ComponentVerifier
+	OIDC          security.OIDCVerifier
+	Vault         *security.GmailVault
 
 	startedRiver    bool
 	startedOpsRiver bool
@@ -64,6 +65,14 @@ type Host struct {
 func Build(ctx context.Context, cfg Config) (*Host, error) {
 	if strings.TrimSpace(cfg.DatabaseURL) == "" {
 		return nil, fmt.Errorf("CHASE_DATABASE_URL required")
+	}
+	if !cfg.LocalDB {
+		if strings.TrimSpace(cfg.MigrationDatabaseURL) == "" {
+			return nil, fmt.Errorf("CHASE_MIGRATION_DATABASE_URL required when CHASE_DB_MODE is not local")
+		}
+		if strings.TrimSpace(cfg.MigrationDatabaseURL) == strings.TrimSpace(cfg.DatabaseURL) {
+			return nil, fmt.Errorf("CHASE_DATABASE_URL and CHASE_MIGRATION_DATABASE_URL must be separate roles/DSNs outside local mode")
+		}
 	}
 	if strings.TrimSpace(cfg.CoreSigningKey) == "" {
 		return nil, fmt.Errorf("CHASE_CORE_SIGNING_KEY required")
@@ -126,28 +135,43 @@ func Build(ctx context.Context, cfg Config) (*Host, error) {
 			return nil, fmt.Errorf("production endpoint policy: %w", err)
 		}
 	}
+	migrationURL := strings.TrimSpace(cfg.MigrationDatabaseURL)
+	if migrationURL == "" {
+		migrationURL = cfg.DatabaseURL
+	}
 	pool, err := dbenv.Pool(ctx, cfg.DatabaseURL, endpointPolicy)
 	if err != nil {
 		return nil, fmt.Errorf("open pool: %w", err)
 	}
-	h := &Host{Cfg: cfg, Pool: pool, Tokens: issuer, CoreVerifier: coreVerifier, Components: componentVerifier}
-	if err := h.migrate(ctx, endpointPolicy); err != nil {
-		pool.Close()
+	migrationPool := pool
+	if migrationURL != cfg.DatabaseURL {
+		migrationPool, err = dbenv.Pool(ctx, migrationURL, endpointPolicy)
+		if err != nil {
+			pool.Close()
+			return nil, fmt.Errorf("open migration pool: %w", err)
+		}
+	}
+	h := &Host{Cfg: cfg, Pool: pool, MigrationPool: migrationPool, Tokens: issuer, CoreVerifier: coreVerifier, Components: componentVerifier}
+	if err := h.migrate(ctx, endpointPolicy, migrationPool, migrationURL); err != nil {
+		h.closePools()
+		return nil, err
+	}
+	if err := store.VerifyRuntimeRole(ctx, h.Pool, cfg.LocalDB); err != nil {
+		h.closePools()
 		return nil, err
 	}
 	if err := h.wire(ctx, endpointPolicy); err != nil {
-		pool.Close()
+		h.closePools()
 		return nil, err
 	}
 	return h, nil
 }
 
-func (h *Host) migrate(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) error {
-	ks, err := pgstore.OpenWithPool(ctx, h.Pool)
+func (h *Host) migrate(ctx context.Context, endpointPolicy dbenv.EndpointPolicy, migrationPool *pgxpool.Pool, migrationURL string) error {
+	ks, err := pgstore.OpenWithPool(ctx, migrationPool)
 	if err != nil {
 		return fmt.Errorf("kernel store: %w", err)
 	}
-	h.KS = ks
 	if err := ks.Migrate(ctx); err != nil {
 		return fmt.Errorf("kernel migrate: %w", err)
 	}
@@ -159,13 +183,13 @@ func (h *Host) migrate(ctx context.Context, endpointPolicy dbenv.EndpointPolicy)
 	if err != nil {
 		return fmt.Errorf("runtime migration registry: %w", err)
 	}
-	if _, err := rtmigrate.Migrate(ctx, h.Pool, reg); err != nil {
+	if _, err := rtmigrate.Migrate(ctx, migrationPool, reg); err != nil {
 		return fmt.Errorf("runtime migrate: %w", err)
 	}
-	if _, err := tdurable.MigrateUp(ctx, h.Pool); err != nil {
+	if _, err := tdurable.MigrateUp(ctx, migrationPool); err != nil {
 		return fmt.Errorf("durable migrate: %w", err)
 	}
-	if _, err := t1river.MigrateUp(ctx, h.Pool); err != nil {
+	if _, err := t1river.MigrateUp(ctx, migrationPool); err != nil {
 		return fmt.Errorf("river migrate: %w", err)
 	}
 	if h.Cfg.LocalDB {
@@ -173,20 +197,34 @@ func (h *Host) migrate(ctx context.Context, endpointPolicy dbenv.EndpointPolicy)
 		if err != nil {
 			return fmt.Errorf("framework module dir: %w", err)
 		}
-		if err := dbenv.ApplyFrameworkBaseline(ctx, h.Cfg.DatabaseURL, moduleDir, endpointPolicy); err != nil {
+		if err := dbenv.ApplyFrameworkBaseline(ctx, migrationURL, moduleDir, endpointPolicy); err != nil {
 			return fmt.Errorf("framework baseline: %w", err)
 		}
-		if err := dbenv.EnsureLiveRole(ctx, h.Pool); err != nil {
+		if err := dbenv.EnsureLiveRole(ctx, migrationPool); err != nil {
 			return fmt.Errorf("local studio_app role: %w", err)
 		}
 	}
-	if err := broker.Migrate(ctx, h.Cfg.DatabaseURL, endpointPolicy); err != nil {
+	if err := broker.Migrate(ctx, migrationURL, endpointPolicy); err != nil {
 		return fmt.Errorf("broker migrate: %w", err)
 	}
-	if err := store.Migrate(ctx, h.Cfg.DatabaseURL, endpointPolicy); err != nil {
+	if err := store.Migrate(ctx, migrationURL, endpointPolicy); err != nil {
 		return fmt.Errorf("chase migrate: %w", err)
 	}
+	runtimeKS, err := pgstore.OpenWithPool(ctx, h.Pool)
+	if err != nil {
+		return fmt.Errorf("runtime kernel store: %w", err)
+	}
+	h.KS = runtimeKS
 	return nil
+}
+
+func (h *Host) closePools() {
+	if h.MigrationPool != nil && h.MigrationPool != h.Pool {
+		h.MigrationPool.Close()
+	}
+	if h.Pool != nil {
+		h.Pool.Close()
+	}
 }
 
 func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) error {
@@ -242,6 +280,23 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 	svc := app.NewService()
 	svc.Clock = func() time.Time { return time.Now().UTC() }
 	svc.SyncGmail = h.SyncGmail
+	svc.FetchGmail = func(ctx context.Context, tenantID, clientID, invoiceID string) (int, error) {
+		if _, err := h.SyncGmail(ctx, tenantID); err != nil {
+			return 0, err
+		}
+		var n int
+		if err := store.InTenantReadTx(ctx, h.Pool, tenantID, func(db store.DB) error {
+			msgs, err := store.ListGmailMessagesForCase(ctx, db, tenantID, clientID, invoiceID, 25)
+			if err != nil {
+				return err
+			}
+			n = len(msgs)
+			return nil
+		}); err != nil {
+			return 0, err
+		}
+		return n, nil
+	}
 	svc.GmailSendEnabled = h.Cfg.GmailSendMode == "local" || h.Cfg.GmailSendMode == "option-a"
 	tokenFor := func(audience, subject string) providers.TokenResolver {
 		return func(ctx context.Context, tenant, operation string) (string, error) {
@@ -315,6 +370,7 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 	}
 	gmailCap := providers.NewGmailSendCapability()
 	gmailCap.UnknownRecorder = h.recordGmailUnknown
+	gmailCap.NotAppliedRecorder = h.recordGmailNotApplied
 	if err := execb.BindCapability(host, gmailCap,
 		app.GmailSendDeclaration(), gmailConn); err != nil {
 		return fmt.Errorf("bind gmail capability: %w", err)
@@ -468,9 +524,7 @@ func (h *Host) Close() {
 		_ = h.OpsRiver.Stop(context.Background())
 		h.startedOpsRiver = false
 	}
-	if h.Pool != nil {
-		h.Pool.Close()
-	}
+	h.closePools()
 }
 
 func (h *Host) Run(ctx context.Context) error {

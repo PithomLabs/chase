@@ -40,6 +40,8 @@ var rlsTables = []rlsTableCase{
 	{"chase_stripe_customers", "tenant_id", "rls-b", "stripe_customer_id"},
 	{"chase_stripe_checkouts", "session_id", "cs-rls-b", "status"},
 	{"chase_entitlements", "tenant_id", "rls-b", "status"},
+	{"chase_gmail_thread_bindings", "thread_id", "thread-rls-b", "binding_source"},
+	{"chase_token_nonces", "jti", "jti-rls-b", "audience"},
 }
 
 func seedRLSTenant(t *testing.T, pool *pgxpool.Pool, tenant string) {
@@ -72,6 +74,8 @@ func seedRLSTenant(t *testing.T, pool *pgxpool.Pool, tenant string) {
 			{`INSERT INTO chase_stripe_customers (tenant_id,stripe_customer_id) VALUES ($1,$2)`, []any{tenant, "cus-" + tenant}},
 			{`INSERT INTO chase_stripe_checkouts (session_id,tenant_id,plan,price_id,customer_id,status) VALUES ($1,$2,'standard','price','cus-x','created')`, []any{"cs-" + tenant, tenant}},
 			{`INSERT INTO chase_entitlements (tenant_id,plan,status,stripe_customer_id,stripe_subscription_id) VALUES ($1,'standard','active',$2,$3)`, []any{tenant, "cus-" + tenant, "sub-" + tenant}},
+			{`INSERT INTO chase_gmail_thread_bindings (tenant_id,thread_id,client_id,invoice_id,binding_source,confirmed_by) VALUES ($1,$2,$3,$4,'config','')`, []any{tenant, "thread-" + tenant, "client-" + tenant, "inv-" + tenant}},
+			{`INSERT INTO chase_token_nonces (tenant_id,jti,audience,operation,expires_at) VALUES ($1,$2,'chase-provider-worker','box.verify',now()+interval '1 hour')`, []any{tenant, "jti-" + tenant}},
 		}
 		for _, st := range stmts {
 			if _, err := db.Exec(ctx, st.sql, st.args...); err != nil {
@@ -212,6 +216,7 @@ GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO chase_rls_app;`); err !=
 		`INSERT INTO chase_proposals (id,tenant_id,run_id,invoice_id,base_revision,client_email,subject,body,action) VALUES ('xb-prop','rls-a','run-rls-b','inv-rls-a',1,'a@x.test','s','b','a')`,
 		`INSERT INTO chase_approvals (id,tenant_id,proposal_id,owner,action,recipient,subject,body_digest,payload_digest,invoice_revision,expires_at) VALUES ('xb-appr','rls-a','prop-rls-b','o','a','a@x.test','s','b','p',1,now())`,
 		`INSERT INTO chase_external_actions (id,tenant_id,approval_id,effect_id,provider,status) VALUES ('xb-act','rls-a','appr-rls-b','','gmail','pending')`,
+		`INSERT INTO chase_gmail_thread_bindings (tenant_id,thread_id,client_id,invoice_id) VALUES ('rls-a','xb-thread','client-rls-b','inv-rls-a')`,
 	}
 	for _, stmt := range fkBad {
 		if err := withTenant("rls-a", func(db store.DB) error {

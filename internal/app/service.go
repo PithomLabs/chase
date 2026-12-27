@@ -124,12 +124,22 @@ func (s *Service) Dashboard(ctx context.Context, q store.Queryer, tenantID, invo
 		return out, err
 	}
 	out.Action = action
-	msgs, err := store.ListGmailMessages(ctx, q, tenantID, 25)
+	msgs, err := store.ListGmailMessagesForCase(ctx, q, tenantID, inv.ClientID, inv.ID, 25)
 	if err != nil {
 		return out, err
 	}
 	for _, m := range msgs {
 		out.DisputeMessages = append(out.DisputeMessages, m.GmailMessageRef)
+	}
+	unbound, err := store.ListUnboundGmailThreads(ctx, q, tenantID, 10)
+	if err != nil {
+		return out, err
+	}
+	for _, t := range unbound {
+		out.UnboundThreads = append(out.UnboundThreads, domain.UnboundGmailThread{
+			ThreadID: t.ThreadID, Subject: t.Subject, From: t.From, Snippet: t.Snippet,
+			ReceivedAt: t.ReceivedAt, MessageCount: t.MessageCount,
+		})
 	}
 
 	now := s.now()
@@ -152,6 +162,12 @@ func (s *Service) Dashboard(ctx context.Context, q store.Queryer, tenantID, invo
 		out.UIState = "blocked"
 		out.BlockedReason = domain.BlockedGmailOutcomeUnknown
 		out.BlockedMessage = domain.BlockedMessage(domain.BlockedGmailOutcomeUnknown)
+		return out, nil
+	}
+	if action != nil && action.Status == domain.ActionFailed {
+		out.UIState = "blocked"
+		out.BlockedReason = domain.BlockedGmailNotApplied
+		out.BlockedMessage = domain.BlockedMessage(domain.BlockedGmailNotApplied)
 		return out, nil
 	}
 	if action != nil && (action.Status == domain.ActionPending || action.Status == "") {
@@ -342,7 +358,7 @@ func (s *Service) SearchEvidence(ctx context.Context, db store.DB, tenantID, run
 	docMap := store.DocumentMap(docs)
 	var verified []domain.EvidenceRef
 	for _, cand := range res.Candidates {
-		ref, ok, verr := s.verifyCandidate(ctx, db, tenantID, tenant.BoxRootID, docMap, cand)
+		ref, ok, verr := s.verifyCandidateForRun(ctx, db, tenantID, runID, tenant.BoxRootID, docMap, cand)
 		if verr != nil {
 			return nil, verr
 		}
@@ -361,6 +377,10 @@ func (s *Service) SearchEvidence(ctx context.Context, db store.DB, tenantID, run
 }
 
 func (s *Service) verifyCandidate(ctx context.Context, db store.DB, tenantID, tenantRoot string, docs map[string]domain.Document, cand providers.PineconeCandidate) (domain.EvidenceRef, bool, error) {
+	return s.verifyCandidateForRun(ctx, db, tenantID, "", tenantRoot, docs, cand)
+}
+
+func (s *Service) verifyCandidateForRun(ctx context.Context, db store.DB, tenantID, runID, tenantRoot string, docs map[string]domain.Document, cand providers.PineconeCandidate) (domain.EvidenceRef, bool, error) {
 	if tenantRoot == "" {
 		return domain.EvidenceRef{}, false, nil
 	}
@@ -399,10 +419,80 @@ func (s *Service) verifyCandidate(ctx context.Context, db store.DB, tenantID, te
 		Verified:     true,
 		Reason:       fmt.Sprintf("passage/page/section verified against Box %s@%s content hash", box.FileID, box.VersionID),
 	}
-	if err := store.InsertEvidenceRef(ctx, db, ref); err != nil {
+	if err := store.InsertEvidenceRefForRun(ctx, db, ref, runID); err != nil {
 		return domain.EvidenceRef{}, false, err
 	}
 	return ref, true, nil
+}
+
+// ResolveEvidenceForRun resolves server-issued evidence IDs for one run and
+// re-verifies them against the exact registered Box source/version/hash and
+// page/section. Caller-supplied passages or Verified flags are never accepted.
+func (s *Service) ResolveEvidenceForRun(ctx context.Context, q store.Queryer, tenantID, runID string, ids []string) ([]domain.EvidenceRef, error) {
+	if len(ids) == 0 {
+		return nil, domain.ErrUnverifiedEvidence
+	}
+	run, err := store.GetRun(ctx, q, tenantID, runID)
+	if err != nil {
+		return nil, err
+	}
+	if run.Status != domain.RunClaimed && run.Status != domain.RunRunning {
+		return nil, ErrRunNotActive
+	}
+	tenant, err := store.GetTenant(ctx, q, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	inv, err := store.GetInvoice(ctx, q, tenantID, run.InvoiceID)
+	if err != nil {
+		return nil, err
+	}
+	docs, err := store.ListDocuments(ctx, q, tenantID, inv.ClientID)
+	if err != nil {
+		return nil, err
+	}
+	docMap := store.DocumentMap(docs)
+	refs, err := store.GetEvidenceRefsForRun(ctx, q, tenantID, runID, ids)
+	if err != nil {
+		return nil, err
+	}
+	if len(refs) != len(ids) {
+		return nil, fmt.Errorf("%w: unknown, foreign, or wrong-run evidence reference", domain.ErrUnverifiedEvidence)
+	}
+	byID := make(map[string]domain.EvidenceRef, len(refs))
+	for _, ref := range refs {
+		byID[ref.ID] = ref
+	}
+	out := make([]domain.EvidenceRef, 0, len(ids))
+	for _, id := range ids {
+		ref, ok := byID[id]
+		if !ok {
+			return nil, fmt.Errorf("%w: missing evidence reference", domain.ErrUnverifiedEvidence)
+		}
+		doc, ok := docMap[ref.DocumentID]
+		if !ok || doc.TenantID != tenantID || !doc.Verified || ref.TenantID != tenantID || !ref.Verified ||
+			doc.BoxFileID != ref.BoxFileID || doc.BoxVersionID != ref.BoxVersionID ||
+			doc.ContentHash == "" || doc.ContentHash != ref.ContentHash {
+			return nil, fmt.Errorf("%w: evidence registry mismatch", domain.ErrUnverifiedEvidence)
+		}
+		if s.Providers == nil {
+			return nil, ErrEvidenceUnverifiable
+		}
+		box, berr := s.Providers.BoxVerify(ctx, providers.BoxVerifyRequest{
+			TenantID: tenantID, TenantRootID: tenant.BoxRootID,
+			BoxFileID: doc.BoxFileID, BoxVersionID: doc.BoxVersionID,
+		})
+		if berr != nil || !box.Verified || box.FileID != doc.BoxFileID ||
+			box.VersionID != doc.BoxVersionID || box.SHA256 != doc.ContentHash ||
+			len(box.PageTexts) == 0 {
+			return nil, ErrEvidenceUnverifiable
+		}
+		if err := pdftext.VerifyPassage(box.PageTexts, ref.Page, ref.Section, ref.Passage); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrEvidenceUnverifiable, err)
+		}
+		out = append(out, ref)
+	}
+	return out, nil
 }
 
 func (s *Service) SubmitProposal(ctx context.Context, q store.Queryer, e store.Execer,
@@ -475,7 +565,7 @@ func (s *Service) SubmitProposal(ctx context.Context, q store.Queryer, e store.E
 		seenIDs[supplied.ID] = true
 		ids = append(ids, supplied.ID)
 	}
-	serverRefs, err := store.GetEvidenceRefs(ctx, q, tenantID, ids)
+	serverRefs, err := s.ResolveEvidenceForRun(ctx, q, tenantID, runID, ids)
 	if err != nil {
 		return zero, err
 	}
@@ -566,6 +656,54 @@ func (s *Service) SubmitProposal(ctx context.Context, q store.Queryer, e store.E
 			PayloadDigest: digest, MessageID: actionID + "@chase.local",
 		},
 	}, nil
+}
+
+// BindGmailThread records a trusted one-time Owner confirmation linking a
+// stored Gmail thread to one tenant invoice. It is idempotent for the same
+// case and refuses to silently move a thread already bound to another case.
+func (s *Service) BindGmailThread(ctx context.Context, db store.DB, tenantID, principal, threadID, invoiceID string) (GmailBindThreadOutput, error) {
+	var zero GmailBindThreadOutput
+	threadID = strings.TrimSpace(threadID)
+	invoiceID = strings.TrimSpace(invoiceID)
+	if threadID == "" || invoiceID == "" {
+		return zero, fmt.Errorf("thread_id and invoice_id are required")
+	}
+	inv, err := store.GetInvoice(ctx, db, tenantID, invoiceID)
+	if err != nil {
+		return zero, err
+	}
+	n, err := store.GmailThreadMessageCount(ctx, db, tenantID, threadID)
+	if err != nil {
+		return zero, err
+	}
+	if n == 0 {
+		return zero, fmt.Errorf("%w: Gmail thread not found", store.ErrNotFound)
+	}
+	existing, err := store.GetGmailThreadBinding(ctx, db, tenantID, threadID)
+	if err != nil {
+		return zero, err
+	}
+	if existing != nil && (existing.ClientID != inv.ClientID || existing.InvoiceID != inv.ID) {
+		return zero, fmt.Errorf("Gmail thread is already linked to another case")
+	}
+	now := s.now()
+	b := store.GmailThreadBinding{
+		TenantID: tenantID, ThreadID: threadID, ClientID: inv.ClientID, InvoiceID: inv.ID,
+		BindingSource: "owner_confirmed", ConfirmedBy: principal, ConfirmedAt: &now,
+	}
+	if existing != nil && existing.BindingSource == "config" {
+		b.BindingSource = existing.BindingSource
+		b.ConfirmedBy = existing.ConfirmedBy
+		b.ConfirmedAt = existing.ConfirmedAt
+	}
+	if err := store.BindGmailThread(ctx, db, b); err != nil {
+		return zero, err
+	}
+	if err := store.AddAudit(ctx, db, tenantID, principal, "gmail.thread_bound", threadID,
+		map[string]any{"client_id": inv.ClientID, "invoice_id": inv.ID}); err != nil {
+		return zero, err
+	}
+	return GmailBindThreadOutput{ThreadID: threadID, InvoiceID: inv.ID, ClientID: inv.ClientID}, nil
 }
 
 // ApplyApprovalForWriter applies the exact-payload approval transition through

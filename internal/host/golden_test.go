@@ -30,24 +30,27 @@ import (
 )
 
 type goldenWorld struct {
-	host            *Host
-	keys            *chaseTestKeys
-	box             *providers.LocalBoxOps
-	pinecone        *providers.LocalPineconeOps
-	resend          *providers.LocalResendOps
-	provider        *httptest.Server
-	notify          *httptest.Server
-	infer           *httptest.Server
-	gmail           *httptest.Server
-	core            *httptest.Server
-	dsn             string
-	gmailMu         sync.Mutex
-	gmailSent       []string
-	gmailRead       []providers.GmailMessage
-	gmailAuth       []string
-	gmailHits       atomic.Int32
-	gmailSendStatus int
-	gmailSendBody   string
+	host               *Host
+	keys               *chaseTestKeys
+	box                *providers.LocalBoxOps
+	pinecone           *providers.LocalPineconeOps
+	resend             *providers.LocalResendOps
+	provider           *httptest.Server
+	notify             *httptest.Server
+	infer              *httptest.Server
+	gmail              *httptest.Server
+	core               *httptest.Server
+	dsn                string
+	cfg                Config
+	gmailMu            sync.Mutex
+	gmailSent          []string
+	gmailRead          []providers.GmailMessage
+	gmailAuth          []string
+	gmailHits          atomic.Int32
+	gmailReconcileHits atomic.Int32
+	inferHits          atomic.Int32
+	gmailSendStatus    int
+	gmailSendBody      string
 }
 
 func resetAllSchemas(t *testing.T, dsn string) {
@@ -89,28 +92,32 @@ func newGoldenWorld(t *testing.T) *goldenWorld {
 		box.PutFileInFolder(d.BoxFileID, d.BoxVersionID, d.BoxFolderID, d.Title, d.Text())
 		records = append(records, evidence.DemoChunks(d)...)
 	}
+	resend := providers.NewLocalResendOps()
+	gw := &goldenWorld{
+		keys: keys, box: box, pinecone: pine, resend: resend, dsn: dsn,
+	}
 	providerServer := &providers.ProviderServer{
-		Tokens: keys.coreVerifier, Box: box, Pinecone: pine, Stripe: providers.NewLocalStripeOps(),
+		Tokens: keys.coreVerifier, Replay: providers.AllowAllReplay{}, Box: box, Pinecone: pine, Stripe: providers.NewLocalStripeOps(),
 	}
 	providerSrv := httptest.NewServer(providerServer.Handler())
 	t.Cleanup(providerSrv.Close)
 
-	resend := providers.NewLocalResendOps()
 	notifyCfg := &providers.NotificationServer{
-		Tokens: keys.coreVerifier, Resend: resend, OwnerEmail: "owner@acme-demo.test",
+		Tokens: keys.coreVerifier, Replay: providers.AllowAllReplay{}, Resend: resend, OwnerEmail: "owner@acme-demo.test",
 	}
 	notifySrv := httptest.NewServer(notifyCfg.Handler())
 	t.Cleanup(notifySrv.Close)
 
-	inferSrv := httptest.NewServer((&providers.InferenceServer{
-		Tokens: keys.coreVerifier, Inference: providers.NewLocalInferenceOps(),
-	}).Handler())
+	inferHandler := (&providers.InferenceServer{
+		Tokens: keys.coreVerifier, Replay: providers.AllowAllReplay{}, Inference: providers.NewLocalInferenceOps(),
+	}).Handler()
+	inferSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gw.inferHits.Add(1)
+		inferHandler.ServeHTTP(w, r)
+	}))
 	t.Cleanup(inferSrv.Close)
+	gw.provider, gw.notify, gw.infer = providerSrv, notifySrv, inferSrv
 
-	gw := &goldenWorld{
-		keys: keys, box: box, pinecone: pine, resend: resend,
-		provider: providerSrv, notify: notifySrv, infer: inferSrv, dsn: dsn,
-	}
 	gw.gmail = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/gmail/v1/users/me/messages/send" {
 			raw, _ := io.ReadAll(io.LimitReader(r.Body, 2<<20))
@@ -172,6 +179,9 @@ func newGoldenWorld(t *testing.T) *goldenWorld {
 			return
 		}
 		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/gmail/v1/users/me/messages") {
+			if strings.HasPrefix(r.URL.Query().Get("q"), "rfc822msgid:") {
+				gw.gmailReconcileHits.Add(1)
+			}
 			gw.gmailMu.Lock()
 			gw.gmailAuth = append(gw.gmailAuth, r.Header.Get("Authorization"))
 			msgs := make([]map[string]string, 0, len(gw.gmailRead))
@@ -208,6 +218,7 @@ func newGoldenWorld(t *testing.T) *goldenWorld {
 		AgentPollTimeout:      2 * time.Second,
 		AgentLease:            time.Minute,
 	}
+	gw.cfg = cfg
 	h, err := Build(ctx, cfg)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
@@ -228,6 +239,30 @@ func newGoldenWorld(t *testing.T) *goldenWorld {
 	gw.core = httptest.NewServer(h.HTTP.Handler())
 	t.Cleanup(gw.core.Close)
 	return gw
+}
+
+// restartHost simulates a Core process restart against the same durable
+// PostgreSQL database and external provider doubles. It is used to prove Flow
+// and reconciliation state survives restart.
+func (gw *goldenWorld) restartHost(t *testing.T) {
+	t.Helper()
+	if gw.core != nil {
+		gw.core.Close()
+	}
+	if gw.host != nil {
+		gw.host.Close()
+	}
+	h, err := Build(context.Background(), gw.cfg)
+	if err != nil {
+		t.Fatalf("restart Build: %v", err)
+	}
+	t.Cleanup(h.Close)
+	if err := h.StartRiver(context.Background()); err != nil {
+		t.Fatalf("restart StartRiver: %v", err)
+	}
+	gw.host = h
+	gw.core = httptest.NewServer(h.HTTP.Handler())
+	t.Cleanup(gw.core.Close)
 }
 
 func dbenvPoolForTest(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
