@@ -27,14 +27,16 @@ func TestHostBuildSeedAndDashboard(t *testing.T) {
 	}))
 	defer gmail.Close()
 	ctx := context.Background()
+	keys := newChaseTestKeys(t)
 	cfg := Config{
 		DatabaseURL: dsn, LocalDB: true,
 		TenantID: DemoTenantID, OwnerEmail: "owner@acme-demo.test", OwnerName: "Acme Owner",
-		ServiceTokenSecret: LocalServiceSecret,
-		GmailBaseURL:       gmail.URL,
-		DBMaxConns:         8,
-		AgentPollTimeout:   time.Second,
-		AgentLease:         time.Minute,
+		CoreSigningKey: keys.coreSigningKey, CoreSigningKID: "core-v1",
+		AgentPublicKey: keys.agentPublicKey, OIDCVerifier: fakeOIDCVerifier{},
+		GmailBaseURL:     gmail.URL,
+		DBMaxConns:       8,
+		AgentPollTimeout: time.Second,
+		AgentLease:       time.Minute,
 	}
 	h, err := Build(ctx, cfg)
 	if err != nil {

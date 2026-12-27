@@ -2,10 +2,10 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
 	"fmt"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/PithomLabs/miniapp-studio/broker"
@@ -33,55 +33,85 @@ import (
 	"github.com/pithomlabs/chase/internal/store"
 )
 
-const LocalServiceSecret = "chase-local-service-secret-32bytes!!"
-
 type Host struct {
-	Cfg      Config
-	Pool     *pgxpool.Pool
-	KS       *pgstore.Store
-	Grants   *fx.GrantStore
-	Stores   *minirun.Stores
-	Driver   *fx.Driver
-	Execb    *execb.Host
-	Exec     *execa.Executor
-	Bundle   *app.Bundle
-	Service  *app.Service
-	Sessions *store.SessionStore
-	FlowRT   *tdurable.Runtime
-	FlowSt   *tdurable.PGStore
-	River    *river.Client[pgx.Tx]
-	HTTP     *httpbound.Server
-	Tokens   *security.ServiceTokenCodec
-	Vault    *security.GmailVault
+	Cfg          Config
+	Pool         *pgxpool.Pool
+	KS           *pgstore.Store
+	Grants       *fx.GrantStore
+	Stores       *minirun.Stores
+	Driver       *fx.Driver
+	Execb        *execb.Host
+	Sweep        *execb.SweepWorker
+	Exec         *execa.Executor
+	Bundle       *app.Bundle
+	Service      *app.Service
+	Sessions     *store.SessionStore
+	FlowRT       *tdurable.Runtime
+	FlowSt       *tdurable.PGStore
+	River        *river.Client[pgx.Tx]
+	OpsRiver     *river.Client[pgx.Tx]
+	HTTP         *httpbound.Server
+	Tokens       *security.CoreTokenIssuer
+	CoreVerifier *security.CoreTokenVerifier
+	Components   *security.ComponentVerifier
+	OIDC         security.OIDCVerifier
+	Vault        *security.GmailVault
 
-	oauthMu      sync.Mutex
-	oauthStates  map[string]oauthState
-	startedRiver bool
-}
-
-type oauthState struct {
-	Tenant    string
-	Principal string
-	ExpiresAt time.Time
+	startedRiver    bool
+	startedOpsRiver bool
 }
 
 func Build(ctx context.Context, cfg Config) (*Host, error) {
 	if strings.TrimSpace(cfg.DatabaseURL) == "" {
 		return nil, fmt.Errorf("CHASE_DATABASE_URL required")
 	}
-	if strings.TrimSpace(cfg.ServiceTokenSecret) == "" {
-		return nil, fmt.Errorf("CHASE_SERVICE_TOKEN_SECRET required")
+	if strings.TrimSpace(cfg.CoreSigningKey) == "" {
+		return nil, fmt.Errorf("CHASE_CORE_SIGNING_KEY required")
 	}
 	if cfg.TenantID == "" || cfg.OwnerEmail == "" {
 		return nil, fmt.Errorf("tenant and owner email required")
 	}
-	tokenSecret, err := security.ParseServiceSecret(cfg.ServiceTokenSecret)
+	corePriv, err := security.ParseEd25519PrivateKey(cfg.CoreSigningKey)
+	if err != nil {
+		return nil, fmt.Errorf("CHASE_CORE_SIGNING_KEY: %w", err)
+	}
+	issuer, err := security.NewCoreTokenIssuer(corePriv, cfg.CoreSigningKID)
 	if err != nil {
 		return nil, err
 	}
-	codec, err := security.NewServiceTokenCodec(tokenSecret)
+	corePubKeys := map[string]ed25519.PublicKey{issuer.KeyID(): issuer.PublicKey()}
+	if strings.TrimSpace(cfg.CorePublicKeys) != "" {
+		corePubKeys, err = security.ParseCorePublicKeys(cfg.CorePublicKeys)
+		if err != nil {
+			return nil, fmt.Errorf("CHASE_CORE_PUBLIC_KEYS: %w", err)
+		}
+	}
+	coreVerifier, err := security.NewCoreTokenVerifier(corePubKeys)
 	if err != nil {
 		return nil, err
+	}
+	componentKeys := map[string]ed25519.PublicKey{}
+	for component, raw := range map[string]string{
+		security.ComponentAgent:        cfg.AgentPublicKey,
+		security.ComponentProvider:     cfg.ProviderPublicKey,
+		security.ComponentNotification: cfg.NotificationPublicKey,
+		security.ComponentInference:    cfg.InferencePublicKey,
+	} {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		pub, perr := security.ParseEd25519PublicKey(raw)
+		if perr != nil {
+			return nil, fmt.Errorf("%s public key: %w", component, perr)
+		}
+		componentKeys[component] = pub
+	}
+	var componentVerifier *security.ComponentVerifier
+	if len(componentKeys) > 0 {
+		componentVerifier, err = security.NewComponentVerifier(componentKeys)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var endpointPolicy dbenv.EndpointPolicy
@@ -100,7 +130,7 @@ func Build(ctx context.Context, cfg Config) (*Host, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open pool: %w", err)
 	}
-	h := &Host{Cfg: cfg, Pool: pool, Tokens: codec}
+	h := &Host{Cfg: cfg, Pool: pool, Tokens: issuer, CoreVerifier: coreVerifier, Components: componentVerifier}
 	if err := h.migrate(ctx, endpointPolicy); err != nil {
 		pool.Close()
 		return nil, err
@@ -192,10 +222,16 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 	if flowClaimTTL <= 0 {
 		flowClaimTTL = 5 * time.Second
 	}
+	var fencedRiverClient *river.Client[pgx.Tx]
 	flowRT, err := tdurable.NewRuntime(tdurable.Config{
 		Store: dstore, Claims: h.KS.Idempotency(), Audit: h.KS.Sink(),
 		Receipts: h.KS.Receipts(), ClaimTTL: flowClaimTTL,
-		EnqueueResume: func(ctx context.Context, tenant, id string) error { return nil },
+		EnqueueResume: func(ctx context.Context, tenant, id string) error {
+			if fencedRiverClient == nil {
+				return fmt.Errorf("flow resume client not initialized")
+			}
+			return host.EnqueueResumeFor(fencedRiverClient)(ctx, tenant, id)
+		},
 	})
 	if err != nil {
 		return err
@@ -205,14 +241,20 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 
 	svc := app.NewService()
 	svc.Clock = func() time.Time { return time.Now().UTC() }
-	tokenFor := func(audience string) func(context.Context, string) (string, error) {
-		return func(ctx context.Context, tenant string) (string, error) {
+	svc.SyncGmail = h.SyncGmail
+	svc.GmailSendEnabled = h.Cfg.GmailSendMode == "local" || h.Cfg.GmailSendMode == "option-a"
+	tokenFor := func(audience, subject string) providers.TokenResolver {
+		return func(ctx context.Context, tenant, operation string) (string, error) {
 			if tenant == "" {
-				return "", fmt.Errorf("service token tenant required")
+				return "", fmt.Errorf("Core token tenant required")
 			}
-			return h.Tokens.Sign(security.ServiceClaims{
-				Tenant: tenant, Principal: "chase-core",
-				Audience: audience, Role: "core",
+			if operation == "" {
+				return "", fmt.Errorf("Core token operation required")
+			}
+			return h.Tokens.Sign(security.CoreTokenClaims{
+				Audience: audience, Subject: subject, Tenant: tenant,
+				Operations: []string{operation},
+				ExpiresAt:  time.Now().Add(2 * time.Minute).Unix(),
 			})
 		}
 	}
@@ -221,21 +263,24 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 		if err != nil {
 			return fmt.Errorf("provider worker conn: %w", err)
 		}
-		svc.Providers = providers.NewProviderClient(conn, tokenFor(providers.ProviderAudience))
+		svc.Providers = providers.NewProviderClient(conn,
+			tokenFor(security.AudienceProviderWorker, security.ComponentProvider))
 	}
 	if h.Cfg.NotificationWorkerURL != "" {
 		conn, err := fx.NewConn(&http.Client{Timeout: 15 * time.Second}, h.Cfg.NotificationWorkerURL, 2<<20)
 		if err != nil {
 			return fmt.Errorf("notification worker conn: %w", err)
 		}
-		svc.Notifications = providers.NewNotificationClient(conn, tokenFor(providers.NotificationAudience))
+		svc.Notifications = providers.NewNotificationClient(conn,
+			tokenFor(security.AudienceNotification, security.ComponentNotification))
 	}
 	if h.Cfg.InferenceWorkerURL != "" {
 		conn, err := fx.NewConn(&http.Client{Timeout: 30 * time.Second}, h.Cfg.InferenceWorkerURL, 2<<20)
 		if err != nil {
 			return fmt.Errorf("inference worker conn: %w", err)
 		}
-		svc.Inference = providers.NewInferenceClient(conn, tokenFor(providers.InferenceAudience))
+		svc.Inference = providers.NewInferenceClient(conn,
+			tokenFor(security.AudienceInference, security.ComponentInference))
 	}
 	h.Service = svc
 	bundle, err := app.Build(svc)
@@ -268,7 +313,9 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 	if err != nil {
 		return fmt.Errorf("gmail conn: %w", err)
 	}
-	if err := execb.BindCapability(host, providers.NewGmailSendCapability(),
+	gmailCap := providers.NewGmailSendCapability()
+	gmailCap.UnknownRecorder = h.recordGmailUnknown
+	if err := execb.BindCapability(host, gmailCap,
 		app.GmailSendDeclaration(), gmailConn); err != nil {
 		return fmt.Errorf("bind gmail capability: %w", err)
 	}
@@ -301,8 +348,31 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 		return fmt.Errorf("river client: %w", err)
 	}
 	h.River = riverClient
+	fencedRiverClient = riverClient
 	host.BindRiverClient(riverClient)
 	host.BindGrants(grants)
+
+	// Unfenced operations client: the framework sweep job is tenantless by
+	// design and must not pass through the per-job tenant fencing middleware.
+	sweepWorker, err := execb.NewSweepWorker(host, riverClient)
+	if err != nil {
+		return fmt.Errorf("sweep worker: %w", err)
+	}
+	opsWorkers := river.NewWorkers()
+	river.AddWorker(opsWorkers, sweepWorker)
+	opsClient, err := river.NewClient(riverpgxv5.New(h.Pool), &river.Config{
+		Queues: map[string]river.QueueConfig{
+			"default":        {MaxWorkers: 2},
+			execb.QueueSweep: {MaxWorkers: 1},
+		},
+		Workers: opsWorkers,
+	})
+	if err != nil {
+		return fmt.Errorf("ops river client: %w", err)
+	}
+	opsClient.PeriodicJobs().Add(execb.SweepPeriodicJob(river.PeriodicInterval(execb.SweepInterval)))
+	h.OpsRiver = opsClient
+	h.Sweep = sweepWorker
 
 	ex, err := execa.New(execa.Config{
 		Pool: h.Pool, Pol: policy.Default(), Auth: grants, App: bundle.App, River: riverClient,
@@ -328,7 +398,14 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 	}
 
 	h.Sessions = store.NewSessionStore(h.Pool)
-	h.oauthStates = map[string]oauthState{}
+	h.OIDC = h.Cfg.OIDCVerifier
+	if h.OIDC == nil && h.Cfg.GoogleClientID != "" {
+		v, verr := security.NewGoogleOIDCVerifier(ctx, h.Cfg.GoogleIssuer, h.Cfg.GoogleClientID)
+		if verr != nil {
+			return fmt.Errorf("OIDC verifier: %w", verr)
+		}
+		h.OIDC = v
+	}
 	if h.Cfg.GmailKey != "" {
 		key, kerr := security.ParseKey(h.Cfg.GmailKey)
 		if kerr != nil {
@@ -363,13 +440,22 @@ func (a chaseTenantAuth) VerifyTenant(ctx context.Context, tenantID string) erro
 }
 
 func (h *Host) StartRiver(ctx context.Context) error {
-	if h.River == nil || h.startedRiver {
-		return nil
+	if h.OpsRiver != nil && !h.startedOpsRiver {
+		if err := h.OpsRiver.Start(ctx); err != nil {
+			return err
+		}
+		h.startedOpsRiver = true
 	}
-	if err := h.River.Start(ctx); err != nil {
-		return err
+	if h.River != nil && !h.startedRiver {
+		if err := h.River.Start(ctx); err != nil {
+			if h.OpsRiver != nil && h.startedOpsRiver {
+				_ = h.OpsRiver.Stop(context.Background())
+				h.startedOpsRiver = false
+			}
+			return err
+		}
+		h.startedRiver = true
 	}
-	h.startedRiver = true
 	return nil
 }
 
@@ -377,6 +463,10 @@ func (h *Host) Close() {
 	if h.River != nil && h.startedRiver {
 		_ = h.River.Stop(context.Background())
 		h.startedRiver = false
+	}
+	if h.OpsRiver != nil && h.startedOpsRiver {
+		_ = h.OpsRiver.Stop(context.Background())
+		h.startedOpsRiver = false
 	}
 	if h.Pool != nil {
 		h.Pool.Close()

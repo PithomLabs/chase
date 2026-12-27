@@ -6,6 +6,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/pithomlabs/chase/internal/security"
 )
 
 type Config struct {
@@ -19,9 +21,19 @@ type Config struct {
 	NotificationWorkerURL string
 	InferenceWorkerURL    string
 	GmailBaseURL          string
-	ServiceTokenSecret    string
+	GmailSendMode         string
+	CoreSigningKey        string
+	CoreSigningKID        string
+	CorePublicKeys        string
+	AgentPublicKey        string
+	ProviderPublicKey     string
+	NotificationPublicKey string
+	InferencePublicKey    string
+	OwnerGoogleSub        string
+	OIDCVerifier          security.OIDCVerifier
 	GoogleClientID        string
 	GoogleClientSecret    string
+	GoogleIssuer          string
 	GoogleAuthURL         string
 	GoogleTokenURL        string
 	GoogleTokenInfoURL    string
@@ -49,9 +61,18 @@ func LoadConfig() Config {
 		NotificationWorkerURL: os.Getenv("CHASE_NOTIFICATION_WORKER_URL"),
 		InferenceWorkerURL:    os.Getenv("CHASE_INFERENCE_WORKER_URL"),
 		GmailBaseURL:          getenv("CHASE_GMAIL_BASE_URL", "https://gmail.googleapis.com"),
-		ServiceTokenSecret:    os.Getenv("CHASE_SERVICE_TOKEN_SECRET"),
+		GmailSendMode:         getenv("CHASE_GMAIL_SEND_MODE", "disabled"),
+		CoreSigningKey:        os.Getenv("CHASE_CORE_SIGNING_KEY"),
+		CoreSigningKID:        getenv("CHASE_CORE_SIGNING_KID", "core-v1"),
+		CorePublicKeys:        os.Getenv("CHASE_CORE_PUBLIC_KEYS"),
+		AgentPublicKey:        os.Getenv("CHASE_AGENT_PUBLIC_KEY"),
+		ProviderPublicKey:     os.Getenv("CHASE_PROVIDER_PUBLIC_KEY"),
+		NotificationPublicKey: os.Getenv("CHASE_NOTIFICATION_PUBLIC_KEY"),
+		InferencePublicKey:    os.Getenv("CHASE_INFERENCE_PUBLIC_KEY"),
+		OwnerGoogleSub:        os.Getenv("CHASE_OWNER_GOOGLE_SUB"),
 		GoogleClientID:        os.Getenv("GOOGLE_CLIENT_ID"),
 		GoogleClientSecret:    os.Getenv("GOOGLE_CLIENT_SECRET"),
+		GoogleIssuer:          getenv("GOOGLE_ISSUER", "https://accounts.google.com"),
 		GoogleAuthURL:         getenv("GOOGLE_AUTH_URL", "https://accounts.google.com/o/oauth2/v2/auth"),
 		GoogleTokenURL:        getenv("GOOGLE_TOKEN_URL", "https://oauth2.googleapis.com/token"),
 		GoogleTokenInfoURL:    getenv("GOOGLE_TOKENINFO_URL", "https://oauth2.googleapis.com/tokeninfo"),

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/mail"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,10 @@ import (
 // this adapter never reads or logs the refresh token.
 type GmailSendCapability struct {
 	ID string
+	// UnknownRecorder durably marks an approved send action UNKNOWN when a
+	// provider error leaves application state ambiguous. It never receives
+	// token material.
+	UnknownRecorder func(ctx context.Context, req GmailSendRequest, detail string)
 }
 
 func NewGmailSendCapability() *GmailSendCapability {
@@ -43,15 +48,28 @@ func (c *GmailSendCapability) Call(ctx any, conn sdk.Connection, req GmailSendRe
 	if !ok || cctx == nil {
 		cctx = context.Background()
 	}
-	if strings.TrimSpace(req.Recipient) == "" || strings.TrimSpace(req.Subject) == "" || strings.TrimSpace(req.Body) == "" {
+	if strings.TrimSpace(req.Subject) == "" || strings.TrimSpace(req.Body) == "" {
 		return GmailSendResponse{}, fmt.Errorf("gmail: recipient, subject, and body required")
+	}
+	if err := validateHeaderField("recipient", req.Recipient); err != nil {
+		return GmailSendResponse{}, err
+	}
+	if err := validateHeaderField("subject", req.Subject); err != nil {
+		return GmailSendResponse{}, err
+	}
+	addr, err := mail.ParseAddress(strings.TrimSpace(req.Recipient))
+	if err != nil || addr.Address != strings.TrimSpace(req.Recipient) {
+		return GmailSendResponse{}, fmt.Errorf("gmail: recipient is not a valid mailbox")
 	}
 	msgID := req.MessageID
 	if msgID == "" {
 		msgID = fmt.Sprintf("chase-%s@chase.local", id)
 	}
+	if err := validateHeaderField("message_id", msgID); err != nil {
+		return GmailSendResponse{}, err
+	}
 	var raw bytes.Buffer
-	raw.WriteString("To: " + req.Recipient + "\r\n")
+	raw.WriteString("To: " + addr.Address + "\r\n")
 	raw.WriteString("Subject: " + sanitizeHeader(req.Subject) + "\r\n")
 	raw.WriteString("Message-ID: <" + sanitizeHeader(msgID) + ">\r\n")
 	raw.WriteString("Content-Type: text/plain; charset=UTF-8\r\n\r\n")
@@ -68,9 +86,11 @@ func (c *GmailSendCapability) Call(ctx any, conn sdk.Connection, req GmailSendRe
 		Body:   body,
 	})
 	if err != nil {
+		c.recordUnknown(cctx, req, "Gmail transport error after send attempt")
 		return GmailSendResponse{}, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		c.recordUnknown(cctx, req, fmt.Sprintf("Gmail send returned HTTP %d", resp.StatusCode))
 		return GmailSendResponse{}, &ProviderHTTPError{
 			Op: "gmail.send", Status: resp.StatusCode,
 			Body: truncateBody(resp.Body),
@@ -81,18 +101,19 @@ func (c *GmailSendCapability) Call(ctx any, conn sdk.Connection, req GmailSendRe
 		ThreadID string `json:"threadId"`
 	}
 	if err := json.Unmarshal(resp.Body, &wire); err != nil {
+		c.recordUnknown(cctx, req, "Gmail send response was malformed")
 		return GmailSendResponse{}, fmt.Errorf("gmail: decode send response: %w", err)
 	}
-	out := GmailSendResponse{
+	if wire.ID == "" {
+		c.recordUnknown(cctx, req, "Gmail send response lacked message id")
+		return GmailSendResponse{}, fmt.Errorf("gmail: send response lacked message id")
+	}
+	return GmailSendResponse{
 		ProviderMessageID: wire.ID,
 		ThreadID:          wire.ThreadID,
 		Status:            "applied",
 		EffectID:          string(id),
-	}
-	if out.ProviderMessageID == "" {
-		return GmailSendResponse{}, fmt.Errorf("gmail: send response lacked message id")
-	}
-	return out, nil
+	}, nil
 }
 
 func (c *GmailSendCapability) Reconcile(ctx any, conn sdk.Connection, req GmailSendRequest, id sdk.EffectID) (GmailSendResponse, sdk.Outcome, error) {
@@ -137,6 +158,24 @@ func (c *GmailSendCapability) Reconcile(ctx any, conn sdk.Connection, req GmailS
 
 func (c *GmailSendCapability) Classify(err error) sdk.Outcome {
 	return ClassifyProviderError(err)
+}
+
+func (c *GmailSendCapability) recordUnknown(ctx context.Context, req GmailSendRequest, detail string) {
+	if c.UnknownRecorder != nil {
+		c.UnknownRecorder(ctx, req, detail)
+	}
+}
+
+func validateHeaderField(name, value string) error {
+	if value == "" {
+		return fmt.Errorf("gmail: %s required", name)
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("gmail: %s contains control characters", name)
+		}
+	}
+	return nil
 }
 
 func sanitizeHeader(s string) string {

@@ -18,8 +18,13 @@ import (
 	"github.com/pithomlabs/chase/internal/store"
 )
 
-func randomState() (string, error) {
-	b := make([]byte, 24)
+const (
+	oauthStateCookie = "chase_oauth_state"
+	oauthStateTTL    = 10 * time.Minute
+)
+
+func randomSecretHex(n int) (string, error) {
+	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
@@ -29,66 +34,102 @@ func randomState() (string, error) {
 func (h *Host) registerAuthRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /auth/google/login", h.handleGoogleLogin)
 	mux.HandleFunc("GET /auth/google/callback", h.handleGoogleCallback)
-	mux.HandleFunc("GET /auth/logout", h.handleLogout)
+	mux.HandleFunc("POST /auth/logout", h.handleLogout)
 	mux.HandleFunc("GET /gmail/connect", h.handleGmailConnect)
 	mux.HandleFunc("GET /gmail/callback", h.handleGmailCallback)
+	mux.HandleFunc("POST /gmail/disconnect", h.handleGmailDisconnect)
 }
 
-func (h *Host) putState(st oauthState) (string, error) {
-	raw, err := randomState()
+func setOAuthCookie(w http.ResponseWriter, value string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name: oauthStateCookie, Value: value, Path: "/",
+		HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: maxAge,
+	})
+}
+
+func oauthCookie(r *http.Request) string {
+	c, err := r.Cookie(oauthStateCookie)
 	if err != nil {
-		return "", err
+		return ""
 	}
-	if st.ExpiresAt.IsZero() {
-		st.ExpiresAt = time.Now().UTC().Add(10 * time.Minute)
-	}
-	h.oauthMu.Lock()
-	h.oauthStates[raw] = st
-	h.oauthMu.Unlock()
-	return raw, nil
+	return c.Value
 }
 
-func (h *Host) takeState(raw string) (oauthState, bool) {
-	h.oauthMu.Lock()
-	defer h.oauthMu.Unlock()
-	st, ok := h.oauthStates[raw]
-	if ok {
-		delete(h.oauthStates, raw)
+func (h *Host) ownerMembership(ctx context.Context, tenant, principal string) (store.Membership, error) {
+	var m store.Membership
+	if err := store.InTenantReadTx(ctx, h.Pool, tenant, func(db store.DB) error {
+		var err error
+		m, err = store.GetMembership(ctx, db, tenant, principal)
+		return err
+	}); err != nil {
+		return store.Membership{}, err
 	}
-	if !ok || time.Now().UTC().After(st.ExpiresAt) {
-		return oauthState{}, false
+	if m.Role != "owner" {
+		return store.Membership{}, fmt.Errorf("membership is not owner")
 	}
-	return st, true
+	return m, nil
 }
 
 func (h *Host) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
-	if h.Cfg.GoogleClientID == "" || h.Cfg.GoogleClientSecret == "" {
+	if h.OIDC == nil || h.Cfg.GoogleClientID == "" || h.Cfg.GoogleClientSecret == "" {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("Google OIDC is not configured"))
 		return
 	}
-	state, err := h.putState(oauthState{})
+	state, err := randomSecretHex(24)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	browser, err := randomSecretHex(24)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	nonce, err := randomSecretHex(24)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	verifier, err := security.PKCEVerifier()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	rec := store.OAuthStateRecord{
+		StateHash: store.HashOAuthToken(state), Kind: "oidc",
+		BrowserHash: store.HashOAuthToken(browser), Nonce: nonce,
+		CodeVerifier: verifier, RedirectURI: h.Cfg.OIDCRedirectURL,
+		ExpiresAt: time.Now().UTC().Add(oauthStateTTL),
+	}
+	if err := store.SaveOAuthState(r.Context(), h.Pool, rec); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	setOAuthCookie(w, browser, int(oauthStateTTL.Seconds()))
 	q := url.Values{
-		"client_id":     {h.Cfg.GoogleClientID},
-		"redirect_uri":  {h.Cfg.OIDCRedirectURL},
-		"response_type": {"code"},
-		"scope":         {"openid email profile"},
-		"state":         {state},
-		"access_type":   {"online"},
+		"client_id":             {h.Cfg.GoogleClientID},
+		"redirect_uri":          {h.Cfg.OIDCRedirectURL},
+		"response_type":         {"code"},
+		"scope":                 {"openid email profile"},
+		"state":                 {state},
+		"nonce":                 {nonce},
+		"code_challenge":        {security.PKCEChallenge(verifier)},
+		"code_challenge_method": {"S256"},
+		"access_type":           {"online"},
 	}
 	http.Redirect(w, r, h.Cfg.GoogleAuthURL+"?"+q.Encode(), http.StatusFound)
 }
 
-func (h *Host) exchangeCode(ctx context.Context, code, redirect string) (map[string]any, error) {
+func (h *Host) exchangeCode(ctx context.Context, code, redirectURI, verifier string) (map[string]any, error) {
 	form := url.Values{
 		"code":          {code},
 		"client_id":     {h.Cfg.GoogleClientID},
 		"client_secret": {h.Cfg.GoogleClientSecret},
-		"redirect_uri":  {redirect},
+		"redirect_uri":  {redirectURI},
 		"grant_type":    {"authorization_code"},
+	}
+	if verifier != "" {
+		form.Set("code_verifier", verifier)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.Cfg.GoogleTokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -114,68 +155,83 @@ func (h *Host) exchangeCode(ctx context.Context, code, redirect string) (map[str
 	return out, nil
 }
 
-func (h *Host) verifyGoogleIDToken(ctx context.Context, idToken string) (email string, err error) {
-	if idToken == "" {
-		return "", fmt.Errorf("missing id_token")
-	}
-	u := h.Cfg.GoogleTokenInfoURL + "?" + url.Values{"id_token": {idToken}}.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return "", err
-	}
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("Google tokeninfo failed: HTTP %d", resp.StatusCode)
-	}
-	var doc struct {
-		Aud           string `json:"aud"`
-		Email         string `json:"email"`
-		EmailVerified string `json:"email_verified"`
-	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return "", err
-	}
-	if doc.Aud != h.Cfg.GoogleClientID {
-		return "", fmt.Errorf("Google id_token audience mismatch")
-	}
-	if doc.Email == "" || (doc.EmailVerified != "true" && doc.EmailVerified != "1") {
-		return "", fmt.Errorf("Google id_token email not verified")
-	}
-	return doc.Email, nil
-}
-
 func (h *Host) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.takeState(r.URL.Query().Get("state")); !ok {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid OAuth state"))
+	if h.OIDC == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("Google OIDC is not configured"))
 		return
 	}
+	state := r.URL.Query().Get("state")
+	browser := oauthCookie(r)
+	if state == "" || browser == "" {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("missing OAuth state"))
+		return
+	}
+	st, err := store.ConsumeOAuthState(r.Context(), h.Pool, state, browser, "oidc")
+	if err != nil {
+		writeErr(w, http.StatusForbidden, err)
+		return
+	}
+	setOAuthCookie(w, "", -1)
 	code := r.URL.Query().Get("code")
 	if code == "" {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("missing OAuth code"))
 		return
 	}
-	tok, err := h.exchangeCode(r.Context(), code, h.Cfg.OIDCRedirectURL)
+	tok, err := h.exchangeCode(r.Context(), code, st.RedirectURI, st.CodeVerifier)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
 	idToken, _ := tok["id_token"].(string)
-	email, err := h.verifyGoogleIDToken(r.Context(), idToken)
+	id, err := h.OIDC.Verify(r.Context(), idToken, st.Nonce)
 	if err != nil {
-		writeErr(w, http.StatusUnauthorized, err)
+		writeErr(w, http.StatusForbidden, err)
 		return
 	}
-	// The demo has one pre-provisioned tenant; Google identity maps to its Owner membership.
+	tenant := h.Cfg.TenantID
+	if tenant == "" {
+		tenant = DemoTenantID
+	}
+	if h.Cfg.OwnerGoogleSub != "" && h.Cfg.OwnerGoogleSub != id.Subject {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("Google subject does not match the authorized Owner"))
+		return
+	}
+	var membership store.Membership
+	if err := store.InTenantReadTx(r.Context(), h.Pool, tenant, func(db store.DB) error {
+		m, merr := store.GetMembership(r.Context(), db, tenant, id.Email)
+		if merr != nil {
+			return merr
+		}
+		if m.Role != "owner" {
+			return fmt.Errorf("membership is not owner")
+		}
+		if m.GoogleSub != "" && m.GoogleSub != id.Subject {
+			return fmt.Errorf("Google subject does not match the provisioned Owner")
+		}
+		membership = m
+		return nil
+	}); err != nil {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("unregistered or unauthorized Google account"))
+		return
+	}
+	if membership.GoogleSub == "" {
+		if err := store.InTenantTx(r.Context(), h.Pool, tenant, func(db store.DB) error {
+			_, err := store.BindMembershipGoogleSub(r.Context(), db, tenant, membership.Principal, id.Subject)
+			return err
+		}); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	csrf, err := randomSecretHex(24)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
 	_, raw, err := h.Sessions.Create(r.Context(), webauth.SessionIn{
-		Principal: email, Tenant: h.Cfg.TenantID, Values: map[string]string{"email": email}, TTL: 24 * time.Hour,
+		Principal: id.Email, Tenant: tenant,
+		Values: map[string]string{"email": id.Email, "google_sub": id.Subject, "csrf": csrf},
+		TTL:    24 * time.Hour,
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
@@ -186,7 +242,19 @@ func (h *Host) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Host) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if token, err := webauth.FromRequest(r); err == nil {
+	// CSRF/Origin checked by registerCSRF when this route is wrapped; authorisation
+	// is the live session plus its membership.
+	sess, err := h.session(r)
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, webauth.ErrInvalidSession)
+		return
+	}
+	if !h.checkCSRF(r, sess) {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("CSRF/origin validation failed"))
+		return
+	}
+	token, _ := webauth.FromRequest(r)
+	if token != "" {
 		_ = h.Sessions.Revoke(r.Context(), token)
 	}
 	webauth.SetCookie(w, "")
@@ -199,41 +267,108 @@ func (h *Host) handleGmailConnect(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, webauth.ErrInvalidSession)
 		return
 	}
-	if h.Cfg.GoogleClientID == "" || h.Cfg.GoogleClientSecret == "" || h.Vault == nil {
-		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("Gmail OAuth is not configured (Google OAuth credentials and CHASE_GMAIL_KEY required)"))
+	if _, err := h.ownerMembership(r.Context(), sess.Tenant, sess.Principal); err != nil {
+		writeErr(w, http.StatusForbidden, err)
 		return
 	}
-	state, err := h.putState(oauthState{Tenant: sess.Tenant, Principal: sess.Principal})
+	if h.Cfg.GoogleClientID == "" || h.Cfg.GoogleClientSecret == "" || h.Vault == nil || h.OIDC == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("Gmail OAuth is not configured (Google OAuth credentials, OIDC verifier, and CHASE_GMAIL_KEY required)"))
+		return
+	}
+	state, err := randomSecretHex(24)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	browser, err := randomSecretHex(24)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	nonce, err := randomSecretHex(24)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	verifier, err := security.PKCEVerifier()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if err := store.SaveOAuthState(r.Context(), h.Pool, store.OAuthStateRecord{
+		StateHash: store.HashOAuthToken(state), Kind: "gmail",
+		TenantID: sess.Tenant, Principal: sess.Principal,
+		BrowserHash: store.HashOAuthToken(browser), Nonce: nonce,
+		CodeVerifier: verifier, RedirectURI: h.Cfg.GmailRedirectURL,
+		ExpiresAt: time.Now().UTC().Add(oauthStateTTL),
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	setOAuthCookie(w, browser, int(oauthStateTTL.Seconds()))
 	q := url.Values{
-		"client_id":     {h.Cfg.GoogleClientID},
-		"redirect_uri":  {h.Cfg.GmailRedirectURL},
-		"response_type": {"code"},
-		"scope":         {"https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send"},
-		"state":         {state},
-		"access_type":   {"offline"},
-		"prompt":        {"consent"},
+		"client_id":             {h.Cfg.GoogleClientID},
+		"redirect_uri":          {h.Cfg.GmailRedirectURL},
+		"response_type":         {"code"},
+		"scope":                 {"openid email https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send"},
+		"state":                 {state},
+		"nonce":                 {nonce},
+		"code_challenge":        {security.PKCEChallenge(verifier)},
+		"code_challenge_method": {"S256"},
+		"access_type":           {"offline"},
+		"prompt":                {"consent"},
 	}
 	http.Redirect(w, r, h.Cfg.GoogleAuthURL+"?"+q.Encode(), http.StatusFound)
 }
 
 func (h *Host) handleGmailCallback(w http.ResponseWriter, r *http.Request) {
-	st, ok := h.takeState(r.URL.Query().Get("state"))
-	if !ok || st.Tenant == "" || st.Principal == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid Gmail OAuth state"))
+	if h.OIDC == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("Google OIDC verifier is not configured"))
 		return
 	}
+	state := r.URL.Query().Get("state")
+	browser := oauthCookie(r)
+	if state == "" || browser == "" {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("missing Gmail OAuth state"))
+		return
+	}
+	st, err := store.ConsumeOAuthState(r.Context(), h.Pool, state, browser, "gmail")
+	if err != nil || st.TenantID == "" || st.Principal == "" {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("invalid or replayed Gmail OAuth state"))
+		return
+	}
+	setOAuthCookie(w, "", -1)
 	code := r.URL.Query().Get("code")
 	if code == "" {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("missing OAuth code"))
 		return
 	}
-	tok, err := h.exchangeCode(r.Context(), code, h.Cfg.GmailRedirectURL)
+	tok, err := h.exchangeCode(r.Context(), code, st.RedirectURI, st.CodeVerifier)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	idToken, _ := tok["id_token"].(string)
+	id, err := h.OIDC.Verify(r.Context(), idToken, st.Nonce)
+	if err != nil {
+		writeErr(w, http.StatusForbidden, err)
+		return
+	}
+	// The Gmail mailbox must be the authorized Owner's mailbox.
+	if err := store.InTenantReadTx(r.Context(), h.Pool, st.TenantID, func(db store.DB) error {
+		m, merr := store.GetMembership(r.Context(), db, st.TenantID, st.Principal)
+		if merr != nil || m.Role != "owner" {
+			return fmt.Errorf("owner membership not valid")
+		}
+		if m.Principal != id.Email {
+			return fmt.Errorf("connected Gmail mailbox does not match the authorized Owner")
+		}
+		if m.GoogleSub != "" && m.GoogleSub != id.Subject {
+			return fmt.Errorf("connected Google subject does not match the authorized Owner")
+		}
+		return nil
+	}); err != nil {
+		writeErr(w, http.StatusForbidden, err)
 		return
 	}
 	refresh, _ := tok["refresh_token"].(string)
@@ -250,9 +385,19 @@ func (h *Host) handleGmailCallback(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	if err := store.InTenantTx(r.Context(), h.Pool, st.Tenant, func(db store.DB) error {
-		return store.UpsertGmailConnection(r.Context(), db, st.Tenant, st.Principal,
-			security.EncodeCiphertext(ct), version, "connected")
+	if err := store.InTenantTx(r.Context(), h.Pool, st.TenantID, func(db store.DB) error {
+		if err := store.UpsertGmailConnection(r.Context(), db, st.TenantID, st.Principal,
+			security.EncodeCiphertext(ct), version, "connected"); err != nil {
+			return err
+		}
+		if err := store.AddAudit(r.Context(), db, st.TenantID, st.Principal, "gmail.connected", st.TenantID,
+			map[string]any{"mailbox": id.Email, "subject": id.Subject}); err != nil {
+			return err
+		}
+		_, err := db.Exec(r.Context(), `UPDATE chase_gmail_connections
+SET google_sub = $1, mailbox_email = $2, revoked_at = NULL WHERE tenant_id = $3`,
+			id.Subject, id.Email, st.TenantID)
+		return err
 	}); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -260,10 +405,41 @@ func (h *Host) handleGmailCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusFound)
 }
 
+func (h *Host) handleGmailDisconnect(w http.ResponseWriter, r *http.Request) {
+	sess, err := h.session(r)
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, webauth.ErrInvalidSession)
+		return
+	}
+	if !h.checkCSRF(r, sess) {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("CSRF/origin validation failed"))
+		return
+	}
+	if err := store.InTenantTx(r.Context(), h.Pool, sess.Tenant, func(db store.DB) error {
+		_, err := db.Exec(r.Context(), `UPDATE chase_gmail_connections
+SET encrypted_refresh_token = '', status = 'revoked', revoked_at = now(),
+    token_version = token_version + 1, updated_at = now()
+WHERE tenant_id = $1`, sess.Tenant)
+		if err != nil {
+			return err
+		}
+		return store.AddAudit(r.Context(), db, sess.Tenant, sess.Principal, "gmail.revoked", sess.Tenant, map[string]any{})
+	}); err != nil {
+		writeErr(w, statusForError(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "revoked"})
+}
+
 // CreateSession is a test/composition helper for pre-provisioned demo sessions.
 func (h *Host) CreateSession(ctx context.Context, tenant, principal string, ttl time.Duration) (string, error) {
+	csrf, err := randomSecretHex(24)
+	if err != nil {
+		return "", err
+	}
 	_, token, err := h.Sessions.Create(ctx, webauth.SessionIn{
-		Tenant: tenant, Principal: principal, Values: map[string]string{"email": principal}, TTL: ttl,
+		Tenant: tenant, Principal: principal,
+		Values: map[string]string{"email": principal, "csrf": csrf}, TTL: ttl,
 	})
 	return token, err
 }

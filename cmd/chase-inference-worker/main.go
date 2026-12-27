@@ -15,11 +15,11 @@ import (
 )
 
 func main() {
-	secret, err := security.ParseServiceSecret(os.Getenv("CHASE_SERVICE_TOKEN_SECRET"))
+	keys, err := security.ParseCorePublicKeys(os.Getenv("CHASE_CORE_PUBLIC_KEYS"))
 	if err != nil {
-		log.Fatalf("chase-inference-worker: CHASE_SERVICE_TOKEN_SECRET: %v", err)
+		log.Fatalf("chase-inference-worker: CHASE_CORE_PUBLIC_KEYS: %v", err)
 	}
-	codec, err := security.NewServiceTokenCodec(secret)
+	verifier, err := security.NewCoreTokenVerifier(keys)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -41,7 +41,7 @@ func main() {
 	default:
 		log.Fatalf("chase-inference-worker: unknown CHASE_INFERENCE_MODE %q", mode)
 	}
-	server := &providers.InferenceServer{Tokens: codec, Inference: backend}
+	server := &providers.InferenceServer{Tokens: verifier, Inference: backend}
 	addr := os.Getenv("CHASE_HTTP_ADDR")
 	if addr == "" {
 		addr = "127.0.0.1:8093"

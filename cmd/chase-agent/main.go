@@ -17,13 +17,13 @@ func main() {
 	if coreURL == "" {
 		coreURL = "http://127.0.0.1:8080"
 	}
-	pollToken := os.Getenv("CHASE_AGENT_POLL_TOKEN")
-	if pollToken == "" {
-		secret, err := security.ParseServiceSecret(os.Getenv("CHASE_SERVICE_TOKEN_SECRET"))
+	cfg := agent.Config{CoreURL: coreURL, PollToken: os.Getenv("CHASE_AGENT_POLL_TOKEN")}
+	if privRaw := os.Getenv("CHASE_AGENT_PRIVATE_KEY"); privRaw != "" {
+		priv, err := security.ParseEd25519PrivateKey(privRaw)
 		if err != nil {
-			log.Fatalf("chase-agent: CHASE_AGENT_POLL_TOKEN or CHASE_SERVICE_TOKEN_SECRET required: %v", err)
+			log.Fatalf("chase-agent: CHASE_AGENT_PRIVATE_KEY: %v", err)
 		}
-		codec, err := security.NewServiceTokenCodec(secret)
+		signer, err := security.NewComponentSigner(security.ComponentAgent, priv)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -31,16 +31,11 @@ func main() {
 		if tenant == "" {
 			tenant = "tenant-acme-demo"
 		}
-		pollToken, err = codec.Sign(security.ServiceClaims{
-			Tenant: tenant, Principal: "chase-agent",
-			Audience: "chase-agent-poll", Role: "role-2a",
-			ExpiresAt: time.Now().Add(10 * time.Minute).Unix(),
-		})
-		if err != nil {
-			log.Fatal(err)
+		cfg.TokenSource = func(ctx context.Context) (string, error) {
+			return signer.Sign(tenant, time.Now().UTC())
 		}
 	}
-	client, err := agent.New(agent.Config{CoreURL: coreURL, PollToken: pollToken})
+	client, err := agent.New(cfg)
 	if err != nil {
 		log.Fatal(err)
 	}

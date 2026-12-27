@@ -17,25 +17,28 @@ const (
 
 type BoxVerifyRequest struct {
 	TenantID     string `json:"tenant_id"`
+	TenantRootID string `json:"tenant_root_id"`
 	BoxFileID    string `json:"box_file_id"`
 	BoxVersionID string `json:"box_version_id"`
 }
 
 type BoxVerifyResponse struct {
-	FileID    string `json:"file_id"`
-	VersionID string `json:"version_id"`
-	Name      string `json:"name"`
-	SHA256    string `json:"sha256"`
-	Bytes     int64  `json:"bytes"`
-	Pages     int    `json:"pages"`
-	Verified  bool   `json:"verified"`
+	FileID    string   `json:"file_id"`
+	VersionID string   `json:"version_id"`
+	Name      string   `json:"name"`
+	SHA256    string   `json:"sha256"`
+	Bytes     int64    `json:"bytes"`
+	Pages     int      `json:"pages"`
+	PageTexts []string `json:"page_texts,omitempty"`
+	Verified  bool     `json:"verified"`
 }
 
 type BoxUploadIndexRequest struct {
-	TenantID string `json:"tenant_id"`
-	FolderID string `json:"folder_id"`
-	Name     string `json:"name"`
-	Content  string `json:"content"`
+	TenantID     string `json:"tenant_id"`
+	TenantRootID string `json:"tenant_root_id"`
+	FolderID     string `json:"folder_id"`
+	Name         string `json:"name"`
+	Content      string `json:"content"`
 }
 
 type BoxUploadIndexResponse struct {
@@ -59,7 +62,7 @@ type VectorRecord struct {
 
 type PineconeUpsertRequest struct {
 	TenantID  string         `json:"tenant_id"`
-	Namespace string         `json:"namespace"`
+	Namespace string         `json:"namespace,omitempty"` // caller-selected namespace is rejected by the worker
 	Records   []VectorRecord `json:"records"`
 }
 
@@ -69,13 +72,14 @@ type PineconeUpsertResponse struct {
 
 type PineconeQueryRequest struct {
 	TenantID  string `json:"tenant_id"`
-	Namespace string `json:"namespace"`
+	Namespace string `json:"namespace,omitempty"` // caller-selected namespace is rejected by the worker
 	Query     string `json:"query"`
 	TopK      int    `json:"top_k"`
 }
 
 type PineconeCandidate struct {
 	ID           string  `json:"id"`
+	ChunkID      string  `json:"chunk_id"`
 	Score        float64 `json:"score"`
 	Text         string  `json:"text"`
 	DocumentID   string  `json:"document_id"`
@@ -101,7 +105,15 @@ type StripeCheckoutResponse struct {
 	URL       string `json:"url"`
 }
 
+const NotificationApprovalNeeded = "approval-needed"
+
 type ResendRequest struct {
+	TenantID  string `json:"tenant_id"`
+	InvoiceID string `json:"invoice_id"`
+	Kind      string `json:"kind"`
+}
+
+type ResendMessage struct {
 	TenantID string `json:"tenant_id"`
 	To       string `json:"to"`
 	Subject  string `json:"subject"`

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -25,30 +26,37 @@ import (
 	"github.com/pithomlabs/chase/internal/domain"
 	"github.com/pithomlabs/chase/internal/evidence"
 	"github.com/pithomlabs/chase/internal/providers"
-	"github.com/pithomlabs/chase/internal/security"
 	"github.com/pithomlabs/chase/internal/store"
 )
 
 type goldenWorld struct {
-	host      *Host
-	box       *providers.LocalBoxOps
-	pinecone  *providers.LocalPineconeOps
-	resend    *providers.LocalResendOps
-	provider  *httptest.Server
-	notify    *httptest.Server
-	infer     *httptest.Server
-	gmail     *httptest.Server
-	core      *httptest.Server
-	dsn       string
-	gmailMu   sync.Mutex
-	gmailSent []string
-	gmailRead []providers.GmailMessage
-	gmailAuth []string
-	gmailHits atomic.Int32
+	host            *Host
+	keys            *chaseTestKeys
+	box             *providers.LocalBoxOps
+	pinecone        *providers.LocalPineconeOps
+	resend          *providers.LocalResendOps
+	provider        *httptest.Server
+	notify          *httptest.Server
+	infer           *httptest.Server
+	gmail           *httptest.Server
+	core            *httptest.Server
+	dsn             string
+	gmailMu         sync.Mutex
+	gmailSent       []string
+	gmailRead       []providers.GmailMessage
+	gmailAuth       []string
+	gmailHits       atomic.Int32
+	gmailSendStatus int
+	gmailSendBody   string
 }
 
 func resetAllSchemas(t *testing.T, dsn string) {
 	t.Helper()
+	u, err := url.Parse(dsn)
+	if err != nil || (u.Hostname() != "127.0.0.1" && u.Hostname() != "localhost") ||
+		!strings.HasPrefix(u.Path, "/chasetest") {
+		t.Fatalf("refusing schema reset against non-disposable database")
+	}
 	// This helper only runs against the explicitly supplied disposable test DB.
 	pool, err := dbenvPoolForTest(context.Background(), dsn)
 	if err != nil {
@@ -72,37 +80,35 @@ func newGoldenWorld(t *testing.T) *goldenWorld {
 	}
 	resetAllSchemas(t, dsn)
 	ctx := context.Background()
-	secretBytes, err := security.ParseServiceSecret(LocalServiceSecret)
-	if err != nil {
-		t.Fatal(err)
-	}
-	codec, err := security.NewServiceTokenCodec(secretBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
+	keys := newChaseTestKeys(t)
 
 	box := providers.NewLocalBoxOps()
 	pine := providers.NewLocalPineconeOps()
 	var records []providers.VectorRecord
 	for _, d := range evidence.DemoDocuments() {
-		box.PutFile(d.BoxFileID, d.BoxVersionID, d.Title, d.Text())
+		box.PutFileInFolder(d.BoxFileID, d.BoxVersionID, d.BoxFolderID, d.Title, d.Text())
 		records = append(records, evidence.DemoChunks(d)...)
 	}
 	providerServer := &providers.ProviderServer{
-		Tokens: codec, Box: box, Pinecone: pine, Stripe: providers.NewLocalStripeOps(),
+		Tokens: keys.coreVerifier, Box: box, Pinecone: pine, Stripe: providers.NewLocalStripeOps(),
 	}
 	providerSrv := httptest.NewServer(providerServer.Handler())
 	t.Cleanup(providerSrv.Close)
 
 	resend := providers.NewLocalResendOps()
-	notifySrv := httptest.NewServer((&providers.NotificationServer{Tokens: codec, Resend: resend}).Handler())
+	notifyCfg := &providers.NotificationServer{
+		Tokens: keys.coreVerifier, Resend: resend, OwnerEmail: "owner@acme-demo.test",
+	}
+	notifySrv := httptest.NewServer(notifyCfg.Handler())
 	t.Cleanup(notifySrv.Close)
 
-	inferSrv := httptest.NewServer((&providers.InferenceServer{Tokens: codec, Inference: providers.NewLocalInferenceOps()}).Handler())
+	inferSrv := httptest.NewServer((&providers.InferenceServer{
+		Tokens: keys.coreVerifier, Inference: providers.NewLocalInferenceOps(),
+	}).Handler())
 	t.Cleanup(inferSrv.Close)
 
 	gw := &goldenWorld{
-		box: box, pinecone: pine, resend: resend,
+		keys: keys, box: box, pinecone: pine, resend: resend,
 		provider: providerSrv, notify: notifySrv, infer: inferSrv, dsn: dsn,
 	}
 	gw.gmail = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -116,8 +122,17 @@ func newGoldenWorld(t *testing.T) *goldenWorld {
 			gw.gmailSent = append(gw.gmailSent, req.Raw)
 			gw.gmailMu.Unlock()
 			gw.gmailHits.Add(1)
+			status := gw.gmailSendStatus
+			if status == 0 {
+				status = http.StatusOK
+			}
+			body := gw.gmailSendBody
+			if body == "" {
+				body = `{"id":"gmail-sent-1","threadId":"gmail-thread-sent-1"}`
+			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"gmail-sent-1","threadId":"gmail-thread-sent-1"}`))
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
 			return
 		}
 		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/gmail/v1/users/me/messages/") {
@@ -175,11 +190,15 @@ func newGoldenWorld(t *testing.T) *goldenWorld {
 	cfg := Config{
 		DatabaseURL: dsn, LocalDB: true,
 		TenantID: DemoTenantID, OwnerEmail: "owner@acme-demo.test", OwnerName: "Acme Owner",
-		ServiceTokenSecret:    LocalServiceSecret,
+		CoreSigningKey:        keys.coreSigningKey,
+		CoreSigningKID:        "core-v1",
+		AgentPublicKey:        keys.agentPublicKey,
+		OIDCVerifier:          fakeOIDCVerifier{},
 		ProviderWorkerURL:     providerSrv.URL,
 		NotificationWorkerURL: notifySrv.URL,
 		InferenceWorkerURL:    inferSrv.URL,
 		GmailBaseURL:          gw.gmail.URL,
+		GmailSendMode:         "local",
 		GmailKey:              strings.Repeat("11", 32),
 		GmailKeyVersion:       "v1",
 		GoogleClientID:        "test-google-client",
@@ -229,6 +248,14 @@ func (gw *goldenWorld) corePost(t *testing.T, path, token string, in any, out an
 	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
 		req.Header.Set("Cookie", webauth.CookieName+"="+token)
+		if gw.host != nil && gw.host.Pool != nil {
+			var csrf string
+			if err := gw.host.Pool.QueryRow(context.Background(),
+				`SELECT values->>'csrf' FROM chase_sessions WHERE token_hash = $1`,
+				store.HashOAuthToken(token)).Scan(&csrf); err == nil && csrf != "" {
+				req.Header.Set("X-Chase-CSRF", csrf)
+			}
+		}
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -283,12 +310,8 @@ func TestGoldenPathRole2AAgentApprovalGmailSend(t *testing.T) {
 		t.Fatalf("POST /api/run-agent = %d %+v", status, runOut)
 	}
 
-	// Role 2a polls Core with a short-lived poll token; no DB/provider access.
-	pollToken, err := h.Tokens.Sign(security.ServiceClaims{
-		Tenant: DemoTenantID, Principal: "chase-agent",
-		Audience: "chase-agent-poll", Role: "role-2a",
-		ExpiresAt: time.Now().Add(5 * time.Minute).Unix(),
-	})
+	// Role 2a polls Core with its own component identity; no DB/provider access.
+	pollToken, err := gw.keys.agentSigner.Sign(DemoTenantID, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}

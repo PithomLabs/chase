@@ -1,0 +1,13 @@
+DROP TABLE IF EXISTS chase_entitlements;
+DROP TABLE IF EXISTS chase_stripe_checkouts;
+DROP TABLE IF EXISTS chase_stripe_customers;
+DROP TABLE IF EXISTS chase_component_nonces;
+DROP SEQUENCE IF EXISTS chase_agent_run_event_seq;
+DROP TABLE IF EXISTS chase_oauth_states;
+ALTER TABLE chase_gmail_messages DROP COLUMN IF EXISTS invoice_id;
+ALTER TABLE chase_gmail_messages DROP COLUMN IF EXISTS client_id;
+ALTER TABLE chase_gmail_connections DROP COLUMN IF EXISTS revoked_at;
+ALTER TABLE chase_gmail_connections DROP COLUMN IF EXISTS mailbox_email;
+ALTER TABLE chase_gmail_connections DROP COLUMN IF EXISTS google_sub;
+ALTER TABLE chase_memberships DROP COLUMN IF EXISTS updated_at;
+ALTER TABLE chase_memberships DROP COLUMN IF EXISTS google_sub;

@@ -25,6 +25,7 @@ const (
 	StepEvidenceSearching = "evidence.searching"
 	StepEvidenceVerifying = "evidence.verifying"
 	StepProposalDrafting  = "proposal.drafting"
+	StepGmailSend         = "gmail.send"
 
 	// Proposal/approval/action states.
 	ProposalPending   = "pending"
@@ -60,6 +61,8 @@ const (
 	BlockedGoverningSOWAmbiguous  = "governing_sow_ambiguous"
 	BlockedApprovalPayloadChanged = "approval_payload_changed"
 	BlockedGmailOutcomeUnknown    = "gmail_outcome_unknown"
+	BlockedGmailNoCorrespondence  = "gmail_no_correspondence"
+	BlockedGmailDecisionPending   = "gmail_decision_pending"
 )
 
 // BlockedMessage returns the required user-facing message for a blocked reason.
@@ -77,6 +80,10 @@ func BlockedMessage(reason string) string {
 		return "Approved message changed — previous approval is invalid."
 	case BlockedGmailOutcomeUnknown:
 		return "Gmail send outcome UNKNOWN — do not retry automatically."
+	case BlockedGmailNoCorrespondence:
+		return "No Gmail correspondence found for this case — Owner review required."
+	case BlockedGmailDecisionPending:
+		return "Gmail sending is disabled — Owner must choose Option A (real send) or Option B (no-send demo)."
 	default:
 		return "Blocked — Owner review required."
 	}
@@ -185,7 +192,7 @@ type AgentRun struct {
 
 type AgentRunEvent struct {
 	RunID     string    `json:"run_id"`
-	Seq       int       `json:"seq"`
+	Seq       int64     `json:"seq"`
 	Step      string    `json:"step"`
 	Status    string    `json:"status"`
 	Detail    string    `json:"detail"`
@@ -289,4 +296,5 @@ type DashboardState struct {
 	BlockedReason   string            `json:"blocked_reason,omitempty"`
 	BlockedMessage  string            `json:"blocked_message,omitempty"`
 	UIState         string            `json:"ui_state"`
+	CSRFToken       string            `json:"csrf_token,omitempty"`
 }

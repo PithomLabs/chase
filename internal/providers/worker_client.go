@@ -9,24 +9,26 @@ import (
 	sdk "github.com/PithomLabs/miniapp-studio/sdk"
 )
 
+type TokenResolver func(ctx context.Context, tenant, operation string) (string, error)
+
 // ProviderClient talks to the constrained Provider Connector Worker.
 type ProviderClient struct {
 	conn     sdk.Connection
-	tokenFor func(context.Context, string) (string, error)
+	tokenFor TokenResolver
 }
 
-func NewProviderClient(conn sdk.Connection, tokenFor func(context.Context, string) (string, error)) *ProviderClient {
+func NewProviderClient(conn sdk.Connection, tokenFor TokenResolver) *ProviderClient {
 	return &ProviderClient{conn: conn, tokenFor: tokenFor}
 }
 
-func (c *ProviderClient) doJSON(ctx context.Context, tenant, path string, in, out any) error {
+func (c *ProviderClient) doJSON(ctx context.Context, tenant, operation, path string, in, out any) error {
 	if c == nil || c.conn == nil {
 		return fmt.Errorf("provider client unavailable")
 	}
 	if c.tokenFor == nil {
 		return fmt.Errorf("provider client token resolver unavailable")
 	}
-	token, err := c.tokenFor(ctx, tenant)
+	token, err := c.tokenFor(ctx, tenant, operation)
 	if err != nil {
 		return fmt.Errorf("provider client token: %w", err)
 	}
@@ -62,41 +64,41 @@ func (c *ProviderClient) doJSON(ctx context.Context, tenant, path string, in, ou
 
 func (c *ProviderClient) BoxVerify(ctx context.Context, req BoxVerifyRequest) (BoxVerifyResponse, error) {
 	var out BoxVerifyResponse
-	err := c.doJSON(ctx, req.TenantID, "/v1/box/verify", req, &out)
+	err := c.doJSON(ctx, req.TenantID, "box.verify", "/v1/box/verify", req, &out)
 	return out, err
 }
 
 func (c *ProviderClient) BoxUploadIndex(ctx context.Context, req BoxUploadIndexRequest) (BoxUploadIndexResponse, error) {
 	var out BoxUploadIndexResponse
-	err := c.doJSON(ctx, req.TenantID, "/v1/box/evidence-index", req, &out)
+	err := c.doJSON(ctx, req.TenantID, "box.evidence-index", "/v1/box/evidence-index", req, &out)
 	return out, err
 }
 
 func (c *ProviderClient) PineconeUpsert(ctx context.Context, req PineconeUpsertRequest) (PineconeUpsertResponse, error) {
 	var out PineconeUpsertResponse
-	err := c.doJSON(ctx, req.TenantID, "/v1/pinecone/upsert", req, &out)
+	err := c.doJSON(ctx, req.TenantID, "pinecone.upsert", "/v1/pinecone/upsert", req, &out)
 	return out, err
 }
 
 func (c *ProviderClient) PineconeQuery(ctx context.Context, req PineconeQueryRequest) (PineconeQueryResponse, error) {
 	var out PineconeQueryResponse
-	err := c.doJSON(ctx, req.TenantID, "/v1/pinecone/query", req, &out)
+	err := c.doJSON(ctx, req.TenantID, "pinecone.query", "/v1/pinecone/query", req, &out)
 	return out, err
 }
 
 func (c *ProviderClient) StripeCheckout(ctx context.Context, req StripeCheckoutRequest) (StripeCheckoutResponse, error) {
 	var out StripeCheckoutResponse
-	err := c.doJSON(ctx, req.TenantID, "/v1/stripe/checkout", req, &out)
+	err := c.doJSON(ctx, req.TenantID, "stripe.checkout", "/v1/stripe/checkout", req, &out)
 	return out, err
 }
 
 // NotificationClient talks to the Resend-only Notification Worker.
 type NotificationClient struct {
 	conn     sdk.Connection
-	tokenFor func(context.Context, string) (string, error)
+	tokenFor TokenResolver
 }
 
-func NewNotificationClient(conn sdk.Connection, tokenFor func(context.Context, string) (string, error)) *NotificationClient {
+func NewNotificationClient(conn sdk.Connection, tokenFor TokenResolver) *NotificationClient {
 	return &NotificationClient{conn: conn, tokenFor: tokenFor}
 }
 
@@ -108,7 +110,7 @@ func (c *NotificationClient) SendApprovalNeeded(ctx context.Context, req ResendR
 	if c.tokenFor == nil {
 		return out, fmt.Errorf("notification client token resolver unavailable")
 	}
-	token, err := c.tokenFor(ctx, req.TenantID)
+	token, err := c.tokenFor(ctx, req.TenantID, "resend.approval-needed")
 	if err != nil {
 		return out, err
 	}
@@ -136,10 +138,10 @@ func (c *NotificationClient) SendApprovalNeeded(ctx context.Context, req ResendR
 // InferenceClient talks to the model-only Inference Worker.
 type InferenceClient struct {
 	conn     sdk.Connection
-	tokenFor func(context.Context, string) (string, error)
+	tokenFor TokenResolver
 }
 
-func NewInferenceClient(conn sdk.Connection, tokenFor func(context.Context, string) (string, error)) *InferenceClient {
+func NewInferenceClient(conn sdk.Connection, tokenFor TokenResolver) *InferenceClient {
 	return &InferenceClient{conn: conn, tokenFor: tokenFor}
 }
 
@@ -151,7 +153,7 @@ func (c *InferenceClient) Draft(ctx context.Context, req InferenceRequest) (Infe
 	if c.tokenFor == nil {
 		return out, fmt.Errorf("inference client token resolver unavailable")
 	}
-	token, err := c.tokenFor(ctx, req.TenantID)
+	token, err := c.tokenFor(ctx, req.TenantID, "infer")
 	if err != nil {
 		return out, err
 	}

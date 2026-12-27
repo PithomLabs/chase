@@ -12,6 +12,7 @@ import (
 
 	"github.com/PithomLabs/miniapp-studio/runtime/execa"
 	"github.com/PithomLabs/miniapp-studio/t1/webauth"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/pithomlabs/chase/internal/app"
 	"github.com/pithomlabs/chase/internal/domain"
@@ -42,12 +43,19 @@ func decodeJSON(r *http.Request, out any) error {
 	if err != nil {
 		return err
 	}
-	if len(body) == 0 {
-		return nil
+	if strings.TrimSpace(string(body)) == "" {
+		return fmt.Errorf("empty JSON body")
 	}
 	dec := json.NewDecoder(strings.NewReader(string(body)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("multiple JSON values in request")
+		}
 		return err
 	}
 	return nil
@@ -72,7 +80,9 @@ func (h *Host) registerRoutes() {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "service": "chase-core"})
 	})
-	mux.HandleFunc("GET /", h.handleUI)
+	mux.HandleFunc("GET /{$}", h.handleUI)
+	mux.HandleFunc("GET /static/app.css", h.handleCSS)
+	mux.HandleFunc("GET /static/app.js", h.handleJS)
 	mux.HandleFunc("GET /api/dashboard", h.handleDashboard)
 	mux.HandleFunc("POST /api/run-agent", h.handleRunAgent)
 	mux.HandleFunc("POST /api/approve", h.handleDecision("approve"))
@@ -98,6 +108,31 @@ func (h *Host) session(r *http.Request) (webauth.Session, error) {
 	return h.Sessions.Validate(r.Context(), token)
 }
 
+func (h *Host) checkCSRF(r *http.Request, sess webauth.Session) bool {
+	expected := sess.Values["csrf"]
+	if expected == "" {
+		return false
+	}
+	got := r.Header.Get("X-Chase-CSRF")
+	if got == "" || got != expected {
+		return false
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		allowed := strings.TrimRight(r.Header.Get("X-Chase-Origin"), "/")
+		if allowed == "" {
+			scheme := "http"
+			if r.TLS != nil {
+				scheme = "https"
+			}
+			allowed = scheme + "://" + r.Host
+		}
+		if strings.TrimRight(origin, "/") != allowed {
+			return false
+		}
+	}
+	return true
+}
+
 func bearer(r *http.Request) string {
 	if v := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(v), "bearer ") {
 		return strings.TrimSpace(v[7:])
@@ -108,28 +143,41 @@ func bearer(r *http.Request) string {
 	return ""
 }
 
-func (h *Host) handleDashboard(w http.ResponseWriter, r *http.Request) {
+func (h *Host) sessionOwner(r *http.Request) (webauth.Session, error) {
 	sess, err := h.session(r)
 	if err != nil {
-		writeErr(w, http.StatusUnauthorized, webauth.ErrInvalidSession)
+		return webauth.Session{}, err
+	}
+	if _, err := h.ownerMembership(r.Context(), sess.Tenant, sess.Principal); err != nil {
+		return webauth.Session{}, err
+	}
+	return sess, nil
+}
+
+func (h *Host) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	sess, err := h.sessionOwner(r)
+	if err != nil {
+		writeErr(w, http.StatusForbidden, err)
 		return
 	}
-	var state domain.DashboardState
-	if err := store.InTenantReadTx(r.Context(), h.Pool, sess.Tenant, func(db store.DB) error {
-		var derr error
-		state, derr = h.Service.Dashboard(r.Context(), db, sess.Tenant, r.URL.Query().Get("invoice_id"))
-		return derr
-	}); err != nil {
+	state, err := execa.InvokeQuery(r.Context(), h.Exec, h.Bundle.DashboardOp,
+		sess.Tenant, sess.Principal, app.DashboardInput{InvoiceID: r.URL.Query().Get("invoice_id")})
+	if err != nil {
 		writeErr(w, statusForError(err), err)
 		return
 	}
+	state.CSRFToken = sess.Values["csrf"]
 	writeJSON(w, http.StatusOK, state)
 }
 
 func (h *Host) handleRunAgent(w http.ResponseWriter, r *http.Request) {
-	sess, err := h.session(r)
+	sess, err := h.sessionOwner(r)
 	if err != nil {
-		writeErr(w, http.StatusUnauthorized, webauth.ErrInvalidSession)
+		writeErr(w, http.StatusForbidden, err)
+		return
+	}
+	if !h.checkCSRF(r, sess) {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("CSRF/origin validation failed"))
 		return
 	}
 	var in app.RunRequestInput
@@ -148,9 +196,13 @@ func (h *Host) handleRunAgent(w http.ResponseWriter, r *http.Request) {
 
 func (h *Host) handleDecision(decision string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		sess, err := h.session(r)
+		sess, err := h.sessionOwner(r)
 		if err != nil {
-			writeErr(w, http.StatusUnauthorized, webauth.ErrInvalidSession)
+			writeErr(w, http.StatusForbidden, err)
+			return
+		}
+		if !h.checkCSRF(r, sess) {
+			writeErr(w, http.StatusForbidden, fmt.Errorf("CSRF/origin validation failed"))
 			return
 		}
 		var in app.ApprovalDecisionInput
@@ -170,9 +222,13 @@ func (h *Host) handleDecision(decision string) http.HandlerFunc {
 }
 
 func (h *Host) handleEscalate(w http.ResponseWriter, r *http.Request) {
-	sess, err := h.session(r)
+	sess, err := h.sessionOwner(r)
 	if err != nil {
-		writeErr(w, http.StatusUnauthorized, webauth.ErrInvalidSession)
+		writeErr(w, http.StatusForbidden, err)
+		return
+	}
+	if !h.checkCSRF(r, sess) {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("CSRF/origin validation failed"))
 		return
 	}
 	var in app.EscalationInput
@@ -190,56 +246,41 @@ func (h *Host) handleEscalate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Host) handleGmailSync(w http.ResponseWriter, r *http.Request) {
-	sess, err := h.session(r)
+	sess, err := h.sessionOwner(r)
 	if err != nil {
-		writeErr(w, http.StatusUnauthorized, webauth.ErrInvalidSession)
+		writeErr(w, http.StatusForbidden, err)
 		return
 	}
-	n, err := h.SyncGmail(r.Context(), sess.Tenant)
+	if !h.checkCSRF(r, sess) {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("CSRF/origin validation failed"))
+		return
+	}
+	out, err := execa.InvokeCommand(r.Context(), h.Exec, h.Bundle.GmailSyncOp,
+		sess.Tenant, sess.Principal, app.GmailSyncInput{})
 	if err != nil {
 		writeErr(w, statusForError(err), err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"fetched": n})
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (h *Host) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
-	sess, err := h.session(r)
+	sess, err := h.sessionOwner(r)
 	if err != nil {
-		writeErr(w, http.StatusUnauthorized, webauth.ErrInvalidSession)
+		writeErr(w, http.StatusForbidden, err)
 		return
 	}
-	var in struct {
-		InvoiceID string `json:"invoice_id"`
-		Plan      string `json:"plan"`
+	if !h.checkCSRF(r, sess) {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("CSRF/origin validation failed"))
+		return
 	}
+	var in app.StripeCheckoutInput
 	if err := decodeJSON(r, &in); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	email := ""
-	var invoice domain.Invoice
-	if err := store.InTenantReadTx(r.Context(), h.Pool, sess.Tenant, func(db store.DB) error {
-		var ierr error
-		if in.InvoiceID != "" {
-			invoice, ierr = store.GetInvoice(r.Context(), db, sess.Tenant, in.InvoiceID)
-		} else {
-			invoice, ierr = store.PrimaryInvoice(r.Context(), db, sess.Tenant)
-		}
-		if ierr != nil {
-			return ierr
-		}
-		client, cerr := store.GetClient(r.Context(), db, sess.Tenant, invoice.ClientID)
-		if cerr != nil {
-			return cerr
-		}
-		email = client.ContactEmail
-		return nil
-	}); err != nil {
-		writeErr(w, statusForError(err), err)
-		return
-	}
-	out, err := h.Service.StripeCheckout(r.Context(), sess.Tenant, email, in.Plan)
+	out, err := execa.InvokeCommand(r.Context(), h.Exec, h.Bundle.StripeCheckoutOp,
+		sess.Tenant, sess.Principal, in)
 	if err != nil {
 		writeErr(w, statusForError(err), err)
 		return
@@ -254,43 +295,52 @@ type agentPollOutput struct {
 	Token string           `json:"token,omitempty"`
 }
 
-func verifyToken(codec *security.ServiceTokenCodec, r *http.Request, audience, role string) (security.ServiceClaims, error) {
-	if codec == nil {
-		return security.ServiceClaims{}, fmt.Errorf("token codec unavailable")
+func (h *Host) componentClaims(r *http.Request, expectedComponent string) (security.ComponentClaims, error) {
+	if h.Components == nil {
+		return security.ComponentClaims{}, fmt.Errorf("component identity verifier unavailable")
 	}
 	raw := bearer(r)
 	if raw == "" {
-		return security.ServiceClaims{}, fmt.Errorf("bearer token required")
+		return security.ComponentClaims{}, fmt.Errorf("component bearer token required")
 	}
-	claims, err := codec.Verify(raw, audience)
+	claims, err := h.Components.Verify(raw, expectedComponent)
 	if err != nil {
-		return security.ServiceClaims{}, err
+		return security.ComponentClaims{}, err
 	}
-	if role != "" && claims.Role != role {
-		return security.ServiceClaims{}, fmt.Errorf("token role %q not allowed", claims.Role)
+	fresh, err := store.ConsumeComponentNonce(r.Context(), h.Pool, claims.Component, claims.Nonce, time.Unix(claims.ExpiresAt, 0))
+	if err != nil {
+		return security.ComponentClaims{}, err
+	}
+	if !fresh {
+		return security.ComponentClaims{}, security.ErrComponentTokenInvalid
 	}
 	return claims, nil
 }
 
 func (h *Host) handleAgentPoll(w http.ResponseWriter, r *http.Request) {
-	claims, err := verifyToken(h.Tokens, r, "chase-agent-poll", "role-2a")
+	claims, err := h.componentClaims(r, security.ComponentAgent)
 	if err != nil {
 		writeErr(w, http.StatusUnauthorized, err)
 		return
+	}
+	principal := claims.Principal
+	if principal == "" {
+		principal = security.ComponentAgent
 	}
 	deadline := time.Now().Add(h.Cfg.AgentPollTimeout)
 	for {
 		var run domain.AgentRun
 		err := store.InTenantTx(r.Context(), h.Pool, claims.Tenant, func(db store.DB) error {
 			var cerr error
-			run, cerr = store.ClaimQueuedRun(r.Context(), db, claims.Tenant, claims.Principal, h.Cfg.AgentLease)
+			run, cerr = store.ClaimQueuedRun(r.Context(), db, claims.Tenant, principal, h.Cfg.AgentLease)
 			return cerr
 		})
 		if err == nil {
-			runToken, serr := h.Tokens.Sign(security.ServiceClaims{
-				Tenant: claims.Tenant, Principal: claims.Principal,
-				Audience: "chase-agent-run", Role: "role-2a", RunID: run.ID,
-				ExpiresAt: time.Now().Add(5 * time.Minute).Unix(),
+			runToken, serr := h.Tokens.Sign(security.CoreTokenClaims{
+				Tenant: claims.Tenant, Subject: security.ComponentAgent,
+				Audience: security.AudienceAgentRun, RunID: run.ID,
+				Operations: []string{"agent.context.read", "agent.evidence.search", "agent.draft", "agent.proposal.submit"},
+				ExpiresAt:  time.Now().Add(5 * time.Minute).Unix(),
 			})
 			if serr != nil {
 				writeErr(w, http.StatusInternalServerError, serr)
@@ -315,12 +365,19 @@ func (h *Host) handleAgentPoll(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Host) runClaims(r *http.Request) (security.ServiceClaims, error) {
-	return verifyToken(h.Tokens, r, "chase-agent-run", "role-2a")
+func (h *Host) runClaims(r *http.Request, operation string) (security.CoreTokenClaims, error) {
+	if h.CoreVerifier == nil {
+		return security.CoreTokenClaims{}, fmt.Errorf("Core token verifier unavailable")
+	}
+	raw := bearer(r)
+	if raw == "" {
+		return security.CoreTokenClaims{}, fmt.Errorf("run bearer token required")
+	}
+	return h.CoreVerifier.Verify(r.Context(), raw, security.AudienceAgentRun, operation)
 }
 
 func (h *Host) handleAgentContext(w http.ResponseWriter, r *http.Request) {
-	claims, err := h.runClaims(r)
+	claims, err := h.runClaims(r, "agent.context.read")
 	if err != nil {
 		writeErr(w, http.StatusUnauthorized, err)
 		return
@@ -331,6 +388,12 @@ func (h *Host) handleAgentContext(w http.ResponseWriter, r *http.Request) {
 		out, cerr = h.Service.AgentContext(r.Context(), db, claims.Tenant, claims.RunID)
 		return cerr
 	}); err != nil {
+		switch {
+		case errors.Is(err, app.ErrGmailUnavailable):
+			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepGmailRetrieving, domain.BlockedGmailExpired)
+		case errors.Is(err, app.ErrGmailNoCorrespondence):
+			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepGmailRetrieving, domain.BlockedGmailNoCorrespondence)
+		}
 		writeErr(w, statusForError(err), err)
 		return
 	}
@@ -338,7 +401,7 @@ func (h *Host) handleAgentContext(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Host) handleAgentEvidenceSearch(w http.ResponseWriter, r *http.Request) {
-	claims, err := h.runClaims(r)
+	claims, err := h.runClaims(r, "agent.evidence.search")
 	if err != nil {
 		writeErr(w, http.StatusUnauthorized, err)
 		return
@@ -376,7 +439,7 @@ func (h *Host) persistRunFailure(ctx context.Context, tenant, runID, step, code 
 }
 
 func (h *Host) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
-	claims, err := h.runClaims(r)
+	claims, err := h.runClaims(r, "agent.draft")
 	if err != nil {
 		writeErr(w, http.StatusUnauthorized, err)
 		return
@@ -438,7 +501,10 @@ func (h *Host) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
 			TenantID: claims.Tenant, Purpose: "evidence_backed_dispute_reply",
 			Prompt: prompt.String(), Evidence: passages, InvoiceRef: inv.Number,
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		return providers.ValidateInferenceResponse(out)
 	})
 	if err != nil {
 		writeErr(w, statusForError(err), err)
@@ -455,7 +521,7 @@ func truncateForPrompt(s string, n int) string {
 }
 
 func (h *Host) handleAgentProposal(w http.ResponseWriter, r *http.Request) {
-	claims, err := h.runClaims(r)
+	claims, err := h.runClaims(r, "agent.proposal.submit")
 	if err != nil {
 		writeErr(w, http.StatusUnauthorized, err)
 		return
@@ -478,12 +544,12 @@ func (h *Host) handleAgentProposal(w http.ResponseWriter, r *http.Request) {
 	}
 	p.InvoiceRef = run.InvoiceID
 	out, err := execa.InvokeCommand(r.Context(), h.Exec, h.Bundle.SubmitProposalOp,
-		claims.Tenant, claims.Principal, app.ProposalSubmitInput{RunID: claims.RunID, Proposal: p})
+		claims.Tenant, claims.Subject, app.ProposalSubmitInput{RunID: claims.RunID, Proposal: p})
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrNoGoverningSOW), errors.Is(err, domain.ErrAmbiguousGoverningSOW):
 			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedGoverningSOWAmbiguous)
-		case errors.Is(err, domain.ErrUnverifiedEvidence):
+		case errors.Is(err, domain.ErrUnverifiedEvidence), errors.Is(err, app.ErrEvidenceUnverifiable):
 			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedBoxUnverifiable)
 		}
 		writeErr(w, statusForError(err), err)
@@ -528,32 +594,106 @@ func (h *Host) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		Type string `json:"type"`
 		Data struct {
 			Object struct {
-				Metadata struct {
-					TenantID string `json:"tenant_id"`
-				} `json:"metadata"`
+				ID           string `json:"id"`
+				Customer     string `json:"customer"`
+				Subscription string `json:"subscription"`
+				Status       string `json:"status"`
 			} `json:"object"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &ev); err != nil || ev.ID == "" || ev.Type == "" || ev.Data.Object.Metadata.TenantID == "" {
+	if err := json.Unmarshal(raw, &ev); err != nil || ev.ID == "" || ev.Type == "" {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("malformed stripe webhook"))
 		return
 	}
+	q := store.FromPGPool(h.Pool)
+	tenant := ""
+	if ev.Data.Object.ID != "" {
+		if found, rerr := store.TenantForCheckout(r.Context(), q, ev.Data.Object.ID); rerr == nil && found != "" {
+			tenant = found
+		}
+	}
+	if tenant == "" && ev.Data.Object.Customer != "" {
+		if found, rerr := store.TenantForStripeCustomer(r.Context(), q, ev.Data.Object.Customer); rerr == nil && found != "" {
+			tenant = found
+		}
+	}
+	if tenant == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("stripe event does not match a known CHASE checkout/customer"))
+		return
+	}
 	var inserted bool
-	if err := store.InTenantTx(r.Context(), h.Pool, ev.Data.Object.Metadata.TenantID, func(db store.DB) error {
+	if err := store.InTenantTx(r.Context(), h.Pool, tenant, func(db store.DB) error {
 		var ierr error
-		inserted, ierr = store.InsertStripeEvent(r.Context(), db,
-			ev.Data.Object.Metadata.TenantID, ev.ID, ev.Type)
+		inserted, ierr = store.InsertStripeEvent(r.Context(), db, tenant, ev.ID, ev.Type)
 		if ierr != nil || !inserted {
 			return ierr
 		}
-		return store.AddAudit(r.Context(), db, ev.Data.Object.Metadata.TenantID,
-			"stripe-webhook", "stripe.event", ev.ID,
-			map[string]any{"type": ev.Type})
+		plan := "standard"
+		if ev.Data.Object.ID != "" {
+			var sessionTenant, checkoutPlan string
+			err := db.QueryRow(r.Context(),
+				`SELECT tenant_id, plan FROM chase_stripe_checkouts WHERE session_id = $1`,
+				ev.Data.Object.ID).Scan(&sessionTenant, &checkoutPlan)
+			if err == nil {
+				if sessionTenant != tenant {
+					return fmt.Errorf("stripe checkout tenant mismatch")
+				}
+				if checkoutPlan != "" {
+					plan = checkoutPlan
+				}
+			} else if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+		}
+		if err := applyStripeEntitlement(r.Context(), db, tenant, plan, ev.Type,
+			ev.Data.Object.ID, ev.Data.Object.Customer, ev.Data.Object.Subscription, ev.Data.Object.Status); err != nil {
+			return err
+		}
+		return store.AddAudit(r.Context(), db, tenant, "stripe-webhook",
+			"stripe.event", ev.ID, map[string]any{"type": ev.Type})
 	}); err != nil {
 		writeErr(w, statusForError(err), err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"received": true, "duplicate": !inserted, "event_id": ev.ID})
+}
+
+func applyStripeEntitlement(ctx context.Context, db store.DB, tenant, plan, eventType, sessionID, customer, subscription, status string) error {
+	switch eventType {
+	case "checkout.session.completed":
+		if customer == "" {
+			return fmt.Errorf("checkout.session event missing customer")
+		}
+		if sessionID != "" {
+			if err := store.SetStripeCheckoutCustomer(ctx, db, sessionID, customer, "completed"); err != nil {
+				return err
+			}
+		}
+		if err := store.UpsertStripeCustomer(ctx, db, tenant, customer); err != nil {
+			return err
+		}
+		return store.UpsertEntitlement(ctx, db, tenant, plan, "active", customer, subscription)
+	case "customer.subscription.created", "customer.subscription.updated":
+		if customer == "" {
+			return fmt.Errorf("subscription event missing customer")
+		}
+		entStatus := "active"
+		switch status {
+		case "active", "trialing":
+			entStatus = "active"
+		case "past_due", "unpaid", "incomplete":
+			entStatus = "past_due"
+		case "canceled", "incomplete_expired":
+			entStatus = "canceled"
+		default:
+			entStatus = "unknown"
+		}
+		return store.UpsertEntitlement(ctx, db, tenant, plan, entStatus, customer, subscription)
+	case "customer.subscription.deleted":
+		return store.UpsertEntitlement(ctx, db, tenant, plan, "canceled", customer, subscription)
+	default:
+		return nil
+	}
 }
 
 func (h *Host) handleResendWebhook(w http.ResponseWriter, r *http.Request) {
@@ -562,8 +702,9 @@ func (h *Host) handleResendWebhook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	eventID := strings.TrimSpace(r.Header.Get("svix-id"))
 	if err := providers.VerifyResendSignature(
-		r.Header.Get("svix-id"), r.Header.Get("svix-timestamp"), r.Header.Get("svix-signature"),
+		eventID, r.Header.Get("svix-timestamp"), r.Header.Get("svix-signature"),
 		raw, h.Cfg.ResendWebhookSecret, time.Now().UTC(), 5*time.Minute); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -571,19 +712,18 @@ func (h *Host) handleResendWebhook(w http.ResponseWriter, r *http.Request) {
 	var ev struct {
 		Type string `json:"type"`
 		Data struct {
-			TenantID string `json:"tenant_id"`
-			EmailID  string `json:"email_id"`
+			EmailID string `json:"email_id"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &ev); err != nil || ev.Type == "" {
+	if err := json.Unmarshal(raw, &ev); err != nil || ev.Type == "" || ev.Data.EmailID == "" || eventID == "" {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("malformed resend webhook"))
 		return
 	}
-	tenant := ev.Data.TenantID
-	if tenant == "" {
-		tenant = h.Cfg.TenantID
+	tenant, err := store.TenantForNotification(r.Context(), store.FromPGPool(h.Pool), ev.Data.EmailID)
+	if err != nil || tenant == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("resend event does not match a known CHASE notification"))
+		return
 	}
-	eventID := r.Header.Get("svix-id")
 	var inserted bool
 	if err := store.InTenantTx(r.Context(), h.Pool, tenant, func(db store.DB) error {
 		var ierr error
@@ -601,10 +741,10 @@ func (h *Host) handleResendWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func appNotificationRequest(tenant, owner, invoiceID string) providers.ResendRequest {
+	_ = owner
 	return providers.ResendRequest{
-		TenantID: tenant, To: owner, Subject: "Approval needed: invoice " + invoiceID,
-		Text: "CHASE prepared an evidence-backed response for invoice " + invoiceID + ". Review and approve it in CHASE Core.",
-		Kind: "approval-needed",
+		TenantID: tenant, InvoiceID: invoiceID,
+		Kind: providers.NotificationApprovalNeeded,
 	}
 }
 
@@ -619,7 +759,9 @@ func statusForError(err error) int {
 	case errors.Is(err, domain.ErrInvalidProposal), errors.Is(err, domain.ErrInvalidApprovalPayload),
 		errors.Is(err, domain.ErrEscalationReasonRequired):
 		return http.StatusUnprocessableEntity
-	case errors.Is(err, security.ErrServiceTokenInvalid), errors.Is(err, security.ErrServiceTokenExpired), errors.Is(err, security.ErrServiceTokenAudience):
+	case errors.Is(err, security.ErrComponentTokenInvalid), errors.Is(err, security.ErrComponentTokenExpired),
+		errors.Is(err, security.ErrCoreTokenInvalid), errors.Is(err, security.ErrCoreTokenExpired),
+		errors.Is(err, security.ErrCoreTokenAudience), errors.Is(err, security.ErrCoreTokenOperation):
 		return http.StatusUnauthorized
 	case errors.Is(err, execa.ErrDenied):
 		return http.StatusForbidden

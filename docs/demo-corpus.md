@@ -33,4 +33,4 @@ Per the final critical-path amendment in `plans/prompt3_min2_review.md`:
 
 `internal/evidence/pdf.go` builds and extracts text-native PDFs with page boundaries; OCR is deliberately out of scope. `internal/evidence.DemoChunks` keeps document ID, Box file/version, content hash, chunk ID, page, and section with every chunk.
 
-The expected-results manifest is kept outside the agent runtime context; the local synthetic fixtures are not used to tell the agent the answer.
+The complete Owner-browser corpus packet is `docs/demo-corpus-delivery.md` (14 messages across 5 threads). The expected-results manifest is kept outside the agent runtime context; the local synthetic fixtures are not used to tell the agent the answer.

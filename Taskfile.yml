@@ -48,7 +48,23 @@ tasks:
   acceptance:
     desc: Golden path + RLS + adversarial + provider tests on disposable PostgreSQL 18
     cmds:
-      - ./scripts/test-db.sh -v -run 'TestGoldenPath|TestRole2A|TestTenantRLS|TestDashboardBlocked|TestPaymentClaim|TestStripe|TestHostBuild|TestGmailSync|TestWebhook|TestEmbeddedUI'
+      - ./scripts/test-db.sh -v
+
+  security:test:
+    desc: P0 identity, component-token, Gmail and worker negative tests on disposable PostgreSQL 18
+    cmds:
+      - ./scripts/test-db.sh -v -run 'TestOIDC|TestGoogleOIDC|TestCoreToken|TestComponentCannot|TestProviderWorker|TestNotificationWorker|TestGmailOAuth|TestCSRF|TestGmailCapabilityRejects'
+
+  rls:test:
+    desc: Full-table NOBYPASSRLS tenant isolation and composite FK matrix on disposable PostgreSQL 18
+    cmds:
+      - ./scripts/test-db.sh -v -run 'TestFullTenantRLSMatrix|TestTenantRLSIsolation'
+
+  admission:check:
+    desc: P2-07 admission applicability check (standalone host is documented N/A)
+    cmds:
+      - test -f docs/admission-decision.md
+      - grep -q 'not required for the current runtime/local path' docs/admission-decision.md
 
   corpus:verify:
     desc: Verify deterministic synthetic evidence corpus metadata
@@ -109,7 +125,7 @@ tasks:
     desc: Run and capture local acceptance evidence
     cmds:
       - mkdir -p plans/evidence
-      - ./scripts/test-db.sh -v -run 'TestGoldenPath|TestRole2A|TestTenantRLS|TestDashboardBlocked|TestPaymentClaim|TestStripe|TestHostBuild|TestGmailSync|TestWebhook|TestEmbeddedUI' > "plans/evidence/acceptance-$(date -u +%Y%m%dT%H%M%SZ).log" 2>&1
+      - ./scripts/test-db.sh -v > "plans/evidence/acceptance-$(date -u +%Y%m%dT%H%M%SZ).log" 2>&1
 
   verify:
     desc: Static + hermetic test verification

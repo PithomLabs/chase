@@ -25,6 +25,8 @@ type Bundle struct {
 	SubmitProposalOp execa.CommandOp[ProposalSubmitInput, ProposalSubmitOutput]
 	DecideApprovalOp execa.CommandOp[ApprovalDecisionInput, ApprovalDecisionOutput]
 	EscalateOp       execa.CommandOp[EscalationInput, EscalationOutput]
+	GmailSyncOp      execa.CommandOp[GmailSyncInput, GmailSyncOutput]
+	StripeCheckoutOp execa.CommandOp[StripeCheckoutInput, StripeCheckoutOutput]
 
 	GmailSendFlowRef      sdk.AsyncOperationRef[GmailSendInput]
 	GmailSendFlowSpec     sdk.Spec[GmailSendInput]
@@ -151,6 +153,9 @@ func Build(svc *Service) (*Bundle, error) {
 		}
 		switch in.Decision {
 		case "approve":
+			if !svc.GmailSendEnabled {
+				return ApprovalDecisionOutput{}, fmt.Errorf("Gmail sending is disabled pending Owner Gmail Option A/B decision")
+			}
 			if in.PayloadDigest != "" && in.PayloadDigest != approval.PayloadDigest {
 				return ApprovalDecisionOutput{}, domain.ErrApprovalPayloadChanged
 			}
@@ -204,6 +209,57 @@ func Build(svc *Service) (*Bundle, error) {
 	b.EscalateOp = execa.CommandOp[EscalationInput, EscalationOutput]{
 		Ref:  sdk.Command[EscalationInput, EscalationOutput](b.App, OpEscalate, escSpec, escHandler),
 		Spec: escSpec, Handler: escHandler,
+	}
+
+	syncSpec := sdk.Spec[GmailSyncInput]{
+		Permission: PermGmailSync,
+		LogicalKey: func(in GmailSyncInput) string { return "gmail-sync" },
+	}
+	syncHandler := func(ctx sdk.Writer, in GmailSyncInput) (GmailSyncOutput, error) {
+		if svc.SyncGmail == nil {
+			return GmailSyncOutput{}, fmt.Errorf("Gmail sync unavailable")
+		}
+		n, err := svc.SyncGmail(ctx.Context(), ctx.Identity().Tenant)
+		if err != nil {
+			return GmailSyncOutput{}, err
+		}
+		return GmailSyncOutput{Fetched: n}, nil
+	}
+	b.GmailSyncOp = execa.CommandOp[GmailSyncInput, GmailSyncOutput]{
+		Ref:  sdk.Command[GmailSyncInput, GmailSyncOutput](b.App, OpGmailSync, syncSpec, syncHandler),
+		Spec: syncSpec, Handler: syncHandler,
+	}
+
+	stripeSpec := sdk.Spec[StripeCheckoutInput]{
+		Permission: PermStripeCheckout,
+		LogicalKey: func(in StripeCheckoutInput) string { return "chase-saas-subscription" },
+	}
+	stripeHandler := func(ctx sdk.Writer, in StripeCheckoutInput) (StripeCheckoutOutput, error) {
+		db := store.FromSDKWrite(ctx.DB())
+		tenantID := ctx.Identity().Tenant
+		tenant, err := store.GetTenant(ctx.Context(), db, tenantID)
+		if err != nil {
+			return StripeCheckoutOutput{}, err
+		}
+		if in.Plan != "" && in.Plan != "standard" {
+			return StripeCheckoutOutput{}, fmt.Errorf("unsupported CHASE subscription plan %q", in.Plan)
+		}
+		out, err := svc.StripeCheckout(ctx.Context(), tenantID, tenant.OwnerEmail, "standard")
+		if err != nil {
+			return StripeCheckoutOutput{}, err
+		}
+		if err := store.UpsertStripeCheckout(ctx.Context(), db, out.SessionID, tenantID, "standard", "", ""); err != nil {
+			return StripeCheckoutOutput{}, err
+		}
+		if err := store.AddAudit(ctx.Context(), db, tenantID, "chase-core", "stripe.checkout.created", out.SessionID,
+			map[string]any{"plan": "standard"}); err != nil {
+			return StripeCheckoutOutput{}, err
+		}
+		return out, nil
+	}
+	b.StripeCheckoutOp = execa.CommandOp[StripeCheckoutInput, StripeCheckoutOutput]{
+		Ref:  sdk.Command[StripeCheckoutInput, StripeCheckoutOutput](b.App, OpStripeCheckout, stripeSpec, stripeHandler),
+		Spec: stripeSpec, Handler: stripeHandler,
 	}
 
 	// --- Flow ---

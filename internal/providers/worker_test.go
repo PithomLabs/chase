@@ -2,11 +2,15 @@ package providers
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,58 +24,137 @@ func fxConnForTest(origin string) (*fx.Conn, error) {
 	return fx.NewConn(&http.Client{Timeout: 5 * time.Second}, origin, 1<<20)
 }
 
-func testCodec(t *testing.T) *security.ServiceTokenCodec {
+func testCoreTokens(t *testing.T) (*security.CoreTokenIssuer, *security.CoreTokenVerifier) {
 	t.Helper()
-	c, err := security.NewServiceTokenCodec([]byte("01234567890123456789012345678901"))
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return c
+	iss, err := security.NewCoreTokenIssuer(priv, "core-v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ver, err := security.NewCoreTokenVerifier(map[string]ed25519.PublicKey{"core-v1": pub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return iss, ver
 }
 
-func TestProviderWorkerRequiresServiceToken(t *testing.T) {
-	codec := testCodec(t)
+func signedResolver(t *testing.T, iss *security.CoreTokenIssuer, audience, subject string, ops ...string) TokenResolver {
+	t.Helper()
+	return func(ctx context.Context, tenant, operation string) (string, error) {
+		useOps := ops
+		if len(useOps) == 0 {
+			useOps = []string{operation}
+		}
+		return iss.Sign(security.CoreTokenClaims{
+			Audience: audience, Subject: subject, Tenant: tenant,
+			Operations: useOps, ExpiresAt: time.Now().Add(time.Minute).Unix(),
+		})
+	}
+}
+
+func TestProviderWorkerRequiresCoreToken(t *testing.T) {
+	iss, ver := testCoreTokens(t)
 	box := NewLocalBoxOps()
-	box.PutFile("f1", "v1", "SOW", "hello")
-	ts := httptest.NewServer((&ProviderServer{Tokens: codec, Box: box}).Handler())
+	box.PutFileInFolder("f1", "v1", "tenant-root", "SOW", "hello")
+	ts := httptest.NewServer((&ProviderServer{Tokens: ver, Box: box}).Handler())
 	defer ts.Close()
 	conn, err := fxConnForTest(ts.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	unauth := NewProviderClient(conn, func(context.Context, string) (string, error) { return "bogus", nil })
-	if _, err := unauth.BoxVerify(context.Background(), BoxVerifyRequest{TenantID: "t1", BoxFileID: "f1", BoxVersionID: "v1"}); err == nil {
-		t.Fatal("bogus service token accepted")
+	unauth := NewProviderClient(conn, func(context.Context, string, string) (string, error) {
+		return "bogus", nil
+	})
+	if _, err := unauth.BoxVerify(context.Background(), BoxVerifyRequest{TenantID: "t1", TenantRootID: "tenant-root", BoxFileID: "f1", BoxVersionID: "v1"}); err == nil {
+		t.Fatal("bogus Core token accepted")
 	}
-	tok, err := codec.Sign(security.ServiceClaims{
-		Tenant: "t1", Principal: "core", Audience: ProviderAudience, Role: "core",
+	authed := NewProviderClient(conn,
+		signedResolver(t, iss, ProviderAudience, security.ComponentProvider, "box.verify"))
+	got, err := authed.BoxVerify(context.Background(), BoxVerifyRequest{TenantID: "t1", TenantRootID: "tenant-root", BoxFileID: "f1", BoxVersionID: "v1"})
+	if err != nil || !got.Verified || got.Name != "SOW" {
+		t.Fatalf("BoxVerify = %+v, %v", got, err)
+	}
+}
+
+func TestProviderWorkerRejectsWrongTenantAndOperation(t *testing.T) {
+	iss, ver := testCoreTokens(t)
+	box := NewLocalBoxOps()
+	box.PutFileInFolder("f1", "v1", "tenant-root", "SOW", "hello")
+	ts := httptest.NewServer((&ProviderServer{Tokens: ver, Box: box}).Handler())
+	defer ts.Close()
+	conn, _ := fxConnForTest(ts.URL)
+	fixedTenantResolver := func(ctx context.Context, tenant, operation string) (string, error) {
+		return iss.Sign(security.CoreTokenClaims{
+			Audience: ProviderAudience, Subject: security.ComponentProvider,
+			Tenant: "t1", Operations: []string{operation},
+			ExpiresAt: time.Now().Add(time.Minute).Unix(),
+		})
+	}
+	client := NewProviderClient(conn, fixedTenantResolver)
+	if _, err := client.BoxVerify(context.Background(), BoxVerifyRequest{TenantID: "tenant-b", TenantRootID: "tenant-root", BoxFileID: "f1", BoxVersionID: "v1"}); err == nil {
+		t.Fatal("tenant mismatch in request body accepted")
+	}
+	// A token for a different operation cannot call box.verify.
+	wrongOp := NewProviderClient(conn,
+		signedResolver(t, iss, ProviderAudience, security.ComponentProvider, "pinecone.query"))
+	if _, err := wrongOp.BoxVerify(context.Background(), BoxVerifyRequest{TenantID: "t1", TenantRootID: "tenant-root", BoxFileID: "f1", BoxVersionID: "v1"}); err == nil {
+		t.Fatal("wrong operation token accepted")
+	}
+}
+
+func TestNotificationWorkerRequiresTemplateOnly(t *testing.T) {
+	iss, ver := testCoreTokens(t)
+	resend := NewLocalResendOps()
+	ts := httptest.NewServer((&NotificationServer{
+		Tokens: ver, Resend: resend, OwnerEmail: "owner@acme.test",
+	}).Handler())
+	defer ts.Close()
+	conn, _ := fxConnForTest(ts.URL)
+	_ = conn
+	tok, err := iss.Sign(security.CoreTokenClaims{
+		Audience: NotificationAudience, Subject: security.ComponentNotification,
+		Tenant: "t1", Operations: []string{"resend.approval-needed"},
+		ExpiresAt: time.Now().Add(time.Minute).Unix(),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	authed := NewProviderClient(conn, func(context.Context, string) (string, error) { return tok, nil })
-	got, err := authed.BoxVerify(context.Background(), BoxVerifyRequest{TenantID: "t1", BoxFileID: "f1", BoxVersionID: "v1"})
-	if err != nil || !got.Verified || got.Name != "SOW" {
-		t.Fatalf("BoxVerify = %+v, %v", got, err)
+	post := func(body string) int {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/resend/approval-needed", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(ServiceHeader, tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
 	}
-	if _, err := authed.BoxVerify(context.Background(), BoxVerifyRequest{TenantID: "other", BoxFileID: "f1", BoxVersionID: "v1"}); err == nil {
-		t.Fatal("cross-tenant body tenant was accepted")
+	// Arbitrary caller-supplied recipient/subject/body must be rejected as
+	// unknown fields (the closed request carries only invoice_id/kind).
+	if code := post(`{"tenant_id":"t1","invoice_id":"INV-1","kind":"approval-needed","to":"attacker@example.test","subject":"spam","text":"body"}`); code < 400 {
+		t.Fatalf("caller-supplied notification fields accepted: HTTP %d", code)
 	}
-}
-
-func TestProviderWorkerTenantComesFromToken(t *testing.T) {
-	codec := testCodec(t)
-	box := NewLocalBoxOps()
-	box.PutFile("f1", "v1", "SOW", "hello")
-	ts := httptest.NewServer((&ProviderServer{Tokens: codec, Box: box}).Handler())
-	defer ts.Close()
-	tok, _ := codec.Sign(security.ServiceClaims{
-		Tenant: "tenant-a", Principal: "core", Audience: ProviderAudience, Role: "core",
-	})
-	conn, _ := fxConnForTest(ts.URL)
-	client := NewProviderClient(conn, func(context.Context, string) (string, error) { return tok, nil })
-	if _, err := client.BoxVerify(context.Background(), BoxVerifyRequest{TenantID: "tenant-b", BoxFileID: "f1", BoxVersionID: "v1"}); err == nil {
-		t.Fatal("worker accepted body tenant differing from token tenant")
+	if len(resend.Sent) != 0 {
+		t.Fatalf("resend sent = %d, want 0", len(resend.Sent))
+	}
+	if code := post(`{"tenant_id":"t1","invoice_id":"INV-1","kind":"other"}`); code < 400 {
+		t.Fatalf("unsupported notification kind accepted: HTTP %d", code)
+	}
+	if code := post(`{"tenant_id":"t1","invoice_id":"INV-1","kind":"approval-needed"}`); code != 200 {
+		t.Fatalf("valid notification HTTP %d", code)
+	}
+	if len(resend.Sent) != 1 {
+		t.Fatalf("resend sent = %d, want 1", len(resend.Sent))
+	}
+	got := resend.Sent[0]
+	if got.To != "owner@acme.test" || got.Subject != "Approval needed: invoice INV-1" ||
+		!strings.Contains(got.Text, "INV-1") || got.Kind != NotificationApprovalNeeded {
+		t.Fatalf("notification template = %+v", got)
 	}
 }
 
@@ -82,7 +165,7 @@ func TestLocalPineconeQueryMetadata(t *testing.T) {
 			{ID: "c1", Text: "The governing agreement says net 15 payment terms.", DocumentID: "d1",
 				BoxFileID: "f1", BoxVersionID: "v1", ContentHash: "h1", Page: 2, Section: "Payment"},
 			{ID: "c2", Text: "A separate logo project is unrelated.", DocumentID: "d2",
-				BoxFileID: "f2", BoxVersionID: "v2", ContentHash: "h2", Page: 1},
+				BoxFileID: "f2", BoxVersionID: "v2", ContentHash: "h2", Page: 1, Section: "Other"},
 		},
 	})
 	if err != nil {
@@ -97,7 +180,6 @@ func TestLocalPineconeQueryMetadata(t *testing.T) {
 	if len(res.Candidates) != 1 || res.Candidates[0].DocumentID != "d1" || res.Candidates[0].Page != 2 {
 		t.Fatalf("candidates = %+v", res.Candidates)
 	}
-	// Another tenant's namespace is isolated.
 	res2, err := ops.Query(context.Background(), PineconeQueryRequest{
 		TenantID: "t2", Namespace: "t2", Query: "governing payment terms net 15", TopK: 5,
 	})
@@ -109,9 +191,12 @@ func TestLocalPineconeQueryMetadata(t *testing.T) {
 func TestGmailCapabilityCallAndClassify(t *testing.T) {
 	var gotPath string
 	var rawBody []byte
+	var mu sync.Mutex
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		gotPath = r.URL.Path
 		rawBody, _ = io.ReadAll(r.Body)
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"gm-1","threadId":"th-1"}`))
 	}))
@@ -129,19 +214,133 @@ func TestGmailCapabilityCallAndClassify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Call: %v", err)
 	}
+	mu.Lock()
+	defer mu.Unlock()
 	if gotPath != "/gmail/v1/users/me/messages/send" {
 		t.Fatalf("gmail path = %q", gotPath)
 	}
-	if resp.ProviderMessageID != "gm-1" || resp.ThreadID != "th-1" || resp.EffectID != "effect-1" || resp.Status != "applied" {
-		t.Fatalf("response = %+v", resp)
-	}
 	if len(rawBody) == 0 || !strings.Contains(string(rawBody), "raw") {
 		t.Fatalf("send body = %q", rawBody)
+	}
+	if resp.ProviderMessageID != "gm-1" || resp.ThreadID != "th-1" || resp.EffectID != "effect-1" || resp.Status != "applied" {
+		t.Fatalf("response = %+v", resp)
 	}
 	if got := cap.Classify(&ProviderHTTPError{Op: "x", Status: 400}); got != sdk.OutcomeNotApplied {
 		t.Fatalf("classify 400 = %v", got)
 	}
 	if got := cap.Classify(errors.New("network")); got != sdk.OutcomeUnknown {
 		t.Fatalf("classify network = %v", got)
+	}
+}
+
+func TestDecodeBoundedRejectsEmptyAndTrailing(t *testing.T) {
+	for _, body := range []string{"", "  ", `{"box_file_id":"f1"} {"x":1}`} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		var out BoxVerifyRequest
+		if decodeBounded(rec, req, &out) {
+			t.Errorf("decodeBounded accepted %q", body)
+		}
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"box_file_id":"f1"}`))
+	var out BoxVerifyRequest
+	if !decodeBounded(rec, req, &out) || out.BoxFileID != "f1" {
+		t.Fatalf("valid body rejected: %+v", out)
+	}
+}
+
+func TestInferenceWorkerRejectsMalformedAndOversize(t *testing.T) {
+	iss, ver := testCoreTokens(t)
+	ts := httptest.NewServer((&InferenceServer{Tokens: ver, Inference: NewLocalInferenceOps()}).Handler())
+	defer ts.Close()
+	tok, err := iss.Sign(security.CoreTokenClaims{
+		Audience: InferenceAudience, Subject: security.ComponentInference,
+		Tenant: "t1", Operations: []string{"infer"},
+		ExpiresAt: time.Now().Add(time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(body string) int {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/infer", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(ServiceHeader, tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+	if code := post(`{"tenant_id":"t1","purpose":"draft","prompt":"x","invoice_ref":"INV-1"}`); code != 200 {
+		t.Fatalf("valid inference request status = %d", code)
+	}
+	if code := post(`{"tenant_id":"t1","purpose":"draft","prompt":"x","invoice_ref":"INV-1","extra":true}`); code != 400 {
+		t.Fatalf("unknown-field request status = %d, want 400", code)
+	}
+	if code := post(`{"tenant_id":"t1","purpose":"draft","invoice_ref":"INV-1"}`); code != 422 {
+		t.Fatalf("missing-prompt request status = %d, want 422", code)
+	}
+	big := strings.Repeat("a", MaxInferencePromptBytes+1)
+	reqBody, _ := json.Marshal(InferenceRequest{
+		TenantID: "t1", Purpose: "draft", Prompt: big, InvoiceRef: "INV-1",
+	})
+	if code := post(string(reqBody)); code != 422 {
+		t.Fatalf("oversize prompt status = %d, want 422", code)
+	}
+}
+
+func TestLiveInferenceRejectsMalformedModelOutput(t *testing.T) {
+	for name, content := range map[string]string{
+		"not-json":         "this is not json",
+		"missing-body":     `{"subject":"Re: Invoice"}`,
+		"unknown-field":    `{"subject":"Re: Invoice","body":"ok","extra":"nope"}`,
+		"too-long-subject": `{"subject":"` + strings.Repeat("x", MaxInferenceSubjectBytes+1) + `","body":"ok"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{"message": map[string]string{"content": content}}},
+				})
+			}))
+			defer srv.Close()
+			ops := &LiveInferenceOps{BaseURL: srv.URL, Model: "test-model"}
+			if _, err := ops.Infer(context.Background(), InferenceRequest{
+				TenantID: "t1", Purpose: "draft", Prompt: "draft this", InvoiceRef: "INV-1",
+			}); err == nil {
+				t.Fatalf("malformed model output %s accepted", name)
+			}
+		})
+	}
+}
+
+func TestGmailCapabilityRejectsHeaderInjection(t *testing.T) {
+	hits := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+	conn, err := fxConnForTest(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cap := NewGmailSendCapability()
+	cases := []GmailSendRequest{
+		{Recipient: "billing@acme.test\r\nBcc: evil@example.test", Subject: "s", Body: "b"},
+		{Recipient: "not-an-email", Subject: "s", Body: "b"},
+		{Recipient: "billing@acme.test", Subject: "s\r\nX-Evil: 1", Body: "b"},
+		{Recipient: "billing@acme.test", Subject: "s", Body: "b", MessageID: "m@test\r\nBcc: evil@example.test"},
+	}
+	for _, req := range cases {
+		if _, err := cap.Call(context.Background(), conn, req, "eff-1"); err == nil {
+			t.Errorf("unsafe Gmail request accepted: %+v", req)
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("provider hits = %d, want 0 for rejected headers", hits)
 	}
 }

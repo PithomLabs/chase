@@ -34,9 +34,13 @@ Live gates remain owner-terminal and are not satisfied by local fixtures.
 Required configuration categories (see README for the complete list):
 - PostgreSQL 18 connection (`CHASE_DATABASE_URL`, `CHASE_DB_MODE=neon` in the
   live environment)
-- Core service and Gmail configuration (`CHASE_SERVICE_TOKEN_SECRET`,
-  `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `CHASE_GMAIL_KEY`,
-  `CHASE_GMAIL_KEY_VERSION`)
+- Core and component identity configuration (`CHASE_CORE_SIGNING_KEY`,
+  `CHASE_CORE_SIGNING_KID`, `CHASE_CORE_PUBLIC_KEYS`, `CHASE_AGENT_PRIVATE_KEY`,
+  `CHASE_AGENT_PUBLIC_KEY`, `CHASE_PROVIDER_PUBLIC_KEY`,
+  `CHASE_NOTIFICATION_PUBLIC_KEY`, `CHASE_INFERENCE_PUBLIC_KEY`)
+- Google OAuth/OIDC and Gmail configuration (`GOOGLE_CLIENT_ID`,
+  `GOOGLE_CLIENT_SECRET`, `CHASE_GMAIL_KEY`, `CHASE_GMAIL_KEY_VERSION`,
+  `CHASE_GMAIL_SEND_MODE`)
 - Provider Worker credentials (`BOX_ACCESS_TOKEN`, `PINECONE_API_KEY`,
   `PINECONE_INDEX_HOST`, `STRIPE_SECRET_KEY`, `STRIPE_PRICE_ID`)
 - Notification credentials (`RESEND_API_KEY`)

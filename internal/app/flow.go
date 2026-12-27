@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/PithomLabs/miniapp-studio/flowtranslate"
@@ -85,30 +86,14 @@ func chaseApprovalFlowHandler(ctx sdk.Run, in GmailSendInput) (GmailSendOutput, 
 	_ = sig
 
 	applied, err := sdk.TxApprovalAs(ctx, "apply_approval", "chase.send.approval", func(w sdk.Writer) (string, error) {
-		if _, err := w.DB().Exec(w.Context(), `UPDATE chase_approvals
-SET status = 'approved', consumed_at = now()
-WHERE tenant_id = $1 AND id = $2 AND status = 'pending'
-  AND consumed_at IS NULL AND payload_digest = $3`,
-			in.TenantID, in.ApprovalID, in.PayloadDigest); err != nil {
-			return "", err
-		}
-		if _, err := w.DB().Exec(w.Context(), `UPDATE chase_proposals
-SET status = 'approved' WHERE tenant_id = $1 AND id = $2`,
-			in.TenantID, in.ProposalID); err != nil {
-			return "", err
-		}
-		if _, err := w.DB().Exec(w.Context(), `INSERT INTO chase_external_actions
-(id, tenant_id, approval_id, effect_id, provider, status)
-VALUES ($1, $2, $3, '', 'gmail', 'pending') ON CONFLICT (id) DO NOTHING`,
-			in.ActionID, in.TenantID, in.ApprovalID); err != nil {
-			return "", err
-		}
-		return in.ActionID, nil
+		return applyApprovalTx(w.Context(), store.FromSDKWrite(w.DB()), in)
 	})
 	if err != nil {
 		return GmailSendOutput{}, err
 	}
-	_ = applied
+	if applied != in.ActionID {
+		return GmailSendOutput{}, fmt.Errorf("applied action mismatch: %q != %q", applied, in.ActionID)
+	}
 
 	sendReq := providers.GmailSendRequest{
 		TenantID: in.TenantID, InvoiceID: in.InvoiceID, ApprovalID: in.ApprovalID,
@@ -129,24 +114,7 @@ VALUES ($1, $2, $3, '', 'gmail', 'pending') ON CONFLICT (id) DO NOTHING`,
 	}
 
 	out, err := sdk.TxAs(ctx, "record_send_result", func(w sdk.Writer) (GmailSendOutput, error) {
-		if _, err := w.DB().Exec(w.Context(), `UPDATE chase_external_actions
-SET status = 'applied', provider_ref = $1, thread_id = $2, effect_id = $3,
-    evidence = 'gmail:applied', updated_at = now()
-WHERE tenant_id = $4 AND id = $5`,
-			resp.ProviderMessageID, resp.ThreadID, resp.EffectID, in.TenantID, in.ActionID); err != nil {
-			return GmailSendOutput{}, err
-		}
-		if _, err := w.DB().Exec(w.Context(), `INSERT INTO chase_send_receipts
-(id, tenant_id, effect_id, provider_message_id, thread_id)
-VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING`,
-			"rcpt_"+in.ActionID, in.TenantID, resp.EffectID,
-			resp.ProviderMessageID, resp.ThreadID); err != nil {
-			return GmailSendOutput{}, err
-		}
-		return GmailSendOutput{
-			Status: "applied", ProviderMessageID: resp.ProviderMessageID,
-			ThreadID: resp.ThreadID, ActionID: in.ActionID, EffectID: resp.EffectID,
-		}, nil
+		return recordGmailResultTx(w.Context(), store.FromSDKWrite(w.DB()), in, resp)
 	})
 	if err != nil {
 		return GmailSendOutput{}, err

@@ -21,10 +21,11 @@ import (
 )
 
 type Config struct {
-	CoreURL    string
-	PollToken  string
-	HTTPClient *http.Client
-	MaxBackoff time.Duration
+	CoreURL     string
+	PollToken   string
+	TokenSource func(context.Context) (string, error)
+	HTTPClient  *http.Client
+	MaxBackoff  time.Duration
 }
 
 type Client struct {
@@ -33,8 +34,8 @@ type Client struct {
 
 func New(cfg Config) (*Client, error) {
 	cfg.CoreURL = strings.TrimRight(strings.TrimSpace(cfg.CoreURL), "/")
-	if cfg.CoreURL == "" || strings.TrimSpace(cfg.PollToken) == "" {
-		return nil, fmt.Errorf("agent: CoreURL and PollToken required")
+	if cfg.CoreURL == "" || (strings.TrimSpace(cfg.PollToken) == "" && cfg.TokenSource == nil) {
+		return nil, fmt.Errorf("agent: CoreURL and PollToken or TokenSource required")
 	}
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: 45 * time.Second}
@@ -95,8 +96,16 @@ func (c *Client) post(ctx context.Context, path, token string, in, out any) erro
 // Poll performs one bounded long-poll. A nil run means the Core's poll window
 // expired with no queued work; callers immediately reconnect.
 func (c *Client) Poll(ctx context.Context) (*PollResponse, error) {
+	token := c.cfg.PollToken
+	if c.cfg.TokenSource != nil {
+		var err error
+		token, err = c.cfg.TokenSource(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("agent poll token: %w", err)
+		}
+	}
 	var out PollResponse
-	if err := c.post(ctx, "/internal/agent/poll", c.cfg.PollToken, map[string]any{}, &out); err != nil {
+	if err := c.post(ctx, "/internal/agent/poll", token, map[string]any{}, &out); err != nil {
 		return nil, err
 	}
 	if out.Run == nil {

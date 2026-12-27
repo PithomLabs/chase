@@ -14,7 +14,7 @@ func SeedLocalProviders(box *providers.LocalBoxOps, pine *providers.LocalPinecon
 	}
 	var records []providers.VectorRecord
 	for _, d := range DemoDocuments() {
-		box.PutFile(d.BoxFileID, d.BoxVersionID, d.Title, d.Text())
+		box.PutFileInFolder(d.BoxFileID, d.BoxVersionID, d.BoxFolderID, d.Title, d.Text())
 		records = append(records, DemoChunks(d)...)
 	}
 	_, _ = pine.Upsert(context.Background(), providers.PineconeUpsertRequest{

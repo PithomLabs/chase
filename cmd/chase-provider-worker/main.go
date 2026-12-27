@@ -17,11 +17,11 @@ import (
 )
 
 func main() {
-	secret, err := security.ParseServiceSecret(os.Getenv("CHASE_SERVICE_TOKEN_SECRET"))
+	keys, err := security.ParseCorePublicKeys(os.Getenv("CHASE_CORE_PUBLIC_KEYS"))
 	if err != nil {
-		log.Fatalf("chase-provider-worker: CHASE_SERVICE_TOKEN_SECRET: %v", err)
+		log.Fatalf("chase-provider-worker: CHASE_CORE_PUBLIC_KEYS: %v", err)
 	}
-	codec, err := security.NewServiceTokenCodec(secret)
+	verifier, err := security.NewCoreTokenVerifier(keys)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -44,8 +44,7 @@ func main() {
 		box, pine, stripe = localBox, localPine, providers.NewLocalStripeOps()
 		log.Printf("chase-provider-worker mode=local (reference fixtures; NOT LIVE)")
 	case "live":
-		token := os.Getenv("BOX_ACCESS_TOKEN")
-		box, err = providers.NewLiveBoxOps(token, os.Getenv("BOX_API_BASE_URL"), os.Getenv("BOX_UPLOAD_URL"))
+		box, err = providers.NewLiveBoxOps(os.Getenv("BOX_ACCESS_TOKEN"), os.Getenv("BOX_API_BASE_URL"), os.Getenv("BOX_UPLOAD_URL"))
 		if err != nil {
 			log.Fatalf("chase-provider-worker: %v", err)
 		}
@@ -61,7 +60,7 @@ func main() {
 	default:
 		log.Fatalf("chase-provider-worker: unknown CHASE_PROVIDER_MODE %q (want local|live)", mode)
 	}
-	server := &providers.ProviderServer{Tokens: codec, Box: box, Pinecone: pine, Stripe: stripe}
+	server := &providers.ProviderServer{Tokens: verifier, Box: box, Pinecone: pine, Stripe: stripe}
 	addr := os.Getenv("CHASE_HTTP_ADDR")
 	if addr == "" {
 		addr = "127.0.0.1:8091"

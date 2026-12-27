@@ -19,6 +19,7 @@ const (
 	OpApprovalDecide   = "chase.approval.decide"
 	OpEscalate         = "chase.case.escalate"
 	OpGmailSendFlow    = "chase.gmail.send.flow"
+	OpGmailSync        = "chase.gmail.sync"
 	OpStripeCheckout   = "chase.stripe.checkout"
 	OpNotificationSend = "chase.notification.approval"
 
@@ -28,6 +29,7 @@ const (
 	PermApprovalDecide = "chase.approval.decide"
 	PermEscalate       = "chase.case.escalate"
 	PermGmailSend      = "chase.gmail.send"
+	PermGmailSync      = "chase.gmail.sync"
 	PermStripeCheckout = "chase.stripe.checkout"
 	PermNotify         = "chase.notification.approval"
 )
@@ -130,6 +132,16 @@ type GmailSendOutput struct {
 type StripeCheckoutOutput struct {
 	SessionID string `json:"session_id"`
 	URL       string `json:"url"`
+}
+
+type StripeCheckoutInput struct {
+	Plan string `json:"plan"`
+}
+
+type GmailSyncInput struct{}
+
+type GmailSyncOutput struct {
+	Fetched int `json:"fetched"`
 }
 
 type NotificationInput struct {

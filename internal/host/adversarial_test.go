@@ -17,13 +17,9 @@ import (
 	"github.com/pithomlabs/chase/internal/store"
 )
 
-func signPollToken(t *testing.T, h *Host, tenant, principal string, exp time.Time) string {
+func signPollToken(t *testing.T, gw *goldenWorld, tenant string, at time.Time) string {
 	t.Helper()
-	tok, err := h.Tokens.Sign(security.ServiceClaims{
-		Tenant: tenant, Principal: principal,
-		Audience: "chase-agent-poll", Role: "role-2a",
-		ExpiresAt: exp.Unix(),
-	})
+	tok, err := gw.keys.agentSigner.Sign(tenant, at)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,8 +31,9 @@ func TestRole2ALongPollReconnectAndRedelivery(t *testing.T) {
 	h := gw.host
 	ctx := context.Background()
 	h.Cfg.AgentPollTimeout = 120 * time.Millisecond
-	pollToken := signPollToken(t, h, DemoTenantID, "chase-agent", time.Now().Add(time.Minute))
-	ag, err := agent.New(agent.Config{CoreURL: gw.core.URL, PollToken: pollToken})
+	ag, err := agent.New(agent.Config{CoreURL: gw.core.URL, TokenSource: func(context.Context) (string, error) {
+		return gw.keys.agentSigner.Sign(DemoTenantID, time.Now().UTC())
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,18 +88,27 @@ func TestRole2ALongPollReconnectAndRedelivery(t *testing.T) {
 	}
 
 	// Expired and wrong-audience tokens are rejected before claim.
-	expired := signPollToken(t, h, DemoTenantID, "chase-agent", time.Now().Add(-time.Minute))
+	expired := signPollToken(t, gw, DemoTenantID, time.Now().UTC().Add(-time.Hour))
 	bad, _ := agent.New(agent.Config{CoreURL: gw.core.URL, PollToken: expired})
 	if _, err := bad.Poll(ctx); err == nil {
 		t.Fatal("expired poll token accepted")
 	}
-	wrongAudience, _ := h.Tokens.Sign(security.ServiceClaims{
-		Tenant: DemoTenantID, Principal: "chase-agent", Audience: "chase-agent-run", Role: "role-2a",
+	wrongAudience, _ := gw.keys.coreIssuer.Sign(security.CoreTokenClaims{
+		Tenant: DemoTenantID, Subject: security.ComponentAgent, Audience: security.AudienceAgentRun,
 		ExpiresAt: time.Now().Add(time.Minute).Unix(),
 	})
 	bad2, _ := agent.New(agent.Config{CoreURL: gw.core.URL, PollToken: wrongAudience})
 	if _, err := bad2.Poll(ctx); err == nil {
 		t.Fatal("wrong-audience poll token accepted")
+	}
+	// A component token is one-time (nonce replay guard).
+	oneTime := signPollToken(t, gw, DemoTenantID, time.Now().UTC())
+	agOne, _ := agent.New(agent.Config{CoreURL: gw.core.URL, PollToken: oneTime})
+	if _, err := agOne.Poll(ctx); err != nil {
+		t.Fatalf("first component-token poll failed: %v", err)
+	}
+	if _, err := agOne.Poll(ctx); err == nil {
+		t.Fatal("replayed component token accepted")
 	}
 }
 
@@ -325,6 +331,11 @@ func TestPaymentClaimAndMissingEvidenceFailClosed(t *testing.T) {
 
 	// No evidence candidate: clear Pinecone and run Role 2a flow.
 	gw.pinecone.Reset()
+	if err := store.InTenantTx(ctx, h.Pool, DemoTenantID, func(db store.DB) error {
+		return store.UpsertGmailConnection(ctx, db, DemoTenantID, h.Cfg.OwnerEmail, "ct", "v1", "connected")
+	}); err != nil {
+		t.Fatal(err)
+	}
 	sess, err := h.CreateSession(ctx, DemoTenantID, h.Cfg.OwnerEmail, time.Hour)
 	if err != nil {
 		t.Fatal(err)
@@ -333,7 +344,7 @@ func TestPaymentClaimAndMissingEvidenceFailClosed(t *testing.T) {
 	if code := gw.corePost(t, "/api/run-agent", sess, app.RunRequestInput{InvoiceID: DemoInvoiceID}, &runOut); code != 200 {
 		t.Fatalf("run-agent HTTP %d", code)
 	}
-	pollToken := signPollToken(t, h, DemoTenantID, "chase-agent", time.Now().Add(time.Minute))
+	pollToken := signPollToken(t, gw, DemoTenantID, time.Now().UTC())
 	ag, _ := agent.New(agent.Config{CoreURL: gw.core.URL, PollToken: pollToken})
 	assign, err := ag.Poll(ctx)
 	if err != nil || assign == nil {

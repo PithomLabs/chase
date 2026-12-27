@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/pithomlabs/chase/internal/security"
@@ -29,7 +30,7 @@ type StripeOps interface {
 }
 
 type ResendOps interface {
-	SendApprovalNeeded(ctx context.Context, req ResendRequest) (ResendResponse, error)
+	SendApprovalNeeded(ctx context.Context, req ResendMessage) (ResendResponse, error)
 }
 
 type InferenceOps interface {
@@ -56,24 +57,41 @@ func decodeBounded(w http.ResponseWriter, r *http.Request, out any) bool {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "body too large"})
 		return false
 	}
+	if strings.TrimSpace(string(raw)) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "empty json body"})
+		return false
+	}
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(out); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "malformed json"})
 		return false
 	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "trailing json data"})
+		return false
+	}
 	return true
 }
 
-func serviceClaims(r *http.Request, codec *security.ServiceTokenCodec, audience string) (security.ServiceClaims, error) {
-	if codec == nil {
-		return security.ServiceClaims{}, fmt.Errorf("service token codec unavailable")
+func serviceClaims(r *http.Request, verifier *security.CoreTokenVerifier, audience, operation string) (security.CoreTokenClaims, error) {
+	if verifier == nil {
+		return security.CoreTokenClaims{}, fmt.Errorf("Core token verifier unavailable")
 	}
 	tok := strings.TrimSpace(r.Header.Get(ServiceHeader))
 	if tok == "" {
-		return security.ServiceClaims{}, fmt.Errorf("service token missing")
+		return security.CoreTokenClaims{}, fmt.Errorf("Core token missing")
 	}
-	return codec.Verify(tok, audience)
+	return verifier.Verify(r.Context(), tok, audience, operation)
+}
+
+func tenantNamespace(tenant string) string {
+	prefix := strings.TrimSpace(os.Getenv("PINECONE_NAMESPACE_PREFIX"))
+	if prefix == "" {
+		return tenant
+	}
+	return prefix + tenant
 }
 
 func rejectTenantMismatch(w http.ResponseWriter, bodyTenant, tokenTenant string) bool {
@@ -85,13 +103,17 @@ func rejectTenantMismatch(w http.ResponseWriter, bodyTenant, tokenTenant string)
 }
 
 type ProviderServer struct {
-	Tokens   *security.ServiceTokenCodec
+	Tokens   *security.CoreTokenVerifier
 	Box      BoxOps
 	Pinecone PineconeOps
 	Stripe   StripeOps
 }
 
-const ProviderAudience = "chase-provider-worker"
+const (
+	ProviderAudience     = security.AudienceProviderWorker
+	NotificationAudience = security.AudienceNotification
+	InferenceAudience    = security.AudienceInference
+)
 
 func (s *ProviderServer) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -100,7 +122,7 @@ func (s *ProviderServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/box/verify", func(w http.ResponseWriter, r *http.Request) {
 		var req BoxVerifyRequest
-		claims, err := serviceClaims(r, s.Tokens, ProviderAudience)
+		claims, err := serviceClaims(r, s.Tokens, ProviderAudience, "box.verify")
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
@@ -125,7 +147,7 @@ func (s *ProviderServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/box/evidence-index", func(w http.ResponseWriter, r *http.Request) {
 		var req BoxUploadIndexRequest
-		claims, err := serviceClaims(r, s.Tokens, ProviderAudience)
+		claims, err := serviceClaims(r, s.Tokens, ProviderAudience, "box.evidence-index")
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
@@ -150,7 +172,7 @@ func (s *ProviderServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/pinecone/upsert", func(w http.ResponseWriter, r *http.Request) {
 		var req PineconeUpsertRequest
-		claims, err := serviceClaims(r, s.Tokens, ProviderAudience)
+		claims, err := serviceClaims(r, s.Tokens, ProviderAudience, "pinecone.upsert")
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
@@ -161,10 +183,13 @@ func (s *ProviderServer) Handler() http.Handler {
 		if rejectTenantMismatch(w, req.TenantID, claims.Tenant) {
 			return
 		}
-		req.TenantID = claims.Tenant
-		if req.Namespace == "" {
-			req.Namespace = claims.Tenant
+		ns := tenantNamespace(claims.Tenant)
+		if req.Namespace != "" && req.Namespace != ns {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "caller-selected namespace is not authoritative"})
+			return
 		}
+		req.TenantID = claims.Tenant
+		req.Namespace = ns
 		if s.Pinecone == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "pinecone backend unavailable"})
 			return
@@ -178,7 +203,7 @@ func (s *ProviderServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/pinecone/query", func(w http.ResponseWriter, r *http.Request) {
 		var req PineconeQueryRequest
-		claims, err := serviceClaims(r, s.Tokens, ProviderAudience)
+		claims, err := serviceClaims(r, s.Tokens, ProviderAudience, "pinecone.query")
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
@@ -189,10 +214,13 @@ func (s *ProviderServer) Handler() http.Handler {
 		if rejectTenantMismatch(w, req.TenantID, claims.Tenant) {
 			return
 		}
-		req.TenantID = claims.Tenant
-		if req.Namespace == "" {
-			req.Namespace = claims.Tenant
+		ns := tenantNamespace(claims.Tenant)
+		if req.Namespace != "" && req.Namespace != ns {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "caller-selected namespace is not authoritative"})
+			return
 		}
+		req.TenantID = claims.Tenant
+		req.Namespace = ns
 		if s.Pinecone == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "pinecone backend unavailable"})
 			return
@@ -206,7 +234,7 @@ func (s *ProviderServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/stripe/checkout", func(w http.ResponseWriter, r *http.Request) {
 		var req StripeCheckoutRequest
-		claims, err := serviceClaims(r, s.Tokens, ProviderAudience)
+		claims, err := serviceClaims(r, s.Tokens, ProviderAudience, "stripe.checkout")
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
@@ -233,11 +261,10 @@ func (s *ProviderServer) Handler() http.Handler {
 }
 
 type NotificationServer struct {
-	Tokens *security.ServiceTokenCodec
-	Resend ResendOps
+	Tokens     *security.CoreTokenVerifier
+	Resend     ResendOps
+	OwnerEmail string
 }
-
-const NotificationAudience = "chase-notification-worker"
 
 func (s *NotificationServer) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -246,7 +273,7 @@ func (s *NotificationServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/resend/approval-needed", func(w http.ResponseWriter, r *http.Request) {
 		var req ResendRequest
-		claims, err := serviceClaims(r, s.Tokens, NotificationAudience)
+		claims, err := serviceClaims(r, s.Tokens, NotificationAudience, "resend.approval-needed")
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
@@ -257,12 +284,32 @@ func (s *NotificationServer) Handler() http.Handler {
 		if rejectTenantMismatch(w, req.TenantID, claims.Tenant) {
 			return
 		}
-		req.TenantID = claims.Tenant
+		if req.Kind != NotificationApprovalNeeded {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "unsupported notification kind"})
+			return
+		}
+		if strings.TrimSpace(req.InvoiceID) == "" || len(req.InvoiceID) > 128 {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "invoice_id required"})
+			return
+		}
+		owner := strings.TrimSpace(s.OwnerEmail)
+		if owner == "" {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "notification owner template recipient unavailable"})
+			return
+		}
 		if s.Resend == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "resend backend unavailable"})
 			return
 		}
-		out, err := s.Resend.SendApprovalNeeded(r.Context(), req)
+		msg := ResendMessage{
+			TenantID: claims.Tenant,
+			To:       owner,
+			Subject:  "Approval needed: invoice " + req.InvoiceID,
+			Text: "CHASE prepared an evidence-backed response for invoice " + req.InvoiceID +
+				". Review and approve it in CHASE Core.",
+			Kind: NotificationApprovalNeeded,
+		}
+		out, err := s.Resend.SendApprovalNeeded(r.Context(), msg)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 			return
@@ -273,11 +320,9 @@ func (s *NotificationServer) Handler() http.Handler {
 }
 
 type InferenceServer struct {
-	Tokens    *security.ServiceTokenCodec
+	Tokens    *security.CoreTokenVerifier
 	Inference InferenceOps
 }
-
-const InferenceAudience = "chase-inference-worker"
 
 func (s *InferenceServer) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -286,7 +331,7 @@ func (s *InferenceServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/infer", func(w http.ResponseWriter, r *http.Request) {
 		var req InferenceRequest
-		claims, err := serviceClaims(r, s.Tokens, InferenceAudience)
+		claims, err := serviceClaims(r, s.Tokens, InferenceAudience, "infer")
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
@@ -298,12 +343,20 @@ func (s *InferenceServer) Handler() http.Handler {
 			return
 		}
 		req.TenantID = claims.Tenant
+		if err := ValidateInferenceRequest(req); err != nil {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+			return
+		}
 		if s.Inference == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "inference backend unavailable"})
 			return
 		}
 		out, err := s.Inference.Infer(r.Context(), req)
 		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := ValidateInferenceResponse(out); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 			return
 		}

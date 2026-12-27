@@ -4,31 +4,36 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/pithomlabs/chase/internal/domain"
+	"github.com/pithomlabs/chase/internal/pdftext"
 	"github.com/pithomlabs/chase/internal/providers"
 	"github.com/pithomlabs/chase/internal/store"
 )
 
 var (
-	ErrNoEvidenceCandidate  = errors.New("app: no pinecone candidate")
-	ErrEvidenceUnverifiable = errors.New("app: box evidence unverifiable")
-	ErrInvalidDecision      = errors.New("app: invalid approval decision")
-	ErrRunNotActive         = errors.New("app: agent run not active")
+	ErrNoEvidenceCandidate   = errors.New("app: no pinecone candidate")
+	ErrEvidenceUnverifiable  = errors.New("app: box evidence unverifiable")
+	ErrInvalidDecision       = errors.New("app: invalid approval decision")
+	ErrRunNotActive          = errors.New("app: agent run not active")
+	ErrGmailUnavailable      = errors.New("app: gmail authorization unavailable")
+	ErrGmailNoCorrespondence = errors.New("app: no Gmail correspondence for case")
 )
 
 type Service struct {
-	Providers     *providers.ProviderClient
-	Notifications *providers.NotificationClient
-	Inference     *providers.InferenceClient
-	Gmail         providers.GmailReader
-	Clock         func() time.Time
-	NewID         func(prefix string) string
+	Providers        *providers.ProviderClient
+	Notifications    *providers.NotificationClient
+	Inference        *providers.InferenceClient
+	Gmail            providers.GmailReader
+	FetchGmail       func(ctx context.Context, tenantID, clientID, invoiceID string) (int, error)
+	SyncGmail        func(ctx context.Context, tenantID string) (int, error)
+	GmailSendEnabled bool
+	Clock            func() time.Time
+	NewID            func(prefix string) string
 }
 
 func NewService() *Service {
@@ -179,6 +184,12 @@ func (s *Service) Dashboard(ctx context.Context, q store.Queryer, tenantID, invo
 			return out, nil
 		}
 		if now.Before(out.Approval.ExpiresAt) {
+			if !s.GmailSendEnabled {
+				out.UIState = "blocked"
+				out.BlockedReason = domain.BlockedGmailDecisionPending
+				out.BlockedMessage = domain.BlockedMessage(domain.BlockedGmailDecisionPending)
+				return out, nil
+			}
 			out.UIState = "needs_approval"
 			return out, nil
 		}
@@ -239,23 +250,29 @@ func (s *Service) AgentContext(ctx context.Context, db store.DB, tenantID, runID
 	if err != nil {
 		return out, err
 	}
-	msgs, err := store.ListGmailMessages(ctx, db, tenantID, 25)
+	conn, cerr := store.GetGmailConnection(ctx, db, tenantID)
+	if cerr != nil || conn.Status != "connected" {
+		status := "disconnected"
+		if cerr == nil {
+			status = conn.Status
+		}
+		return out, fmt.Errorf("%w: mailbox connection is %s", ErrGmailUnavailable, status)
+	}
+	msgs, err := store.ListGmailMessagesForCase(ctx, db, tenantID, client.ID, inv.ID, 25)
 	if err != nil {
 		return out, err
 	}
-	if len(msgs) == 0 && s.Gmail != nil {
-		live, gerr := s.Gmail.ListRecent(ctx, "", 25)
-		if gerr != nil {
-			store.FailRun(ctx, db, tenantID, runID, domain.BlockedGmailExpired)
-			return out, fmt.Errorf("gmail correspondence unavailable: %w", gerr)
+	if len(msgs) == 0 && s.FetchGmail != nil {
+		if _, ferr := s.FetchGmail(ctx, tenantID, client.ID, inv.ID); ferr != nil {
+			return out, fmt.Errorf("%w: %v", ErrGmailUnavailable, ferr)
 		}
-		msgs = make([]store.GmailMessageFull, 0, len(live))
-		for _, m := range live {
-			msgs = append(msgs, store.GmailMessageFull{GmailMessageRef: domain.GmailMessageRef{
-				ID: m.ID, ThreadID: m.ThreadID, From: m.From, To: m.To,
-				Subject: m.Subject, Snippet: m.Snippet, ReceivedAt: m.ReceivedAt,
-			}, BodyText: m.Body})
+		msgs, err = store.ListGmailMessagesForCase(ctx, db, tenantID, client.ID, inv.ID, 25)
+		if err != nil {
+			return out, err
 		}
+	}
+	if len(msgs) == 0 {
+		return out, ErrGmailNoCorrespondence
 	}
 	out.RunID = runID
 	out.Invoice = inv
@@ -273,8 +290,9 @@ func (s *Service) AgentContext(ctx context.Context, db store.DB, tenantID, runID
 	return out, nil
 }
 
-// SearchEvidence performs the real provider query through the Provider Worker,
-// verifies each candidate against Box, and fails closed when nothing is usable.
+// SearchEvidence queries the Provider Worker, independently verifies every
+// candidate's passage/page/section against the exact Box version and content
+// hash, and creates server-issued evidence references only for verified sources.
 func (s *Service) SearchEvidence(ctx context.Context, db store.DB, tenantID, runID, query string) ([]domain.EvidenceRef, error) {
 	if strings.TrimSpace(query) == "" {
 		query = "governing payment terms disputed invoice rate"
@@ -290,27 +308,28 @@ func (s *Service) SearchEvidence(ctx context.Context, db store.DB, tenantID, run
 	if err != nil {
 		return nil, err
 	}
+	inv, err := store.GetInvoice(ctx, db, tenantID, run.InvoiceID)
+	if err != nil {
+		return nil, err
+	}
+	docs, err := store.ListDocuments(ctx, db, tenantID, inv.ClientID)
+	if err != nil {
+		return nil, err
+	}
 	if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceSearching, "running", "searching registered evidence corpus"); err != nil {
 		return nil, err
 	}
 	if s.Providers == nil {
-		store.FailRun(ctx, db, tenantID, runID, domain.BlockedPineconeNoCandidate)
 		return nil, fmt.Errorf("%w: provider worker unavailable", ErrNoEvidenceCandidate)
 	}
-	ns := tenant.PineconeNS
-	if ns == "" {
-		ns = tenantID
-	}
 	res, err := s.Providers.PineconeQuery(ctx, providers.PineconeQueryRequest{
-		TenantID: tenantID, Namespace: ns, Query: query, TopK: 4,
+		TenantID: tenantID, Query: query, TopK: 4,
 	})
 	if err != nil {
-		store.FailRun(ctx, db, tenantID, runID, domain.BlockedPineconeNoCandidate)
 		store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceSearching, "blocked", err.Error())
 		return nil, fmt.Errorf("%w: %v", ErrNoEvidenceCandidate, err)
 	}
 	if len(res.Candidates) == 0 {
-		store.FailRun(ctx, db, tenantID, runID, domain.BlockedPineconeNoCandidate)
 		store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceSearching, "blocked", "no candidates")
 		return nil, ErrNoEvidenceCandidate
 	}
@@ -320,33 +339,18 @@ func (s *Service) SearchEvidence(ctx context.Context, db store.DB, tenantID, run
 	if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceVerifying, "running", "verifying candidates against Box"); err != nil {
 		return nil, err
 	}
+	docMap := store.DocumentMap(docs)
 	var verified []domain.EvidenceRef
-	for i, cand := range res.Candidates {
-		box, berr := s.Providers.BoxVerify(ctx, providers.BoxVerifyRequest{
-			TenantID: tenantID, BoxFileID: cand.BoxFileID, BoxVersionID: cand.BoxVersionID,
-		})
-		if berr != nil || !box.Verified || box.FileID != cand.BoxFileID || box.VersionID != cand.BoxVersionID {
-			continue
+	for _, cand := range res.Candidates {
+		ref, ok, verr := s.verifyCandidate(ctx, db, tenantID, tenant.BoxRootID, docMap, cand)
+		if verr != nil {
+			return nil, verr
 		}
-		if cand.ContentHash != "" && box.SHA256 != cand.ContentHash {
-			continue
+		if ok {
+			verified = append(verified, ref)
 		}
-		verified = append(verified, domain.EvidenceRef{
-			ID:           fmt.Sprintf("ev_%s_%d", runID, i+1),
-			TenantID:     tenantID,
-			DocumentID:   cand.DocumentID,
-			BoxFileID:    cand.BoxFileID,
-			BoxVersionID: cand.BoxVersionID,
-			ContentHash:  box.SHA256,
-			Page:         cand.Page,
-			Section:      cand.Section,
-			Passage:      cand.Text,
-			Verified:     true,
-			Reason:       "Pinecone candidate verified against Box file/version content",
-		})
 	}
 	if len(verified) == 0 {
-		store.FailRun(ctx, db, tenantID, runID, domain.BlockedBoxUnverifiable)
 		store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceVerifying, "blocked", "no Box-verifiable evidence")
 		return nil, ErrEvidenceUnverifiable
 	}
@@ -354,6 +358,51 @@ func (s *Service) SearchEvidence(ctx context.Context, db store.DB, tenantID, run
 		return nil, err
 	}
 	return verified, nil
+}
+
+func (s *Service) verifyCandidate(ctx context.Context, db store.DB, tenantID, tenantRoot string, docs map[string]domain.Document, cand providers.PineconeCandidate) (domain.EvidenceRef, bool, error) {
+	if tenantRoot == "" {
+		return domain.EvidenceRef{}, false, nil
+	}
+	doc, ok := docs[cand.DocumentID]
+	if !ok || doc.TenantID != tenantID || !doc.Verified {
+		return domain.EvidenceRef{}, false, nil
+	}
+	if cand.ContentHash == "" || cand.BoxFileID != doc.BoxFileID ||
+		cand.BoxVersionID != doc.BoxVersionID || cand.ContentHash != doc.ContentHash {
+		return domain.EvidenceRef{}, false, nil
+	}
+	if cand.Page < 1 || strings.TrimSpace(cand.Text) == "" || strings.TrimSpace(cand.Section) == "" {
+		return domain.EvidenceRef{}, false, nil
+	}
+	box, berr := s.Providers.BoxVerify(ctx, providers.BoxVerifyRequest{
+		TenantID: tenantID, TenantRootID: tenantRoot,
+		BoxFileID: doc.BoxFileID, BoxVersionID: doc.BoxVersionID,
+	})
+	if berr != nil || !box.Verified || box.FileID != doc.BoxFileID || box.VersionID != doc.BoxVersionID ||
+		box.SHA256 != doc.ContentHash || len(box.PageTexts) == 0 {
+		return domain.EvidenceRef{}, false, nil
+	}
+	if err := pdftext.VerifyPassage(box.PageTexts, cand.Page, cand.Section, cand.Text); err != nil {
+		return domain.EvidenceRef{}, false, nil
+	}
+	ref := domain.EvidenceRef{
+		ID:           s.newID("ev_"),
+		TenantID:     tenantID,
+		DocumentID:   doc.ID,
+		BoxFileID:    box.FileID,
+		BoxVersionID: box.VersionID,
+		ContentHash:  box.SHA256,
+		Page:         cand.Page,
+		Section:      cand.Section,
+		Passage:      strings.TrimSpace(cand.Text),
+		Verified:     true,
+		Reason:       fmt.Sprintf("passage/page/section verified against Box %s@%s content hash", box.FileID, box.VersionID),
+	}
+	if err := store.InsertEvidenceRef(ctx, db, ref); err != nil {
+		return domain.EvidenceRef{}, false, err
+	}
+	return ref, true, nil
 }
 
 func (s *Service) SubmitProposal(ctx context.Context, q store.Queryer, e store.Execer,
@@ -414,7 +463,34 @@ func (s *Service) SubmitProposal(ctx context.Context, q store.Queryer, e store.E
 	if err != nil {
 		return zero, err
 	}
-	if err := domain.ValidateProposal(p, tenantID, inv, store.DocumentMap(docs)); err != nil {
+	docMap := store.DocumentMap(docs)
+	// Role 2a supplies evidence IDs only; Core replaces all supplied evidence
+	// fields with its server-issued, independently verified rows.
+	ids := make([]string, 0, len(p.EvidenceRefs))
+	seenIDs := map[string]bool{}
+	for _, supplied := range p.EvidenceRefs {
+		if supplied.ID == "" || seenIDs[supplied.ID] {
+			return zero, domain.ErrInvalidProposal
+		}
+		seenIDs[supplied.ID] = true
+		ids = append(ids, supplied.ID)
+	}
+	serverRefs, err := store.GetEvidenceRefs(ctx, q, tenantID, ids)
+	if err != nil {
+		return zero, err
+	}
+	if len(ids) == 0 || len(serverRefs) != len(ids) {
+		return zero, fmt.Errorf("%w: unknown or foreign evidence reference", domain.ErrUnverifiedEvidence)
+	}
+	byID := make(map[string]domain.EvidenceRef, len(serverRefs))
+	for _, ref := range serverRefs {
+		byID[ref.ID] = ref
+	}
+	p.EvidenceRefs = make([]domain.EvidenceRef, 0, len(ids))
+	for _, id := range ids {
+		p.EvidenceRefs = append(p.EvidenceRefs, byID[id])
+	}
+	if err := domain.ValidateProposal(p, tenantID, inv, docMap); err != nil {
 		return zero, err
 	}
 	sows, err := store.ListGoverningSOWs(ctx, q, tenantID, inv.ClientID)
@@ -423,21 +499,23 @@ func (s *Service) SubmitProposal(ctx context.Context, q store.Queryer, e store.E
 	}
 	sow, err := domain.ResolveGoverningSOW(tenantID, inv.ClientID, inv.DueDate, sows)
 	if err != nil {
-		code := domain.BlockedGoverningSOWAmbiguous
-		if errors.Is(err, domain.ErrUnverifiedEvidence) {
-			code = domain.BlockedBoxUnverifiable
-		}
-		_, _ = store.FailRun(ctx, e, tenantID, runID, code)
 		return zero, err
 	}
-	if s.Providers != nil {
-		box, berr := s.Providers.BoxVerify(ctx, providers.BoxVerifyRequest{
-			TenantID: tenantID, BoxFileID: sow.BoxFileID, BoxVersionID: sow.BoxVersionID,
-		})
-		if berr != nil || !box.Verified {
-			_, _ = store.FailRun(ctx, e, tenantID, runID, domain.BlockedBoxUnverifiable)
-			return zero, ErrEvidenceUnverifiable
-		}
+	sowDoc, ok := docMap[sow.DocumentID]
+	if !ok || sowDoc.BoxFileID != sow.BoxFileID || sowDoc.BoxVersionID != sow.BoxVersionID ||
+		sowDoc.ContentHash == "" {
+		return zero, ErrEvidenceUnverifiable
+	}
+	if s.Providers == nil {
+		return zero, ErrEvidenceUnverifiable
+	}
+	box, berr := s.Providers.BoxVerify(ctx, providers.BoxVerifyRequest{
+		TenantID: tenantID, TenantRootID: tenant.BoxRootID,
+		BoxFileID: sowDoc.BoxFileID, BoxVersionID: sowDoc.BoxVersionID,
+	})
+	if berr != nil || !box.Verified || box.FileID != sowDoc.BoxFileID ||
+		box.VersionID != sowDoc.BoxVersionID || box.SHA256 != sowDoc.ContentHash {
+		return zero, ErrEvidenceUnverifiable
 	}
 	payload := domain.ApprovalPayloadFor(tenantID, tenant.OwnerEmail, inv, client,
 		p.Action, p.Subject, p.Body)
@@ -490,83 +568,18 @@ func (s *Service) SubmitProposal(ctx context.Context, q store.Queryer, e store.E
 	}, nil
 }
 
-// ApplyApprovalForWriter resolves the bound proposal/approval and applies the
-// exact-payload checks inside the approval transaction.
+// ApplyApprovalForWriter applies the exact-payload approval transition through
+// the single hardened transaction implementation.
 func (s *Service) ApplyApprovalForWriter(ctx context.Context, db store.DB, in GmailSendInput) error {
-	approval, err := store.GetApproval(ctx, db, in.TenantID, in.ApprovalID)
-	if err != nil {
-		return err
-	}
-	if approval == nil {
-		return store.ErrNotFound
-	}
-	if in.PayloadDigest != approval.PayloadDigest {
-		return domain.ErrApprovalPayloadChanged
-	}
-	var proposal domain.Proposal
-	var facts, ev []byte
-	if err := db.QueryRow(ctx, `SELECT `+proposalColsSQL+` FROM chase_proposals WHERE tenant_id=$1 AND id=$2`,
-		in.TenantID, approval.ProposalID).Scan(
-		&proposal.ID, &proposal.TenantID, &proposal.RunID, &proposal.InvoiceID,
-		&proposal.BaseRevision, &proposal.ClientEmail, &proposal.Subject, &proposal.Body,
-		&proposal.Action, &facts, &ev, &proposal.Explanation,
-		&proposal.Limitations, &proposal.Digest, &proposal.Status, &proposal.CreatedAt); err != nil {
-		return err
-	}
-	inv, err := store.GetInvoice(ctx, db, in.TenantID, in.InvoiceID)
-	if err != nil {
-		return err
-	}
-	client, err := store.GetClient(ctx, db, in.TenantID, inv.ClientID)
-	if err != nil {
-		return err
-	}
-	payload := domain.ApprovalPayloadFor(in.TenantID, approval.Owner, inv, client,
-		proposal.Action, proposal.Subject, proposal.Body)
-	if err := domain.ValidateApprovalForSend(*approval, payload, s.now()); err != nil {
-		return err
-	}
-	if payload.Recipient != in.Recipient || payload.Subject != in.Subject || payload.Body != in.Body {
-		return domain.ErrApprovalPayloadChanged
-	}
-	n, err := store.ConsumeApproval(ctx, db, in.TenantID, in.ApprovalID)
-	if err != nil {
-		return err
-	}
-	if n != 1 {
-		return domain.ErrApprovalConsumed
-	}
-	if err := store.SetProposalStatus(ctx, db, in.TenantID, proposal.ID, domain.ProposalApproved); err != nil {
-		return err
-	}
-	if err := store.InsertExternalAction(ctx, db, domain.ExternalAction{
-		ID: in.ActionID, TenantID: in.TenantID, ApprovalID: in.ApprovalID,
-		Provider: "gmail", Status: domain.ActionPending,
-	}); err != nil {
-		return err
-	}
-	return store.AddAudit(ctx, db, in.TenantID, approval.Owner, "approval.applied", in.ApprovalID, map[string]any{
-		"proposal_id": proposal.ID, "payload_digest": approval.PayloadDigest,
-	})
+	_, err := applyApprovalTx(ctx, db, in)
+	return err
 }
 
-const proposalColsSQL = `id, tenant_id, run_id, invoice_id, base_revision, client_email,
-subject, body, action, facts_json, evidence_json, explanation, limitations, digest, status, created_at`
-
-// RecordGmailResult records an actual provider result and receipt.
+// RecordGmailResult records a complete provider result and receipt through the
+// single hardened transaction implementation.
 func (s *Service) RecordGmailResult(ctx context.Context, db store.DB, in GmailSendInput, resp providers.GmailSendResponse) error {
-	if err := store.UpdateExternalAction(ctx, db, in.TenantID, in.ActionID,
-		domain.ActionApplied, resp.ProviderMessageID, resp.ThreadID, "gmail:applied"); err != nil {
-		return err
-	}
-	raw, _ := json.Marshal(resp)
-	if err := store.InsertSendReceipt(ctx, db, "rcpt_"+in.ActionID, in.TenantID,
-		resp.EffectID, resp.ProviderMessageID, resp.ThreadID, raw); err != nil {
-		return err
-	}
-	return store.AddAudit(ctx, db, in.TenantID, "chase-core", "gmail.sent", in.ActionID, map[string]any{
-		"provider_message_id": resp.ProviderMessageID, "thread_id": resp.ThreadID,
-	})
+	_, err := recordGmailResultTx(ctx, db, in, resp)
+	return err
 }
 
 func (s *Service) Escalate(ctx context.Context, db store.DB, tenantID, invoiceID, reason string) (domain.Invoice, error) {
@@ -585,10 +598,26 @@ func (s *Service) Escalate(ctx context.Context, db store.DB, tenantID, invoiceID
 	if n != 1 {
 		return zero, store.ErrNotFound
 	}
-	if prop, err := store.LatestProposalForInvoice(ctx, db, tenantID, inv.ID); err == nil && prop != nil {
-		_ = store.SetProposalStatus(ctx, db, tenantID, prop.ID, domain.ProposalEscalated)
-		if appr, aerr := store.GetApprovalByProposal(ctx, db, tenantID, prop.ID); aerr == nil && appr != nil && appr.Status == domain.ApprovalPending {
-			_ = store.SetApprovalStatus(ctx, db, tenantID, appr.ID, domain.ApprovalRejected)
+	prop, perr := store.LatestProposalForInvoice(ctx, db, tenantID, inv.ID)
+	if perr != nil {
+		return zero, perr
+	}
+	if prop != nil {
+		n, err := db.Exec(ctx, `UPDATE chase_proposals SET status = $1 WHERE tenant_id = $2 AND id = $3 AND status = $1`,
+			domain.ProposalEscalated, tenantID, prop.ID)
+		if err != nil || n != 1 {
+			return zero, fmt.Errorf("escalation proposal update failed (rows=%d err=%v)", n, err)
+		}
+		appr, aerr := store.GetApprovalByProposal(ctx, db, tenantID, prop.ID)
+		if aerr != nil {
+			return zero, aerr
+		}
+		if appr != nil && appr.Status == domain.ApprovalPending {
+			n, err := db.Exec(ctx, `UPDATE chase_approvals SET status = $1 WHERE tenant_id = $2 AND id = $3 AND status = 'pending'`,
+				domain.ApprovalRejected, tenantID, appr.ID)
+			if err != nil || n != 1 {
+				return zero, fmt.Errorf("escalation approval update failed (rows=%d err=%v)", n, err)
+			}
 		}
 	}
 	if err := store.AddAudit(ctx, db, tenantID, "owner", "case.escalated", inv.ID, map[string]any{"reason": reason}); err != nil {

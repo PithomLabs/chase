@@ -11,42 +11,101 @@ import (
 )
 
 // LocalBoxOps is an explicitly local reference implementation for tests and
-// offline development. It is never reported as live Box integration.
+// offline development. It simulates folder ancestry under a tenant root. It is
+// never reported as live Box integration.
 type LocalBoxOps struct {
-	mu    sync.Mutex
-	files map[string]BoxVerifyResponse
+	mu           sync.Mutex
+	files        map[string]BoxVerifyResponse
+	fileFolder   map[string]string
+	folderParent map[string]string
 }
 
 func NewLocalBoxOps() *LocalBoxOps {
-	return &LocalBoxOps{files: map[string]BoxVerifyResponse{}}
+	return &LocalBoxOps{
+		files:        map[string]BoxVerifyResponse{},
+		fileFolder:   map[string]string{},
+		folderParent: map[string]string{},
+	}
+}
+
+func (b *LocalBoxOps) SetFolderParent(folderID, parentID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.folderParent[folderID] = parentID
 }
 
 func (b *LocalBoxOps) PutFile(fileID, versionID, name, content string) {
+	b.PutFileInFolder(fileID, versionID, "", name, content)
+}
+
+func (b *LocalBoxOps) PutFileInFolder(fileID, versionID, folderID, name, content string) {
 	sum := sha256.Sum256([]byte(content))
+	pageTexts := splitPageTexts(content)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.files[fileID+"@"+versionID] = BoxVerifyResponse{
+	key := fileID + "@" + versionID
+	b.files[key] = BoxVerifyResponse{
 		FileID: fileID, VersionID: versionID, Name: name,
 		SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(content)),
-		Pages: strings.Count(content, "\n\f") + 1, Verified: true,
+		Pages: len(pageTexts), PageTexts: pageTexts, Verified: true,
 	}
+	b.fileFolder[key] = folderID
+}
+
+func splitPageTexts(content string) []string {
+	raw := strings.Split(content, "\f")
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		t := strings.TrimSpace(p)
+		if t != "" {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		out = []string{""}
+	}
+	return out
+}
+
+func (b *LocalBoxOps) isDescendantLocked(folderID, rootID string) bool {
+	if rootID == "" || folderID == "" {
+		return false
+	}
+	cur := folderID
+	for depth := 0; depth < 64 && cur != ""; depth++ {
+		if cur == rootID {
+			return true
+		}
+		cur = b.folderParent[cur]
+	}
+	return false
 }
 
 func (b *LocalBoxOps) Verify(_ context.Context, req BoxVerifyRequest) (BoxVerifyResponse, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	f, ok := b.files[req.BoxFileID+"@"+req.BoxVersionID]
+	key := req.BoxFileID + "@" + req.BoxVersionID
+	f, ok := b.files[key]
 	if !ok {
 		return BoxVerifyResponse{}, fmt.Errorf("local box: file %s@%s not found", req.BoxFileID, req.BoxVersionID)
+	}
+	if !b.isDescendantLocked(b.fileFolder[key], req.TenantRootID) {
+		return BoxVerifyResponse{}, fmt.Errorf("local box: file %s@%s outside tenant root", req.BoxFileID, req.BoxVersionID)
 	}
 	return f, nil
 }
 
 func (b *LocalBoxOps) UploadIndex(_ context.Context, req BoxUploadIndexRequest) (BoxUploadIndexResponse, error) {
+	b.mu.Lock()
+	allowed := b.isDescendantLocked(req.FolderID, req.TenantRootID)
+	b.mu.Unlock()
+	if !allowed {
+		return BoxUploadIndexResponse{}, fmt.Errorf("local box: upload folder outside tenant root")
+	}
 	sum := sha256.Sum256([]byte(req.Content))
 	fileID := "boxidx-" + hex.EncodeToString(sum[:6])
 	versionID := "v1"
-	b.PutFile(fileID, versionID, req.Name, req.Content)
+	b.PutFileInFolder(fileID, versionID, req.FolderID, req.Name, req.Content)
 	return BoxUploadIndexResponse{FileID: fileID, VersionID: versionID, Bytes: int64(len(req.Content))}, nil
 }
 
@@ -68,11 +127,27 @@ func (p *LocalPineconeOps) Reset() {
 }
 
 func (p *LocalPineconeOps) Upsert(_ context.Context, req PineconeUpsertRequest) (PineconeUpsertResponse, error) {
+	if strings.TrimSpace(req.TenantID) == "" {
+		return PineconeUpsertResponse{}, fmt.Errorf("pinecone: tenant_id required")
+	}
+	for _, rec := range req.Records {
+		if rec.ID == "" || rec.DocumentID == "" || rec.BoxFileID == "" || rec.BoxVersionID == "" ||
+			rec.ContentHash == "" || rec.Page < 1 || strings.TrimSpace(rec.Text) == "" {
+			return PineconeUpsertResponse{}, fmt.Errorf("pinecone: record %q missing required provenance metadata", rec.ID)
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	key := req.TenantID + "\x1f" + req.Namespace
-	p.records[key] = append(p.records[key], req.Records...)
-	return PineconeUpsertResponse{Upserted: len(req.Records)}, nil
+	out := make([]VectorRecord, 0, len(req.Records))
+	for _, rec := range req.Records {
+		if rec.ChunkID == "" {
+			rec.ChunkID = rec.ID
+		}
+		out = append(out, rec)
+	}
+	p.records[key] = append(p.records[key], out...)
+	return PineconeUpsertResponse{Upserted: len(out)}, nil
 }
 
 func (p *LocalPineconeOps) Query(_ context.Context, req PineconeQueryRequest) (PineconeQueryResponse, error) {
@@ -108,7 +183,7 @@ func (p *LocalPineconeOps) Query(_ context.Context, req PineconeQueryRequest) (P
 	out := make([]PineconeCandidate, 0, len(hits))
 	for _, hit := range hits {
 		out = append(out, PineconeCandidate{
-			ID: hit.rec.ID, Score: hit.score, Text: hit.rec.Text,
+			ID: hit.rec.ID, ChunkID: hit.rec.ChunkID, Score: hit.score, Text: hit.rec.Text,
 			DocumentID: hit.rec.DocumentID, BoxFileID: hit.rec.BoxFileID,
 			BoxVersionID: hit.rec.BoxVersionID, ContentHash: hit.rec.ContentHash,
 			Page: hit.rec.Page, Section: hit.rec.Section,
@@ -175,12 +250,12 @@ func (LocalStripeOps) CreateCheckout(_ context.Context, req StripeCheckoutReques
 // LocalResendOps records notifications in memory for deterministic tests.
 type LocalResendOps struct {
 	mu   sync.Mutex
-	Sent []ResendRequest
+	Sent []ResendMessage
 }
 
 func NewLocalResendOps() *LocalResendOps { return &LocalResendOps{} }
 
-func (r *LocalResendOps) SendApprovalNeeded(_ context.Context, req ResendRequest) (ResendResponse, error) {
+func (r *LocalResendOps) SendApprovalNeeded(_ context.Context, req ResendMessage) (ResendResponse, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.Sent = append(r.Sent, req)
@@ -194,8 +269,8 @@ type LocalInferenceOps struct{}
 func NewLocalInferenceOps() *LocalInferenceOps { return &LocalInferenceOps{} }
 
 func (LocalInferenceOps) Infer(_ context.Context, req InferenceRequest) (InferenceResponse, error) {
-	if strings.TrimSpace(req.Prompt) == "" {
-		return InferenceResponse{}, fmt.Errorf("inference: prompt required")
+	if err := ValidateInferenceRequest(req); err != nil {
+		return InferenceResponse{}, err
 	}
 	draft := "Thank you for raising this. We reviewed the correspondence and the verified governing evidence. "
 	if len(req.Evidence) > 0 {
@@ -203,10 +278,14 @@ func (LocalInferenceOps) Infer(_ context.Context, req InferenceRequest) (Inferen
 	} else {
 		draft += "The invoice remains outstanding under the governing agreement."
 	}
-	return InferenceResponse{
+	out := InferenceResponse{
 		Subject:     "Re: Invoice " + req.InvoiceRef,
 		Body:        draft,
 		Explanation: "Drafted from the registered invoice and verified evidence passage.",
 		Limitations: "Local reference inferencer; not a live model response.",
-	}, nil
+	}
+	if err := ValidateInferenceResponse(out); err != nil {
+		return InferenceResponse{}, err
+	}
+	return out, nil
 }

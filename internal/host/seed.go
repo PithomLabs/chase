@@ -24,6 +24,9 @@ const (
 // metadata, four document records, synthetic correspondence, grants, and the
 // broker budget row required by the governed host. It is idempotent.
 func (h *Host) SeedDemo(ctx context.Context) error {
+	if !h.Cfg.LocalDB {
+		return fmt.Errorf("SeedDemo is a local fixture only; refusing to insert synthetic Gmail/Box/SOW rows into a non-local database")
+	}
 	tenant := h.Cfg.TenantID
 	owner := h.Cfg.OwnerEmail
 	if tenant == "" {
@@ -96,17 +99,13 @@ ON CONFLICT (id) DO UPDATE SET
 			}
 			if _, err := db.Exec(ctx, `
 INSERT INTO chase_gmail_messages
-(tenant_id, id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+(tenant_id, id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at, client_id, invoice_id)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
 ON CONFLICT (tenant_id, id) DO NOTHING`,
-				tenant, m.ID, m.ThreadID, m.From, m.To, m.Subject, m.Snippet, m.Body, at); err != nil {
+				tenant, m.ID, m.ThreadID, m.From, m.To, m.Subject, m.Snippet, m.Body, at,
+				DemoClientID, DemoInvoiceID); err != nil {
 				return fmt.Errorf("seed gmail %s: %w", m.ID, err)
 			}
-		}
-		if _, err := db.Exec(ctx, `
-UPDATE chase_gmail_connections SET status = 'connected', updated_at = now()
-WHERE tenant_id = $1`, tenant); err != nil {
-			return err
 		}
 		return nil
 	}); err != nil {
@@ -125,6 +124,7 @@ WHERE tenant_id = $1`, tenant); err != nil {
 		{owner, app.OpGmailSendFlow, app.PermGmailSend},
 		{owner, app.OpGmailSendFlow, app.PermApprovalDecide},
 		{owner, app.OpStripeCheckout, app.PermStripeCheckout},
+		{owner, app.OpGmailSync, app.PermGmailSync},
 		{DemoOwnerPrincipal, app.OpProposalSubmit, app.PermProposalSubmit},
 		{DemoOwnerPrincipal, app.OpGmailSendFlow, "start"},
 		{DemoOwnerPrincipal, app.OpGmailSendFlow, app.PermGmailSend},

@@ -121,3 +121,37 @@ func domainGmailRef(m providers.GmailMessage) (ref domain.GmailMessageRef) {
 	ref.Snippet, ref.ReceivedAt = m.Snippet, m.ReceivedAt
 	return ref
 }
+
+// recordGmailUnknown persists the ambiguous-send business state and evidence.
+// It is invoked by the Gmail provider extension on the real Flow/Effect failure
+// path and never receives token material.
+func (h *Host) recordGmailUnknown(ctx context.Context, req providers.GmailSendRequest, detail string) {
+	if len(detail) > 500 {
+		detail = detail[:500]
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = store.InTenantTx(cleanupCtx, h.Pool, req.TenantID, func(db store.DB) error {
+		actionID := "act_" + req.ProposalID
+		n, err := db.Exec(cleanupCtx, `UPDATE chase_external_actions
+SET status = 'unknown', evidence = $1, updated_at = now()
+WHERE tenant_id = $2 AND id = $3`, detail, req.TenantID, actionID)
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return fmt.Errorf("unknown Gmail action row not found")
+		}
+		var runID string
+		if err := db.QueryRow(cleanupCtx, `SELECT run_id FROM chase_proposals
+WHERE tenant_id = $1 AND id = $2`, req.TenantID, req.ProposalID).Scan(&runID); err != nil {
+			return err
+		}
+		if err := store.AddRunEvent(cleanupCtx, db, req.TenantID, runID,
+			domain.StepGmailSend, "blocked", detail); err != nil {
+			return err
+		}
+		return store.AddAudit(cleanupCtx, db, req.TenantID, "chase-core",
+			"gmail.unknown", actionID, map[string]any{"detail": detail})
+	})
+}

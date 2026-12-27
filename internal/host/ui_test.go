@@ -1,14 +1,15 @@
 package host
 
 import (
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
 func TestEmbeddedUIHasFourStatesAndSixBlockedReasons(t *testing.T) {
-	html := string(uiHTML)
+	all := string(uiHTML) + string(uiCSS) + string(uiJS)
 	for _, state := range []string{`'ready'`, `'running'`, `'needs_approval'`, `'completed'`} {
-		if !strings.Contains(html, state) {
+		if !strings.Contains(all, state) {
 			t.Errorf("UI missing state %s", state)
 		}
 	}
@@ -20,19 +21,37 @@ func TestEmbeddedUIHasFourStatesAndSixBlockedReasons(t *testing.T) {
 		"Approved message changed — previous approval is invalid.",
 		"Gmail send outcome UNKNOWN — do not retry automatically.",
 	} {
-		if !strings.Contains(html, msg) {
+		if !strings.Contains(all, msg) {
 			t.Errorf("UI missing blocked message %q", msg)
 		}
 	}
-	if !strings.Contains(html, "You are approving this exact recipient and message.") {
+	if !strings.Contains(all, "You are approving this exact recipient and message.") {
 		t.Error("UI missing prominent exact-payload approval warning")
 	}
-	if !strings.Contains(html, "fetch('/api/dashboard')") {
+	if !strings.Contains(all, "fetch('/api/dashboard')") {
 		t.Error("UI does not call Core dashboard API")
 	}
+	if !strings.Contains(all, "X-Chase-CSRF") {
+		t.Error("UI does not send CSRF token on mutations")
+	}
 	for _, forbidden := range []string{"gmail.googleapis.com", "api.box.com", "api.stripe.com", "api.resend.com", "pinecone.io"} {
-		if strings.Contains(html, forbidden) {
+		if strings.Contains(all, forbidden) {
 			t.Errorf("UI contains direct provider endpoint %q", forbidden)
 		}
+	}
+}
+
+func TestUIHasStrictCSPAndStaticAssets(t *testing.T) {
+	h := &Host{}
+	rec := httptest.NewRecorder()
+	h.handleUI(rec, httptest.NewRequest("GET", "/", nil))
+	csp := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "script-src 'self'") || strings.Contains(csp, "unsafe-inline") {
+		t.Fatalf("UI CSP = %q, want strict self script policy", csp)
+	}
+	recJS := httptest.NewRecorder()
+	h.handleJS(recJS, httptest.NewRequest("GET", "/static/app.js", nil))
+	if recJS.Code != 200 || !strings.Contains(recJS.Header().Get("Content-Type"), "javascript") {
+		t.Fatalf("JS handler = %d %q", recJS.Code, recJS.Header().Get("Content-Type"))
 	}
 }

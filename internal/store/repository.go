@@ -39,6 +39,35 @@ FROM chase_clients WHERE tenant_id = $1 AND id = $2`, tenantID, clientID).Scan(
 	return c, err
 }
 
+// Membership is one authorized tenant member.
+type Membership struct {
+	TenantID  string
+	Principal string
+	Role      string
+	GoogleSub string
+}
+
+func GetMembership(ctx context.Context, q Queryer, tenantID, principal string) (Membership, error) {
+	var m Membership
+	err := q.QueryRow(ctx, `
+SELECT tenant_id, principal, role, google_sub
+FROM chase_memberships WHERE tenant_id = $1 AND principal = $2`, tenantID, principal).Scan(
+		&m.TenantID, &m.Principal, &m.Role, &m.GoogleSub)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Membership{}, ErrNotFound
+	}
+	return m, err
+}
+
+// BindMembershipGoogleSub stores a verified Google subject only when the
+// pre-provisioned membership has no subject yet (or it already matches).
+func BindMembershipGoogleSub(ctx context.Context, e Execer, tenantID, principal, sub string) (int64, error) {
+	return e.Exec(ctx, `
+UPDATE chase_memberships SET google_sub = $1, updated_at = now()
+WHERE tenant_id = $2 AND principal = $3 AND (google_sub = '' OR google_sub = $1)`,
+		sub, tenantID, principal)
+}
+
 func GetInvoice(ctx context.Context, q Queryer, tenantID, invoiceID string) (domain.Invoice, error) {
 	var inv domain.Invoice
 	err := q.QueryRow(ctx, `
@@ -172,17 +201,46 @@ SELECT encrypted_refresh_token, key_version FROM chase_gmail_connections WHERE t
 
 type GmailMessageFull struct {
 	domain.GmailMessageRef
-	BodyText string
+	BodyText  string
+	ClientID  string
+	InvoiceID string
 }
 
 func InsertGmailMessage(ctx context.Context, e Execer, tenantID string, m GmailMessageFull) error {
 	_, err := e.Exec(ctx, `
 INSERT INTO chase_gmail_messages
-(tenant_id, id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+(tenant_id, id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at, client_id, invoice_id)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
 ON CONFLICT (tenant_id, id) DO NOTHING`,
-		tenantID, m.ID, m.ThreadID, m.From, m.To, m.Subject, m.Snippet, m.BodyText, m.ReceivedAt)
+		tenantID, m.ID, m.ThreadID, m.From, m.To, m.Subject, m.Snippet, m.BodyText,
+		m.ReceivedAt, m.ClientID, m.InvoiceID)
 	return err
+}
+
+func ListGmailMessagesForCase(ctx context.Context, q Queryer, tenantID, clientID, invoiceID string, limit int) ([]GmailMessageFull, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := q.Query(ctx, `
+SELECT id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at
+FROM chase_gmail_messages
+WHERE tenant_id = $1 AND client_id = $2 AND (invoice_id = $3 OR invoice_id = '')
+ORDER BY received_at DESC LIMIT $4`, tenantID, clientID, invoiceID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []GmailMessageFull
+	for rows.Next() {
+		var m GmailMessageFull
+		if err := rows.Scan(&m.ID, &m.ThreadID, &m.From, &m.To, &m.Subject, &m.Snippet,
+			&m.BodyText, &m.ReceivedAt); err != nil {
+			return nil, err
+		}
+		m.ClientID, m.InvoiceID = clientID, invoiceID
+		out = append(out, m)
+	}
+	return out, rows.Err()
 }
 
 func ListGmailMessages(ctx context.Context, q Queryer, tenantID string, limit int) ([]GmailMessageFull, error) {
@@ -291,8 +349,8 @@ WHERE tenant_id = $2 AND id = $3`, code, tenantID, runID)
 func AddRunEvent(ctx context.Context, q Queryer, tenantID, runID, step, status, detail string) error {
 	return q.QueryRow(ctx, `
 INSERT INTO chase_agent_run_events (tenant_id, run_id, seq, step, status, detail)
-VALUES ($1, $2, COALESCE((SELECT max(seq)+1 FROM chase_agent_run_events WHERE tenant_id = $1 AND run_id = $2), 1), $3, $4, $5)
-RETURNING seq`, tenantID, runID, step, status, detail).Scan(new(int))
+VALUES ($1, $2, nextval('chase_agent_run_event_seq'), $3, $4, $5)
+RETURNING seq`, tenantID, runID, step, status, detail).Scan(new(int64))
 }
 
 func ListRunEvents(ctx context.Context, q Queryer, tenantID, runID string) ([]domain.AgentRunEvent, error) {
@@ -577,6 +635,56 @@ ORDER BY a.updated_at DESC LIMIT 1`, tenantID, invoiceID).Scan(
 		return nil, err
 	}
 	return &a, nil
+}
+
+func InsertEvidenceRef(ctx context.Context, e Execer, ref domain.EvidenceRef) error {
+	_, err := e.Exec(ctx, `
+INSERT INTO chase_evidence_refs
+(id, tenant_id, document_id, box_file_id, box_version_id, content_hash, page, section, passage, verified, reason)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+		ref.ID, ref.TenantID, ref.DocumentID, ref.BoxFileID, ref.BoxVersionID,
+		ref.ContentHash, ref.Page, ref.Section, ref.Passage, ref.Verified, ref.Reason)
+	return err
+}
+
+const evidenceRefCols = `id, tenant_id, document_id, box_file_id, box_version_id,
+content_hash, page, section, passage, verified, reason`
+
+func scanEvidenceRef(row Row) (domain.EvidenceRef, error) {
+	var r domain.EvidenceRef
+	err := row.Scan(&r.ID, &r.TenantID, &r.DocumentID, &r.BoxFileID, &r.BoxVersionID,
+		&r.ContentHash, &r.Page, &r.Section, &r.Passage, &r.Verified, &r.Reason)
+	return r, err
+}
+
+func GetEvidenceRef(ctx context.Context, q Queryer, tenantID, id string) (domain.EvidenceRef, error) {
+	r, err := scanEvidenceRef(q.QueryRow(ctx, `SELECT `+evidenceRefCols+`
+FROM chase_evidence_refs WHERE tenant_id = $1 AND id = $2`, tenantID, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.EvidenceRef{}, ErrNotFound
+	}
+	return r, err
+}
+
+func GetEvidenceRefs(ctx context.Context, q Queryer, tenantID string, ids []string) ([]domain.EvidenceRef, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := q.Query(ctx, `SELECT `+evidenceRefCols+`
+FROM chase_evidence_refs WHERE tenant_id = $1 AND id = ANY($2)`, tenantID, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.EvidenceRef
+	for rows.Next() {
+		r, err := scanEvidenceRef(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 func InsertAuditRaw(ctx context.Context, e Execer, tenantID, actor, action, object string, detail string) error {
