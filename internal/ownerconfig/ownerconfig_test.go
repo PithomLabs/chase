@@ -1,11 +1,29 @@
 package ownerconfig
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+type fakeRunner struct{ outputs map[string]string }
+
+func (f fakeRunner) Run(_ context.Context, name string, args []string, _ string) (string, error) {
+	key := name + " " + strings.Join(args, " ")
+	if out, ok := f.outputs[key]; ok {
+		return out, nil
+	}
+	return "", os.ErrNotExist
+}
+
+type fakeStore map[string]string
+
+func (f fakeStore) Get(_ context.Context, key string) (string, bool, error) {
+	v, ok := f[key]
+	return v, ok, nil
+}
 
 func testManifest(t *testing.T) *Manifest {
 	t.Helper()
@@ -41,9 +59,14 @@ CHASE_GMAIL_KEY='deadbeef'
 func TestInitLocalGeneratesProtectedExternalConfigAndKeys(t *testing.T) {
 	m := testManifest(t)
 	dir := filepath.Join(t.TempDir(), "chase")
-	path, statuses, err := Init(m, dir, "local", map[string]string{})
+	res, err := Initialize(context.Background(), m, dir, "local", InitOptions{})
 	if err != nil {
-		t.Fatalf("Init local: %v", err)
+		t.Fatalf("Initialize local: %v", err)
+	}
+	path, statuses := res.Path, res.Statuses
+	rawEnv := readFile(t, path)
+	if strings.Contains(rawEnv, "CHASE_CORE_SIGNING_KEY=") || strings.Contains(rawEnv, "CHASE_AGENT_PRIVATE_KEY=") {
+		t.Fatal("generated private keys were written into the general env file")
 	}
 	st, err := os.Stat(path)
 	if err != nil || st.Mode().Perm() != 0o600 {
@@ -73,65 +96,129 @@ func TestInitLocalGeneratesProtectedExternalConfigAndKeys(t *testing.T) {
 	_ = statuses
 }
 
-func TestInitPopulatesFromAuthorizedEnvironmentAndReportsMissingWithoutValues(t *testing.T) {
+func TestInitPopulatesFromAuthorizedSourcesAndRejectsAmbientEnv(t *testing.T) {
 	m := testManifest(t)
 	dir := filepath.Join(t.TempDir(), "chase")
-	inherited := map[string]string{
-		"CHASE_TENANT_ID":              "tenant-live",
-		"CHASE_OWNER_EMAIL":            "owner@example.test",
+	t.Setenv("GOOGLE_CLIENT_SECRET", "ambient-secret-must-be-ignored")
+	runner := fakeRunner{outputs: map[string]string{
+		"fly auth whoami":                       "owner@example.test\n",
+		"fly orgs list --json":                  `{"org-one":"Org One"}`,
+		"fly sprites list --org org-one --json": `{"sprites":[{"name":"chase","organization":"org-one"}]}`,
+		"fly sprites connectors list -s chase --org org-one --json": `{"connections":[
+			{"provider":"box","gateway_base_url":"http://sprite.internal/v1/gateway/box/abc"},
+			{"provider":"pinecone","gateway_base_url":"http://sprite.internal/v1/gateway/pinecone/def"},
+			{"provider":"stripe","gateway_base_url":"http://sprite.internal/v1/gateway/stripe/ghi"},
+			{"provider":"resend","gateway_base_url":"http://sprite.internal/v1/gateway/resend/jkl"},
+			{"provider":"openai","gateway_base_url":"http://sprite.internal/v1/gateway/openai/mno"}
+		]}`,
+		"neon me --output json":                                `{"email":"owner@example.test"}`,
+		"neon projects list --output json":                     `{"projects":[{"id":"proj-1","name":"chase"}]}`,
+		"neon projects get proj-1 --output json":               `{"id":"proj-1","name":"chase","pg_version":18,"proxy_host":"ep.example.test"}`,
+		"neon branches list --project-id proj-1 --output json": `[{"id":"br-1","name":"chase","primary":true,"pg_version":18}]`,
+	}}
+	store := fakeStore{
 		"CHASE_DATABASE_URL":           "postgres://runtime:secret-value-1@db.example.test/chase?sslmode=verify-full",
 		"CHASE_MIGRATION_DATABASE_URL": "postgres://owner:secret-value-2@db.example.test/chase?sslmode=verify-full",
+		"CHASE_OWNER_EMAIL":            "owner@example.test",
+		"BOX_ACCESS_TOKEN":             "protected-box-secret",
 	}
-	_, statuses, err := Init(m, dir, "live", inherited)
+	res, err := Initialize(context.Background(), m, dir, "live", InitOptions{Runner: runner, ProtectedStore: store})
 	if err != nil {
-		t.Fatalf("Init live: %v", err)
+		t.Fatalf("Initialize live: %v", err)
 	}
-	out := strings.Join(StatusLines(statuses), "\n")
-	if !strings.Contains(out, "CONFIGURED: CHASE_DATABASE_URL") || !strings.Contains(out, "MISSING: BOX_ACCESS_TOKEN") {
+	out := strings.Join(StatusLines(res.Statuses), "\n")
+	if !strings.Contains(out, "CONFIGURED: CHASE_DATABASE_URL") || !strings.Contains(out, "MISSING: GOOGLE_CLIENT_SECRET") {
 		t.Fatalf("statuses:\n%s", out)
 	}
-	if strings.Contains(out, "secret-value-1") || strings.Contains(out, "secret-value-2") {
-		t.Fatalf("init status leaked values:\n%s", out)
+	if strings.Contains(out, "secret-value-1") || strings.Contains(out, "protected-box-secret") || strings.Contains(out, "ambient-secret") {
+		t.Fatalf("status leaked values:\n%s", out)
 	}
 	values, err := LoadEffectiveValues(dir, "live")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if values["CHASE_TENANT_ID"] != "tenant-live" {
-		t.Fatalf("authorized env not populated")
+	if values["GOOGLE_CLIENT_SECRET"] != "" {
+		t.Fatal("ambient environment secret was copied into live config")
 	}
-	// Inherited conflict is rejected without disclosing values.
+	if values["FLY_ORG"] != "org-one" || values["NEON_PROJECT_ID"] != "proj-1" || values["NEON_BRANCH_ID"] != "br-1" ||
+		values["NEON_ENDPOINT_HOSTS"] != "ep.example.test" || values["PINECONE_INDEX_HOST"] != "http://sprite.internal/v1/gateway/pinecone/def/indexes/chase" ||
+		values["BOX_API_BASE_URL"] != "http://sprite.internal/v1/gateway/box/abc/2.0" ||
+		values["INFERENCE_BASE_URL"] != "http://sprite.internal/v1/gateway/openai/mno/v1" || values["INFERENCE_MODEL"] != "gpt-4o-mini" {
+		t.Fatalf("platform discovery values missing")
+	}
+	if res.Provenance.Sources["BOX_ACCESS_TOKEN"] != "protected_store" ||
+		res.Provenance.Sources["CHASE_DATABASE_URL"] != "platform_api" ||
+		res.Provenance.Sources["FLY_ORG"] != "platform_api" {
+		t.Fatalf("provenance sources wrong: %+v", res.Provenance.Sources)
+	}
+	if _, blocked := res.Provenance.Blocked["GOOGLE_CLIENT_SECRET"]; !blocked {
+		t.Fatal("missing OAuth secret not reported BLOCKED")
+	}
+	if err := ValidateProvenance(m, "live", values, res.Provenance); err != nil {
+		t.Fatalf("valid provenance rejected: %v", err)
+	}
+	// Forged/missing provenance rejected.
+	bad := res.Provenance
+	delete(bad.Sources, "BOX_ACCESS_TOKEN")
+	if err := ValidateProvenance(m, "live", values, bad); err == nil || !strings.Contains(err.Error(), "BOX_ACCESS_TOKEN") {
+		t.Fatalf("missing provenance not rejected: %v", err)
+	}
+	// Inherited environment conflict is still detected without disclosing values.
 	conflict := map[string]string{"CHASE_TENANT_ID": "other-tenant"}
 	_, verr := Validate(m, "live", values, conflict)
-	if verr == nil || !strings.Contains(verr.Error(), "CHASE_TENANT_ID") || strings.Contains(verr.Error(), "tenant-live") {
+	if verr == nil || !strings.Contains(verr.Error(), "CHASE_TENANT_ID") || strings.Contains(verr.Error(), "other-tenant") {
 		t.Fatalf("conflict err = %v", verr)
 	}
-	if strings.Contains(verr.Error(), "other-tenant") {
-		t.Fatalf("conflict error leaked inherited value: %v", verr)
+}
+
+func TestProtectedFilesRejectSymlinks(t *testing.T) {
+	m := testManifest(t)
+	dir := filepath.Join(t.TempDir(), "chase")
+	if _, err := Initialize(context.Background(), m, dir, "local", InitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(target, []byte("CHASE_TENANT_ID=other\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "local.env")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir, "local.env")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadEffectiveValues(dir, "local"); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("symlink env accepted: %v", err)
 	}
 }
 
 func TestServiceRenderingIsPartitionedByManifestDestinations(t *testing.T) {
 	m := testManifest(t)
 	values := map[string]string{
-		"CHASE_DATABASE_URL":      "postgres://runtime:dbsecret@example.test/chase?sslmode=verify-full",
-		"CHASE_CORE_SIGNING_KEY":  "coresigning-secret",
-		"CHASE_AGENT_PRIVATE_KEY": "agent-secret",
-		"BOX_ACCESS_TOKEN":        "box-secret",
-		"RESEND_API_KEY":          "resend-secret",
-		"INFERENCE_API_KEY":       "model-secret",
-		"CHASE_CORE_URL":          "https://core.example.test",
-		"CHASE_CORE_PUBLIC_KEYS":  "core-v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-		"FLY_API_TOKEN":           "fly-secret",
+		"CHASE_DATABASE_URL":            "postgres://runtime:dbsecret@example.test/chase?sslmode=verify-full",
+		"CHASE_MIGRATION_DATABASE_URL":  "postgres://owner:migsecret@example.test/chase?sslmode=verify-full",
+		"CHASE_SKIP_STARTUP_MIGRATIONS": "true",
+		"CHASE_CORE_SIGNING_KEY":        "coresigning-secret",
+		"CHASE_AGENT_PRIVATE_KEY":       "agent-secret",
+		"BOX_ACCESS_TOKEN":              "box-secret",
+		"RESEND_API_KEY":                "resend-secret",
+		"INFERENCE_API_KEY":             "model-secret",
+		"CHASE_CORE_URL":                "https://core.example.test",
+		"CHASE_CORE_PUBLIC_KEYS":        "core-v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"FLY_API_TOKEN":                 "fly-secret",
 	}
 	core, err := RenderService(m, "live", values, "core")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(core, "CHASE_DATABASE_URL=") || strings.Contains(core, "BOX_ACCESS_TOKEN=") ||
+	if !strings.Contains(core, "CHASE_DATABASE_URL=") || strings.Contains(core, "CHASE_MIGRATION_DATABASE_URL=") ||
+		strings.Contains(core, "BOX_ACCESS_TOKEN=") ||
 		strings.Contains(core, "RESEND_API_KEY=") || strings.Contains(core, "INFERENCE_API_KEY=") ||
 		strings.Contains(core, "FLY_API_TOKEN=") {
 		t.Fatalf("core render partition wrong:\n%s", redact(core))
+	}
+	if !strings.Contains(core, "CHASE_SKIP_STARTUP_MIGRATIONS=true") {
+		t.Fatalf("core render missing external migration activation flag:\n%s", redact(core))
 	}
 	provider, err := RenderService(m, "live", values, "provider-worker")
 	if err != nil {
@@ -211,4 +298,18 @@ func redact(s string) string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+func TestGeneralEnvFileRejectsGeneratedPrivateKeys(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "chase")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "live.env"),
+		[]byte("CHASE_CORE_SIGNING_KEY=not-allowed-here\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadEffectiveValues(dir, "live"); err == nil || !strings.Contains(err.Error(), "protected keys directory") {
+		t.Fatalf("private key in general env accepted: %v", err)
+	}
 }

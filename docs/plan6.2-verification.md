@@ -1,5 +1,10 @@
 # Plan 6.2 local verification record
 
+> Historical baseline for Plan 6.2 at commit `03f426f`. Plan 6.3 supersedes
+> these counts and adds plan-bound approval, acquisition provenance, connector
+> gateway reuse, Option A safety work, and the real-Core browser dry run; see
+> `docs/plan6.3-verification.md`.
+
 All commands were run by the coding agent in this workspace on 2026-12-27.
 Local fixtures, fake platform APIs, and local provider doubles are **LOCAL PASS**
 only; no live provisioning, deployment, OAuth consent, corpus delivery, provider

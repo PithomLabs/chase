@@ -16,6 +16,7 @@ type Config struct {
 	DatabaseURL           string
 	MigrationDatabaseURL  string
 	LocalDB               bool
+	SkipStartupMigrations bool
 	TenantID              string
 	OwnerEmail            string
 	OwnerName             string
@@ -64,6 +65,7 @@ func LoadConfig() Config {
 		DatabaseURL:           os.Getenv("CHASE_DATABASE_URL"),
 		MigrationDatabaseURL:  os.Getenv("CHASE_MIGRATION_DATABASE_URL"),
 		LocalDB:               strings.EqualFold(os.Getenv("CHASE_DB_MODE"), "local"),
+		SkipStartupMigrations: strings.EqualFold(strings.TrimSpace(os.Getenv("CHASE_SKIP_STARTUP_MIGRATIONS")), "true") || strings.TrimSpace(os.Getenv("CHASE_SKIP_STARTUP_MIGRATIONS")) == "1",
 		TenantID:              getenv("CHASE_TENANT_ID", "tenant-acme-demo"),
 		OwnerEmail:            getenv("CHASE_OWNER_EMAIL", "owner@acme-demo.test"),
 		OwnerName:             getenv("CHASE_OWNER_NAME", "Acme Owner"),

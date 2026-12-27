@@ -100,16 +100,20 @@ func TestLivePineconePreservesMetadataAndRejectsMalformed(t *testing.T) {
 	var mu sync.Mutex
 	var upsertBody map[string]any
 	var queryBody map[string]any
-	queryResponse := `{"result":{"hits":[{"_id":"h1","_score":0.8,"fields":{"tenant_id":"t1","document_id":"d1","box_file_id":"f1","box_version_id":"v1","content_hash":"h1","chunk_id":"c1","page":2,"section":"Payment","text":"net 15"}}]}}`
+	var sawVersion, sawAPIKey bool
+	queryResponse := `{"matches":[{"_id":"c1","_score":0.8,"tenant_id":"t1","document_id":"d1","box_file_id":"f1","box_version_id":"v1","content_hash":"h1","chunk_id":"c1","page":2,"section":"Payment","text":"net 15"}]}`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		defer mu.Unlock()
+		sawVersion = r.Header.Get("X-Pinecone-Api-Version") == "2026-10"
+		sawAPIKey = r.Header.Get("Api-Key") == "k"
 		switch {
-		case strings.Contains(r.URL.Path, "/upsert"):
+		case r.URL.Path == "/namespaces/t1/documents/upsert":
 			_ = json.Unmarshal(raw, &upsertBody)
-			_, _ = io.WriteString(w, `{"result":{}}`)
-		case strings.Contains(r.URL.Path, "/search"):
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{"upserted_count":1}`)
+		case r.URL.Path == "/namespaces/t1/documents/search":
 			_ = json.Unmarshal(raw, &queryBody)
 			_, _ = io.WriteString(w, queryResponse)
 		default:
@@ -117,8 +121,11 @@ func TestLivePineconePreservesMetadataAndRejectsMalformed(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	ops := &LivePineconeOps{APIKey: "k", IndexHost: server.URL}
-	_, err := ops.Upsert(context.Background(), PineconeUpsertRequest{
+	ops, err := NewLivePineconeOps("k", server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ops.Upsert(context.Background(), PineconeUpsertRequest{
 		TenantID: "t1", Namespace: "t1", Records: []VectorRecord{{
 			ID: "c1", ChunkID: "c1", Text: "net 15", DocumentID: "d1",
 			BoxFileID: "f1", BoxVersionID: "v1", ContentHash: "h1",
@@ -129,13 +136,16 @@ func TestLivePineconePreservesMetadataAndRejectsMalformed(t *testing.T) {
 		t.Fatalf("Upsert: %v", err)
 	}
 	mu.Lock()
-	recs, _ := upsertBody["records"].([]any)
-	if len(recs) != 1 {
+	if !sawVersion || !sawAPIKey {
+		t.Fatalf("missing Pinecone API headers version=%v key=%v", sawVersion, sawAPIKey)
+	}
+	docs, _ := upsertBody["documents"].([]any)
+	if len(docs) != 1 {
 		t.Fatalf("upsert body = %+v", upsertBody)
 	}
-	meta := recs[0].(map[string]any)["metadata"].(map[string]any)
-	if meta["page"] != "2" || meta["section"] != "Payment" || meta["chunk_id"] != "c1" {
-		t.Fatalf("upsert metadata = %+v", meta)
+	doc := docs[0].(map[string]any)
+	if doc["page"] != float64(2) || doc["section"] != "Payment" || doc["chunk_id"] != "c1" || doc["tenant_id"] != "t1" || doc["text"] != "net 15" {
+		t.Fatalf("upsert document = %+v", doc)
 	}
 	mu.Unlock()
 	res, err := ops.Query(context.Background(), PineconeQueryRequest{
@@ -149,6 +159,10 @@ func TestLivePineconePreservesMetadataAndRejectsMalformed(t *testing.T) {
 	if filter["tenant_id"].(map[string]any)["$eq"] != "t1" {
 		t.Fatalf("query filter = %+v", filter)
 	}
+	sb := queryBody["score_by"].([]any)
+	if len(sb) != 1 || sb[0].(map[string]any)["type"] != "text" {
+		t.Fatalf("query score_by = %+v", queryBody["score_by"])
+	}
 	mu.Unlock()
 	// Malformed JSON must fail, not return empty success.
 	queryResponse = `{not json`
@@ -156,14 +170,53 @@ func TestLivePineconePreservesMetadataAndRejectsMalformed(t *testing.T) {
 		t.Fatal("malformed Pinecone JSON accepted")
 	}
 	// Missing required page/section/chunk metadata must fail.
-	queryResponse = `{"result":{"hits":[{"_id":"h1","_score":0.8,"fields":{"tenant_id":"t1","document_id":"d1","box_file_id":"f1","box_version_id":"v1","content_hash":"h1","text":"x"}}]}}`
+	queryResponse = `{"matches":[{"_id":"c1","_score":0.8,"tenant_id":"t1","document_id":"d1","box_file_id":"f1","box_version_id":"v1","content_hash":"h1","text":"x"}]}`
 	if _, err := ops.Query(context.Background(), PineconeQueryRequest{TenantID: "t1", Namespace: "t1", Query: "x"}); err == nil {
 		t.Fatal("partial Pinecone hit accepted")
 	}
 	// Missing/incorrect tenant metadata must fail.
-	queryResponse = `{"result":{"hits":[{"_id":"h1","_score":0.8,"fields":{"tenant_id":"other","document_id":"d1","box_file_id":"f1","box_version_id":"v1","content_hash":"h1","chunk_id":"c1","page":1,"section":"s","text":"x"}}]}}`
+	queryResponse = `{"matches":[{"_id":"c1","_score":0.8,"tenant_id":"other","document_id":"d1","box_file_id":"f1","box_version_id":"v1","content_hash":"h1","chunk_id":"c1","page":1,"section":"s","text":"x"}]}`
 	if _, err := ops.Query(context.Background(), PineconeQueryRequest{TenantID: "t1", Namespace: "t1", Query: "x"}); err == nil {
 		t.Fatal("cross-tenant Pinecone hit accepted")
 	}
 	_ = fmt.Sprint(upsertBody, queryBody)
+}
+
+func TestConnectorGatewayModeOmitsProviderCredentials(t *testing.T) {
+	var authSeen, apiKeySeen bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authSeen = r.Header.Get("Authorization") != ""
+		apiKeySeen = r.Header.Get("Api-Key") != ""
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/documents/upsert"):
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{"upserted_count":0}`)
+		case strings.HasSuffix(r.URL.Path, "/documents/search"):
+			_, _ = io.WriteString(w, `{"matches":[]}`)
+		default:
+			_, _ = io.WriteString(w, `{}`)
+		}
+	}))
+	defer server.Close()
+	// Direct construction with gateway flag models the gateway URL path.
+	pine := &LivePineconeOps{IndexHost: server.URL, gateway: true}
+	if _, err := pine.Query(context.Background(), PineconeQueryRequest{TenantID: "t1", Namespace: "t1", Query: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if authSeen || apiKeySeen {
+		t.Fatalf("gateway request leaked credentials auth=%v apiKey=%v", authSeen, apiKeySeen)
+	}
+	box := &LiveBoxOps{BaseURL: server.URL, gateway: true}
+	if err := box.getJSON(context.Background(), server.URL+"/files/f1", &map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	if authSeen {
+		t.Fatal("gateway Box request sent Authorization header")
+	}
+	if _, err := NewLiveBoxOps("", "https://api.box.com/2.0", "https://upload.box.com/api/2.0/files/content"); err == nil {
+		t.Fatal("Box gateway mode accepted arbitrary non-gateway URL")
+	}
+	if _, err := NewLivePineconeOps("", "http://example.com"); err == nil {
+		t.Fatal("Pinecone accepted plain HTTP index host")
+	}
 }

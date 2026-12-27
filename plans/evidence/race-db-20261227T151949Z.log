@@ -1,0 +1,25 @@
+task: [test:race:db] ./scripts/test-db.sh -race
+?   	github.com/pithomlabs/chase/cmd/chase-agent	[no test files]
+?   	github.com/pithomlabs/chase/cmd/chase-approve	[no test files]
+?   	github.com/pithomlabs/chase/cmd/chase-config	[no test files]
+?   	github.com/pithomlabs/chase/cmd/chase-core	[no test files]
+?   	github.com/pithomlabs/chase/cmd/chase-inference-worker	[no test files]
+ok  	github.com/pithomlabs/chase/cmd/chase-keygen	1.040s
+?   	github.com/pithomlabs/chase/cmd/chase-notification-worker	[no test files]
+?   	github.com/pithomlabs/chase/cmd/chase-provider-worker	[no test files]
+ok  	github.com/pithomlabs/chase/cmd/chase-provision	1.118s
+ok  	github.com/pithomlabs/chase/internal/agent	1.026s
+ok  	github.com/pithomlabs/chase/internal/app	1.037s
+ok  	github.com/pithomlabs/chase/internal/domain	1.017s
+ok  	github.com/pithomlabs/chase/internal/evidence	1.019s
+ok  	github.com/pithomlabs/chase/internal/host	139.814s
+?   	github.com/pithomlabs/chase/internal/keygen	[no test files]
+ok  	github.com/pithomlabs/chase/internal/ownerapproval	1.056s
+ok  	github.com/pithomlabs/chase/internal/ownerconfig	1.113s
+?   	github.com/pithomlabs/chase/internal/pdftext	[no test files]
+ok  	github.com/pithomlabs/chase/internal/providers	1.092s
+ok  	github.com/pithomlabs/chase/internal/provisioning	1.026s
+ok  	github.com/pithomlabs/chase/internal/runtimeconfig	1.018s
+ok  	github.com/pithomlabs/chase/internal/safeio	1.027s
+ok  	github.com/pithomlabs/chase/internal/security	1.092s
+?   	github.com/pithomlabs/chase/internal/store	[no test files]

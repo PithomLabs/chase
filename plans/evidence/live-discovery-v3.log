@@ -1,0 +1,32 @@
+CHASE Plan 6.3 read-only discovery (no external mutations)
+Date: 2026-12-27 UTC
+
+Fly CLI:
+  authentication: CONFIGURED (authenticated Owner account)
+  organizations discovered: isagani-mendoza-sprites-2, personal, pithomlabs
+  selected org: isagani-mendoza-sprites-2 (existing CHASE sprite/connector association)
+  existing sprites: chase (used only as read-only connector probe; preserved, not targeted)
+  existing Fly apps: miniapp-demo, miniapp-prod, miniapps, studio-hosted-runner (unrelated; untouched)
+  connected/allowed connector grants discovered via sprite connector list:
+    box: CONFIGURED (connection_type=oauth, allow_all=true)
+    pinecone: CONFIGURED (connection_type=api_key, allow_all=true)
+    stripe: CONFIGURED (connection_type=api_key, allow_all=true)
+    resend: CONFIGURED (connection_type=api_key, allow_all=true)
+    openai/anthropic/gemini/model: MISSING (available setup only; no connection)
+
+Neon CLI:
+  authentication: CONFIGURED
+  projects discovered: 3 PG18 projects (test, miniapps, miniapp-studio-dev)
+  selected project: test (PG18; avoids unrelated Miniapp Studio projects)
+  existing branches inspected: production (primary, archived state)
+  planned resource target: dedicated chase branch/database/roles created only by authorized provision
+  roles/DSNs: NOT CREATED; no database connection opened by provisioning
+
+Google/Gmail:
+  Google OAuth client discovery via authenticated platform/connector APIs: MISSING/BLOCKED
+  Google OAuth/Gmail consent: NOT RUN
+
+Provider/model credentials copied into CHASE: none (connectors used via in-Sprite gateway design)
+
+Live mutations performed: 0
+Live deployment: NOT RUN / BLOCKED (required configuration incomplete; no genuine plan approval)

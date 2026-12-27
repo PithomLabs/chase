@@ -3,27 +3,34 @@ package host
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/pithomlabs/chase/internal/ownerconfig"
 )
 
-func runPreflightScript(t *testing.T, env []string) (string, error) {
+func runPreflightScript(t *testing.T, dir string) (string, error) {
 	t.Helper()
 	cmd := exec.Command("bash", "../../scripts/live-preflight.sh")
-	cmd.Env = env
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + os.Getenv("HOME"),
+		"CHASE_CONFIG_DIR=" + dir,
+		"GOFLAGS=-mod=mod",
+	}
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
 
-func preflightEnv(withValues bool) []string {
-	env := []string{"PATH=" + os.Getenv("PATH")}
-	if !withValues {
-		return env
-	}
-	values := map[string]string{
-		"CHASE_DATABASE_URL":            "postgres://runtime:LEAKMARKER_DSN@example.test/chase",
-		"CHASE_MIGRATION_DATABASE_URL":  "postgres://owner:LEAKMARKER_MIGRATION@example.test/chase",
+func preflightValues() map[string]string {
+	return map[string]string{
+		"CHASE_DATABASE_URL":            "postgres://runtime:LEAKMARKER_DSN@example.test/chase?sslmode=verify-full",
+		"CHASE_MIGRATION_DATABASE_URL":  "postgres://owner:LEAKMARKER_MIGRATION@example.test/chase?sslmode=verify-full",
 		"CHASE_DB_MODE":                 "neon",
+		"CHASE_SKIP_STARTUP_MIGRATIONS": "true",
 		"CHASE_CORE_SIGNING_KEY":        strings.Repeat("01", 32),
 		"CHASE_CORE_SIGNING_KID":        "core-v1",
 		"CHASE_CORE_PUBLIC_KEYS":        "core-v1:" + strings.Repeat("02", 32),
@@ -44,29 +51,72 @@ func preflightEnv(withValues bool) []string {
 		"CHASE_GMAIL_REDIRECT_URL":      "https://chase-core.example.test/gmail/callback",
 		"CHASE_GMAIL_KEY":               strings.Repeat("05", 32),
 		"CHASE_GMAIL_KEY_VERSION":       "v1",
-		"BOX_ACCESS_TOKEN":              "LEAKMARKER_BOX",
 		"CHASE_PROVIDER_MODE":           "live",
-		"PINECONE_API_KEY":              "LEAKMARKER_PINECONE",
-		"PINECONE_INDEX_HOST":           "index.example.test",
-		"STRIPE_SECRET_KEY":             "LEAKMARKER_STRIPE",
+		"PINECONE_INDEX_HOST":           "http://sprite.internal/v1/gateway/pinecone/x/indexes/chase",
+		"PINECONE_INDEX_NAME":           "chase",
+		"STRIPE_API_BASE_URL":           "http://sprite.internal/v1/gateway/stripe/x",
 		"STRIPE_PRICE_ID":               "price_1",
-		"STRIPE_WEBHOOK_SECRET":         "LEAKMARKER_STRIPE_WEBHOOK",
 		"CHASE_NOTIFICATION_MODE":       "live",
-		"RESEND_API_KEY":                "LEAKMARKER_RESEND",
-		"RESEND_WEBHOOK_SECRET":         "LEAKMARKER_RESEND_WEBHOOK",
+		"RESEND_API_BASE_URL":           "http://sprite.internal/v1/gateway/resend/x",
+		"RESEND_FROM":                   "CHASE <onboarding@resend.dev>",
 		"CHASE_INFERENCE_MODE":          "live",
 		"INFERENCE_BASE_URL":            "https://model.example.test",
 		"INFERENCE_API_KEY":             "LEAKMARKER_MODEL",
 		"INFERENCE_MODEL":               "test-model",
+		"FLY_ORG":                       "org-one",
+		"CHASE_CORE_APP":                "chase-core",
+		"CHASE_AGENT_APP":               "chase-agent",
+		"CHASE_PROVIDER_WORKER_APP":     "chase-provider-worker",
+		"CHASE_NOTIFICATION_WORKER_APP": "chase-notification-worker",
+		"CHASE_INFERENCE_WORKER_APP":    "chase-inference-worker",
+		"BOX_API_BASE_URL":              "http://sprite.internal/v1/gateway/box/x/2.0",
+		"BOX_UPLOAD_URL":                "http://sprite.internal/v1/gateway/box/x/upload/files/content",
 	}
+}
+
+func writePreflightConfig(t *testing.T, values map[string]string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "chase")
+	envValues := map[string]string{}
 	for k, v := range values {
-		env = append(env, k+"="+v)
+		envValues[k] = v
 	}
-	return env
+	keyDir := filepath.Join(dir, "keys")
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for srcKey, file := range map[string]string{
+		"CHASE_CORE_SIGNING_KEY":  "core.env",
+		"CHASE_AGENT_PRIVATE_KEY": "agent.env",
+	} {
+		if v := envValues[srcKey]; v != "" {
+			delete(envValues, srcKey)
+			if err := os.WriteFile(filepath.Join(keyDir, file), []byte(srcKey+"="+strconv.Quote(v)+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := ownerconfig.WriteEnvFile(filepath.Join(dir, "live.env"), envValues); err != nil {
+		t.Fatal(err)
+	}
+	sources := map[string]string{}
+	for k := range values {
+		sources[k] = "generated"
+	}
+	if err := ownerconfig.SaveProvenance(dir, "live", ownerconfig.ProvenanceRecord{
+		Version: 1, Profile: "live", UpdatedAt: time.Now().UTC(), Sources: sources,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 func TestLivePreflightVocabularyFormatAndNoSecretDisclosure(t *testing.T) {
-	out, err := runPreflightScript(t, preflightEnv(false))
+	emptyDir := filepath.Join(t.TempDir(), "empty")
+	if err := ownerconfig.WriteEnvFile(filepath.Join(emptyDir, "live.env"), map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runPreflightScript(t, emptyDir)
 	if err == nil {
 		t.Fatalf("empty preflight unexpectedly succeeded:\n%s", out)
 	}
@@ -77,7 +127,8 @@ func TestLivePreflightVocabularyFormatAndNoSecretDisclosure(t *testing.T) {
 		t.Fatalf("preflight used forbidden vocabulary:\n%s", out)
 	}
 
-	validOut, err := runPreflightScript(t, preflightEnv(true))
+	validDir := writePreflightConfig(t, preflightValues())
+	validOut, err := runPreflightScript(t, validDir)
 	if err != nil {
 		t.Fatalf("valid preflight failed: %v\n%s", err, validOut)
 	}
@@ -90,16 +141,11 @@ func TestLivePreflightVocabularyFormatAndNoSecretDisclosure(t *testing.T) {
 		t.Fatalf("preflight disclosed a value:\n%s", validOut)
 	}
 
-	badEnv := preflightEnv(true)
-	for i, kv := range badEnv {
-		if strings.HasPrefix(kv, "CHASE_CORE_SIGNING_KEY=") {
-			badEnv[i] = "CHASE_CORE_SIGNING_KEY=NOT-A-VALID-KEY-LEAKMARKER"
-		}
-		if strings.HasPrefix(kv, "CHASE_GMAIL_KEY=") {
-			badEnv[i] = "CHASE_GMAIL_KEY=short"
-		}
-	}
-	badOut, err := runPreflightScript(t, badEnv)
+	bad := preflightValues()
+	bad["CHASE_CORE_SIGNING_KEY"] = "NOT-A-VALID-KEY-LEAKMARKER"
+	bad["CHASE_GMAIL_KEY"] = "short"
+	badDir := writePreflightConfig(t, bad)
+	badOut, err := runPreflightScript(t, badDir)
 	if err == nil {
 		t.Fatalf("malformed keys unexpectedly passed:\n%s", badOut)
 	}
@@ -115,7 +161,7 @@ func TestLivePreflightVocabularyFormatAndNoSecretDisclosure(t *testing.T) {
 		if line == "" || strings.HasPrefix(line, "LIVE ") {
 			continue
 		}
-		if !strings.HasPrefix(line, "CONFIGURED: ") {
+		if !strings.HasPrefix(line, "CONFIGURED: ") && !strings.HasPrefix(line, "MISSING: ") {
 			t.Fatalf("unexpected preflight status line %q", line)
 		}
 	}

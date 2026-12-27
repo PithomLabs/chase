@@ -66,12 +66,22 @@ func Build(ctx context.Context, cfg Config) (*Host, error) {
 	if strings.TrimSpace(cfg.DatabaseURL) == "" {
 		return nil, fmt.Errorf("CHASE_DATABASE_URL required")
 	}
-	if !cfg.LocalDB {
+	if !cfg.LocalDB && !cfg.SkipStartupMigrations {
 		if strings.TrimSpace(cfg.MigrationDatabaseURL) == "" {
 			return nil, fmt.Errorf("CHASE_MIGRATION_DATABASE_URL required when CHASE_DB_MODE is not local")
 		}
 		if strings.TrimSpace(cfg.MigrationDatabaseURL) == strings.TrimSpace(cfg.DatabaseURL) {
 			return nil, fmt.Errorf("CHASE_DATABASE_URL and CHASE_MIGRATION_DATABASE_URL must be separate roles/DSNs outside local mode")
+		}
+	}
+	for kind, raw := range map[string]string{
+		"issuer": cfg.GoogleIssuer, "auth": cfg.GoogleAuthURL, "token": cfg.GoogleTokenURL,
+		"tokeninfo": cfg.GoogleTokenInfoURL, "revoke": cfg.GoogleRevokeURL,
+	} {
+		if strings.TrimSpace(raw) != "" {
+			if err := validateGoogleEndpointURL(raw, kind); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if strings.TrimSpace(cfg.CoreSigningKey) == "" {
@@ -137,13 +147,33 @@ func Build(ctx context.Context, cfg Config) (*Host, error) {
 			return nil, fmt.Errorf("production endpoint policy: %w", err)
 		}
 	}
-	migrationURL := strings.TrimSpace(cfg.MigrationDatabaseURL)
-	if migrationURL == "" {
-		migrationURL = cfg.DatabaseURL
-	}
 	pool, err := dbenv.Pool(ctx, cfg.DatabaseURL, endpointPolicy)
 	if err != nil {
 		return nil, fmt.Errorf("open pool: %w", err)
+	}
+	if cfg.SkipStartupMigrations && !cfg.LocalDB {
+		// Migrations were applied separately with the migration-owner DSN.
+		// The runtime receives only the NOBYPASSRLS application DSN.
+		h := &Host{Cfg: cfg, Pool: pool, Tokens: issuer, CoreVerifier: coreVerifier, Components: componentVerifier}
+		runtimeKS, kerr := pgstore.OpenWithPool(ctx, pool)
+		if kerr != nil {
+			h.closePools()
+			return nil, fmt.Errorf("runtime kernel store: %w", kerr)
+		}
+		h.KS = runtimeKS
+		if rerr := store.VerifyRuntimeRole(ctx, h.Pool, cfg.LocalDB); rerr != nil {
+			h.closePools()
+			return nil, rerr
+		}
+		if werr := h.wire(ctx, endpointPolicy); werr != nil {
+			h.closePools()
+			return nil, werr
+		}
+		return h, nil
+	}
+	migrationURL := strings.TrimSpace(cfg.MigrationDatabaseURL)
+	if migrationURL == "" {
+		migrationURL = cfg.DatabaseURL
 	}
 	migrationPool := pool
 	if migrationURL != cfg.DatabaseURL {
@@ -426,8 +456,8 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 	river.AddWorker(opsWorkers, &gmailAttemptSweepWorker{h: h})
 	opsClient, err := river.NewClient(riverpgxv5.New(h.Pool), &river.Config{
 		Queues: map[string]river.QueueConfig{
-			"default":        {MaxWorkers: 2},
-			execb.QueueSweep: {MaxWorkers: 1},
+			gmailAttemptSweepQueue: {MaxWorkers: 1},
+			execb.QueueSweep:       {MaxWorkers: 1},
 		},
 		Workers: opsWorkers,
 	})
@@ -437,7 +467,7 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 	opsClient.PeriodicJobs().Add(execb.SweepPeriodicJob(river.PeriodicInterval(execb.SweepInterval)))
 	opsClient.PeriodicJobs().Add(river.NewPeriodicJob(river.PeriodicInterval(30*time.Second),
 		func() (river.JobArgs, *river.InsertOpts) {
-			return gmailAttemptSweepArgs{}, &river.InsertOpts{Queue: "default"}
+			return gmailAttemptSweepArgs{}, &river.InsertOpts{Queue: gmailAttemptSweepQueue}
 		}, &river.PeriodicJobOpts{ID: "gmail-attempt-sweep"}))
 	h.OpsRiver = opsClient
 	h.Sweep = sweepWorker

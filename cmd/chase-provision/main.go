@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"net/http"
@@ -11,11 +14,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pithomlabs/chase/internal/evidence"
 	"github.com/pithomlabs/chase/internal/host"
+	"github.com/pithomlabs/chase/internal/ownerapproval"
 	"github.com/pithomlabs/chase/internal/ownerconfig"
-	"github.com/pithomlabs/chase/internal/providers"
 	"github.com/pithomlabs/chase/internal/provisioning"
+	"github.com/pithomlabs/chase/internal/safeio"
 )
 
 func defaultConfigDir() string {
@@ -26,9 +29,120 @@ func defaultConfigDir() string {
 	return filepath.Join(home, ".chase")
 }
 
-func requireApproval() error {
-	if strings.TrimSpace(os.Getenv("CHASE_OWNER_AUTHORIZATION")) != "approved" {
-		return fmt.Errorf("owner authorization required before external mutation: review owner:live:plan, obtain explicit Owner approval, then rerun with CHASE_OWNER_AUTHORIZATION=approved")
+func manifestFingerprint(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func buildDeploymentPlan(m *ownerconfig.Manifest, manifestPath string, values map[string]string, issued, expires time.Time) (ownerapproval.Plan, error) {
+	fp, err := manifestFingerprint(manifestPath)
+	if err != nil {
+		return ownerapproval.Plan{}, err
+	}
+	targets := []ownerapproval.Target{
+		{Service: "core", Kind: "fly-app", Name: strings.TrimSpace(values["CHASE_CORE_APP"])},
+		{Service: "agent", Kind: "sprite", Name: strings.TrimSpace(values["CHASE_AGENT_APP"])},
+		{Service: "provider-worker", Kind: "sprite", Name: strings.TrimSpace(values["CHASE_PROVIDER_WORKER_APP"])},
+		{Service: "notification-worker", Kind: "sprite", Name: strings.TrimSpace(values["CHASE_NOTIFICATION_WORKER_APP"])},
+		{Service: "inference-worker", Kind: "sprite", Name: strings.TrimSpace(values["CHASE_INFERENCE_WORKER_APP"])},
+		{Service: "database", Kind: "neon-database", Name: strings.TrimSpace(firstNonEmpty(values["NEON_PROJECT_ID"], "unresolved-neon-project")) + "/" + strings.TrimSpace(firstNonEmpty(values["NEON_BRANCH_NAME"], "unresolved-branch"))},
+	}
+	for _, t := range targets {
+		if strings.TrimSpace(t.Name) == "" || strings.Contains(t.Name, "unresolved") {
+			return ownerapproval.Plan{}, fmt.Errorf("plan target for %s is unresolved; authorize/configure target first", t.Service)
+		}
+	}
+	migrations, _ := filepath.Glob(filepath.Join(filepath.Dir(manifestPath), "..", "internal", "store", "migrations", "*.up.sql"))
+	names := make([]string, 0, len(migrations))
+	for _, p := range migrations {
+		names = append(names, filepath.Base(p))
+	}
+	sort.Strings(names)
+	secretKeys := map[string][]string{}
+	for _, k := range m.Keys {
+		if !k.AllowsDestination("taskfile") && !m.AppliesTo(k, "live") || !k.Secret {
+			continue
+		}
+		for _, d := range k.Destinations {
+			secretKeys[d] = append(secretKeys[d], k.Name)
+		}
+	}
+	seedActions := []string{
+		"box-provision-verify-demo-documents",
+		"pinecone-ensure-index-and-upsert:" + strings.TrimSpace(firstNonEmpty(values["CHASE_TENANT_ID"], "unconfigured")),
+		"stripe-ensure-saas-price",
+	}
+	return ownerapproval.NormalizePlan(ownerapproval.Plan{
+		Version: ownerapproval.PlanVersion, Profile: "live",
+		IssuedAt: issued, ExpiresAt: expires, Targets: targets,
+		Operations: []string{"provision", "migrate", "secrets", "deploy", "seed"},
+		Migrations: names, SecretKeys: secretKeys, SeedActions: seedActions,
+		ConfigFingerprint: fp,
+	}), nil
+}
+
+func authorizeOperation(manifestPath, dir, profile, operation string) (*ownerconfig.Manifest, map[string]string, error) {
+	m, values, err := requireValid(manifestPath, dir, profile)
+	if err != nil {
+		return nil, nil, err
+	}
+	stateDir := filepath.Join(dir, "state")
+	saved, err := ownerapproval.LoadPlan(stateDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("deployment plan approval required: %w", err)
+	}
+	current, err := buildDeploymentPlan(m, manifestPath, values, saved.IssuedAt, saved.ExpiresAt)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, _, err := ownerapproval.RequireApprovedOperation(stateDir, current, operation, time.Now().UTC()); err != nil {
+		return nil, nil, err
+	}
+	fmt.Printf("AUTHORIZED: operation=%s plan=%s\n", operation, saved.Digest)
+	return m, values, nil
+}
+
+func mustLoadManifest(path string) *ownerconfig.Manifest {
+	m, err := ownerconfig.LoadManifest(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "chase-provision manifest:", err)
+		os.Exit(1)
+	}
+	return m
+}
+
+func writeStageMarker(dir, kind string) error {
+	stateDir := filepath.Join(dir, "state")
+	plan, err := ownerapproval.LoadPlan(stateDir)
+	if err != nil {
+		return err
+	}
+	body, _ := json.MarshalIndent(map[string]any{
+		"kind": kind, "plan_digest": plan.Digest, "completed_at": time.Now().UTC(),
+	}, "", "  ")
+	return safeio.WriteFileAtomic(filepath.Join(stateDir, kind+"-ready.json"), body, 0o600)
+}
+
+func requireStageMarker(dir, kind string) error {
+	stateDir := filepath.Join(dir, "state")
+	plan, err := ownerapproval.LoadPlan(stateDir)
+	if err != nil {
+		return err
+	}
+	raw, err := safeio.ReadFile(filepath.Join(stateDir, kind+"-ready.json"), 0o600, true)
+	if err != nil {
+		return fmt.Errorf("%s prerequisite missing; complete the prior authorized operation first", kind)
+	}
+	var doc struct {
+		Kind       string `json:"kind"`
+		PlanDigest string `json:"plan_digest"`
+	}
+	if json.Unmarshal(raw, &doc) != nil || doc.Kind != kind || doc.PlanDigest != plan.Digest {
+		return fmt.Errorf("%s prerequisite does not match the current approved plan", kind)
 	}
 	return nil
 }
@@ -53,6 +167,13 @@ func requireValid(manifestPath, dir, profile string) (*ownerconfig.Manifest, map
 	if _, verr := ownerconfig.Validate(m, profile, values, envMap()); verr != nil {
 		return nil, nil, verr
 	}
+	prov, perr := ownerconfig.LoadProvenance(dir, profile)
+	if perr != nil {
+		return nil, nil, perr
+	}
+	if verr := ownerconfig.ValidateProvenance(m, profile, values, prov); verr != nil {
+		return nil, nil, verr
+	}
 	return m, values, nil
 }
 
@@ -66,6 +187,20 @@ func envMap() map[string]string {
 	return out
 }
 
+func applyProcessEnv(values map[string]string) {
+	for k, v := range values {
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		if strings.HasPrefix(k, "CHASE_") || strings.HasPrefix(k, "GOOGLE_") ||
+			k == "NEON_PROJECT_ID" || k == "NEON_BRANCH_ID" || k == "NEON_PARENT_BRANCH" ||
+			k == "NEON_PROJECT_NAME" || k == "NEON_BRANCH_NAME" || k == "NEON_BRANCH_PROTECTED" ||
+			k == "NEON_ENDPOINT_HOSTS" || k == "STRIPE_WEBHOOK_SECRET" || k == "RESEND_WEBHOOK_SECRET" {
+			_ = os.Setenv(k, v)
+		}
+	}
+}
+
 func flyClient(values map[string]string) *provisioning.FlyClient {
 	var extra []string
 	if tok := strings.TrimSpace(values["FLY_API_TOKEN"]); tok != "" {
@@ -74,7 +209,9 @@ func flyClient(values map[string]string) *provisioning.FlyClient {
 	if tok := strings.TrimSpace(values["FLY_ACCESS_TOKEN"]); tok != "" {
 		extra = append(extra, "FLY_ACCESS_TOKEN="+tok)
 	}
-	return provisioning.NewFlyClient(nil, extra)
+	fc := provisioning.NewFlyClient(nil, extra)
+	fc.Org = strings.TrimSpace(values["FLY_ORG"])
+	return fc
 }
 
 func firstNonEmpty(values ...string) string {
@@ -113,20 +250,43 @@ func main() {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
-		statuses, plan, _ := ownerconfig.Plan(m, *profile, values, envMap())
-		fmt.Printf("READ-ONLY LIVE PLAN profile=%s (no external mutations)\n", *profile)
+		statuses, servicePlan, verr := ownerconfig.Plan(m, *profile, values, envMap())
+		fmt.Printf("READ-ONLY CONFIGURATION PLAN profile=%s (no external mutations)\n", *profile)
 		for _, d := range []string{"core", "agent", "provider-worker", "notification-worker", "inference-worker", "taskfile"} {
-			fmt.Printf("DESTINATION %s: %s\n", d, strings.Join(plan[d], ", "))
+			fmt.Printf("DESTINATION %s: %s\n", d, strings.Join(servicePlan[d], ", "))
 		}
 		for _, line := range ownerconfig.StatusLines(statuses) {
 			fmt.Println(line)
 		}
-		for _, appKey := range []string{"CHASE_CORE_APP", "CHASE_AGENT_APP", "CHASE_PROVIDER_WORKER_APP", "CHASE_NOTIFICATION_WORKER_APP", "CHASE_INFERENCE_WORKER_APP"} {
-			if v := strings.TrimSpace(values[appKey]); v != "" {
-				fmt.Printf("TARGET %s: %s\n", appKey, v)
+		if verr == nil {
+			if prov, perr := ownerconfig.LoadProvenance(*dir, *profile); perr != nil {
+				verr = perr
+			} else {
+				verr = ownerconfig.ValidateProvenance(m, *profile, values, prov)
 			}
 		}
-		fmt.Println("STOP: awaiting explicit Owner authorization before any external mutation")
+		if verr != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision plan: BLOCKED: configuration invalid, missing, or lacking authorized provenance")
+			os.Exit(1)
+		}
+		now := time.Now().UTC().Truncate(time.Second)
+		plan, err := buildDeploymentPlan(m, *manifestPath, values, now, now.Add(ownerapproval.DefaultPlanTTL))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision plan: BLOCKED:", err)
+			os.Exit(1)
+		}
+		saved, err := ownerapproval.SavePlan(filepath.Join(*dir, "state"), plan)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision plan:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("PLAN DIGEST: %s\n", saved.Digest)
+		fmt.Printf("PLAN EXPIRES: %s\n", saved.ExpiresAt.Format(time.RFC3339))
+		for _, t := range saved.Targets {
+			fmt.Printf("TARGET %s %s: %s\n", t.Service, t.Kind, t.Name)
+		}
+		fmt.Printf("OPERATIONS: %s\n", strings.Join(saved.Operations, ", "))
+		fmt.Println("STOP: awaiting genuine Owner approval through the OIDC + Owner-key approval page before any external mutation")
 	case "fly-check":
 		_, values, err := loadValues(*manifestPath, *dir, *profile)
 		if err != nil {
@@ -139,11 +299,7 @@ func main() {
 		}
 		fmt.Println("FLY AUTH: CONFIGURED")
 	case "provision":
-		if err := requireApproval(); err != nil {
-			fmt.Fprintln(os.Stderr, "chase-provision:", err)
-			os.Exit(1)
-		}
-		_, values, err := loadValues(*manifestPath, *dir, *profile)
+		_, values, err := authorizeOperation(*manifestPath, *dir, *profile, "provision")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
@@ -153,35 +309,47 @@ func main() {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
-		// Provision Neon roles/DSNs from authorized platform API context first.
-		neonKey := strings.TrimSpace(values["NEON_API_KEY"])
+		// Provision Neon branch/database/roles/DSNs through the authenticated
+		// Neon CLI profile; migration and runtime roles remain separate.
 		neonProject := strings.TrimSpace(values["NEON_PROJECT_ID"])
-		neonBranch := strings.TrimSpace(values["NEON_BRANCH_ID"])
-		if neonKey == "" || neonProject == "" || neonBranch == "" {
-			fmt.Println("NEON PROVISION: BLOCKED (authorized NEON_API_KEY/NEON_PROJECT_ID/NEON_BRANCH_ID unavailable)")
+		if neonProject == "" {
+			fmt.Println("NEON PROVISION: BLOCKED (authorized NEON_PROJECT_ID unavailable)")
 			os.Exit(1)
 		}
-		neon := provisioning.NewNeonClient(values["NEON_API_BASE_URL"], neonKey, nil)
-		runtimeDSN, migrationDSN, err := neon.EnsureRoles(ctx, neonProject, neonBranch,
-			strings.TrimSpace(firstNonEmpty(values["NEON_DATABASE_NAME"], "chase")),
-			strings.TrimSpace(firstNonEmpty(values["NEON_MIGRATION_ROLE"], "chase_migration_owner")),
-			strings.TrimSpace(firstNonEmpty(values["NEON_RUNTIME_ROLE"], "chase_runtime_app")))
+		branchName := strings.TrimSpace(values["NEON_BRANCH_NAME"])
+		if branchName == "" {
+			branchName = "chase"
+		}
+		dbName := strings.TrimSpace(firstNonEmpty(values["NEON_DATABASE_NAME"], "chase"))
+		migRole := strings.TrimSpace(firstNonEmpty(values["NEON_MIGRATION_ROLE"], "chase_migration_owner"))
+		runRole := strings.TrimSpace(firstNonEmpty(values["NEON_RUNTIME_ROLE"], "chase_runtime_app"))
+		neonCLI := provisioning.NewNeonCLIClient(nil, nil)
+		neonRes, err := neonCLI.ProvisionCLI(ctx, neonProject, branchName, dbName, migRole, runRole)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision neon:", err)
 			os.Exit(1)
 		}
-		envValues, err := ownerconfig.LoadEnvFile(filepath.Join(*dir, *profile+".env"))
-		if err != nil {
+		neonUpdates := map[string]string{
+			"CHASE_DATABASE_URL":           neonRes.RuntimeDSN,
+			"CHASE_MIGRATION_DATABASE_URL": neonRes.MigrationDSN,
+			"NEON_PROJECT_ID":              neonProject,
+			"NEON_PROJECT_NAME":            values["NEON_PROJECT_NAME"],
+			"NEON_BRANCH_ID":               neonRes.Branch.ID,
+			"NEON_BRANCH_NAME":             neonRes.Branch.Name,
+			"NEON_BRANCH_PROTECTED":        fmt.Sprintf("%t", neonRes.Branch.Protected),
+			"NEON_PARENT_BRANCH":           neonRes.Branch.ParentID,
+			"NEON_ENDPOINT_HOSTS":          neonRes.Branch.Endpoint,
+		}
+		neonSources := map[string]string{}
+		for k := range neonUpdates {
+			neonSources[k] = "platform_api"
+		}
+		if err := ownerconfig.RecordAcquisition(*dir, *profile, neonUpdates, neonSources); err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
-		envValues["CHASE_DATABASE_URL"] = runtimeDSN
-		envValues["CHASE_MIGRATION_DATABASE_URL"] = migrationDSN
-		if err := ownerconfig.WriteEnvFile(filepath.Join(*dir, *profile+".env"), envValues); err != nil {
-			fmt.Fprintln(os.Stderr, "chase-provision:", err)
-			os.Exit(1)
-		}
-		fmt.Println("NEON ROLES READY: chase_migration_owner, chase_runtime_app")
+		fmt.Printf("NEON READY: project=%s branch=%s database=%s roles=%s,%s\n",
+			neonProject, neonRes.Branch.Name, dbName, migRole, runRole)
 		org, err := appName(values, "FLY_ORG")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
@@ -209,13 +377,57 @@ func main() {
 			}
 			fmt.Printf("SPRITE READY: %s\n", name)
 		}
-		fmt.Printf("APP READY: %s\n", coreApp)
-	case "secrets":
-		if err := requireApproval(); err != nil {
+		// Discover the actual Sprite URLs and record service addresses for Core.
+		updates := map[string]string{
+			"CHASE_CORE_URL": "https://" + coreApp + ".fly.dev",
+		}
+		sources := map[string]string{"CHASE_CORE_URL": "platform_api"}
+		for _, pair := range [][2]string{
+			{"CHASE_AGENT_APP", "CHASE_AGENT_URL"},
+			{"CHASE_PROVIDER_WORKER_APP", "CHASE_PROVIDER_WORKER_URL"},
+			{"CHASE_NOTIFICATION_WORKER_APP", "CHASE_NOTIFICATION_WORKER_URL"},
+			{"CHASE_INFERENCE_WORKER_APP", "CHASE_INFERENCE_WORKER_URL"},
+		} {
+			name, err := appName(values, pair[0])
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "chase-provision:", err)
+				os.Exit(1)
+			}
+			if pair[1] != "CHASE_AGENT_URL" {
+				if err := fly.SetSpritePublicURL(ctx, name); err != nil {
+					fmt.Fprintln(os.Stderr, "chase-provision:", err)
+					os.Exit(1)
+				}
+			}
+			u, err := fly.SpriteURL(ctx, name)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "chase-provision:", err)
+				os.Exit(1)
+			}
+			if pair[1] != "CHASE_AGENT_URL" {
+				updates[pair[1]] = u
+				sources[pair[1]] = "platform_api"
+			}
+		}
+		if err := ownerconfig.RecordAcquisition(*dir, *profile, updates, sources); err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
-		m, values, err := requireValid(*manifestPath, *dir, *profile)
+		priceID, err := ensureStripePrice(ctx, fly, values)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision stripe:", err)
+			os.Exit(1)
+		}
+		if err := ownerconfig.RecordAcquisition(*dir, *profile,
+			map[string]string{"STRIPE_PRICE_ID": priceID},
+			map[string]string{"STRIPE_PRICE_ID": "connector"}); err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("STRIPE PRICE READY: %s\n", priceID)
+		fmt.Printf("APP READY: %s\n", coreApp)
+	case "secrets":
+		m, values, err := authorizeOperation(*manifestPath, *dir, *profile, "secrets")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
@@ -235,6 +447,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
+		// Stage every service first; activate Core only after all staging succeeds.
 		if err := fly.ImportSecrets(ctx, coreApp, coreStream); err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
@@ -262,33 +475,40 @@ func main() {
 			}
 			fmt.Printf("SECRETS DELIVERED: %s (%s)\n", pair[1], name)
 		}
-	case "migrate":
-		if err := requireApproval(); err != nil {
+		if err := writeStageMarker(*dir, "secrets-staged"); err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
-		_, values, err := requireValid(*manifestPath, *dir, *profile)
+		// Staged Core secrets are activated by the subsequent deploy operation
+		// (fly deploy applies staged secrets); never activate before deploy.
+		fmt.Printf("SECRETS STAGED ALL: core and four sprites; run owner:live:deploy to activate\n")
+	case "migrate":
+		_, values, err := authorizeOperation(*manifestPath, *dir, *profile, "migrate")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
-		for k, v := range values {
-			if strings.HasPrefix(k, "NEON_") || strings.HasPrefix(k, "CHASE_") || strings.HasPrefix(k, "GOOGLE_") {
-				_ = os.Setenv(k, v)
-			}
-		}
+		applyProcessEnv(values)
 		if err := host.MigrateOnly(ctx, host.LoadConfig()); err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision migrate:", err)
 			os.Exit(1)
 		}
-		fmt.Println("MIGRATIONS APPLIED")
-	case "deploy":
-		if err := requireApproval(); err != nil {
+		if err := writeStageMarker(*dir, "migrations-ready"); err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
-		_, values, err := requireValid(*manifestPath, *dir, *profile)
+		fmt.Println("MIGRATIONS APPLIED")
+	case "deploy":
+		_, values, err := authorizeOperation(*manifestPath, *dir, *profile, "deploy")
 		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		if err := requireStageMarker(*dir, "migrations-ready"); err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		if err := requireStageMarker(*dir, "secrets-staged"); err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
@@ -302,81 +522,94 @@ func main() {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
-		if err := fly.DeployApp(ctx, coreApp, "deploy/fly/chase-core.toml"); err != nil {
+		binaries, cleanup, err := buildSpriteBinaries(ctx)
+		if err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
-		services := []struct {
-			appKey, command string
-			port            int
-		}{
-			{"CHASE_AGENT_APP", "sh -c 'set -a; . /home/sprite/.chase/service.env; exec /usr/local/bin/chase'", 0},
-			{"CHASE_PROVIDER_WORKER_APP", "sh -c 'set -a; . /home/sprite/.chase/service.env; exec /usr/local/bin/chase'", 8091},
-			{"CHASE_NOTIFICATION_WORKER_APP", "sh -c 'set -a; . /home/sprite/.chase/service.env; exec /usr/local/bin/chase'", 8092},
-			{"CHASE_INFERENCE_WORKER_APP", "sh -c 'set -a; . /home/sprite/.chase/service.env; exec /usr/local/bin/chase'", 8093},
-		}
-		for _, s := range services {
-			name, err := appName(values, s.appKey)
+		defer cleanup()
+		// Stage/upload worker binaries and register services before Core deploy.
+		for _, b := range spriteBinaries() {
+			name, err := appName(values, b.appKey)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "chase-provision:", err)
 				os.Exit(1)
 			}
-			if err := fly.RegisterSpriteService(ctx, name, "http", s.command, s.port, s.appKey == "CHASE_AGENT_APP"); err != nil {
+			if err := fly.UploadFile(ctx, name, binaries[b.service], "/home/sprite/chase"); err != nil {
+				fmt.Fprintln(os.Stderr, "chase-provision:", err)
+				os.Exit(1)
+			}
+			command := "sh -c 'set -a; . /home/sprite/.chase/service.env; exec /home/sprite/chase'"
+			if err := fly.RegisterSpriteService(ctx, name, b.serviceName, command, b.port, b.alwaysOn); err != nil {
 				fmt.Fprintln(os.Stderr, "chase-provision:", err)
 				os.Exit(1)
 			}
 			fmt.Printf("SERVICE REGISTERED: %s\n", name)
 		}
+		if err := fly.DeployApp(ctx, coreApp, "deploy/fly/chase-core.toml"); err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		if err := writeStageMarker(*dir, "deploy-ready"); err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
 		fmt.Printf("DEPLOYED: %s\n", coreApp)
 	case "seed":
-		if err := requireApproval(); err != nil {
-			fmt.Fprintln(os.Stderr, "chase-provision:", err)
-			os.Exit(1)
-		}
-		_, values, err := requireValid(*manifestPath, *dir, *profile)
+		_, values, err := authorizeOperation(*manifestPath, *dir, *profile, "seed")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
-		box, err := providers.NewLiveBoxOps(values["BOX_ACCESS_TOKEN"], values["BOX_API_BASE_URL"], values["BOX_UPLOAD_URL"])
+		if err := requireStageMarker(*dir, "deploy-ready"); err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		fly := flyClient(values)
+		rootID, docs, records, err := seedBoxDocuments(ctx, fly, values)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision seed:", err)
 			os.Exit(1)
 		}
-		pine, err := providers.NewLivePineconeOps(values["PINECONE_API_KEY"], values["PINECONE_INDEX_HOST"])
-		if err != nil {
+		if err := ensurePineconeIndex(ctx, fly, values); err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision seed:", err)
-			os.Exit(1)
-		}
-		root := strings.TrimSpace(values["BOX_TENANT_ROOT_FOLDER_ID"])
-		if root == "" {
-			fmt.Fprintln(os.Stderr, "chase-provision seed: BOX_TENANT_ROOT_FOLDER_ID missing/BLOCKED")
 			os.Exit(1)
 		}
 		tenant := strings.TrimSpace(values["CHASE_TENANT_ID"])
-		var records []providers.VectorRecord
-		for _, d := range evidence.DemoDocuments() {
-			got, verr := box.Verify(ctx, providers.BoxVerifyRequest{
-				TenantID: tenant, TenantRootID: root, BoxFileID: d.BoxFileID, BoxVersionID: d.BoxVersionID,
-			})
-			if verr != nil || !got.Verified {
-				fmt.Fprintln(os.Stderr, "chase-provision seed: BLOCKED: Box source document missing or unverifiable:", d.ID)
-				os.Exit(1)
-			}
-			for _, rec := range evidence.DemoChunks(d) {
-				rec.BoxFileID = got.FileID
-				rec.BoxVersionID = got.VersionID
-				rec.ContentHash = got.SHA256
-				records = append(records, rec)
-			}
+		if tenant == "" {
+			fmt.Fprintln(os.Stderr, "chase-provision seed: CHASE_TENANT_ID missing/BLOCKED")
+			os.Exit(1)
 		}
-		if _, err := pine.Upsert(ctx, providers.PineconeUpsertRequest{
-			TenantID: tenant, Namespace: tenant, Records: records,
+		if err := upsertPineconeRecords(ctx, fly, values, tenant, records); err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision seed:", err)
+			os.Exit(1)
+		}
+		if err := verifyPineconeQuery(ctx, fly, values, tenant); err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision seed:", err)
+			os.Exit(1)
+		}
+		if err := ownerconfig.RecordAcquisition(*dir, *profile,
+			map[string]string{"BOX_TENANT_ROOT_FOLDER_ID": rootID},
+			map[string]string{"BOX_TENANT_ROOT_FOLDER_ID": "connector"}); err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		values["BOX_TENANT_ROOT_FOLDER_ID"] = rootID
+		applyProcessEnv(values)
+		h, err := host.Build(ctx, host.LoadConfig())
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision seed:", err)
+			os.Exit(1)
+		}
+		defer h.Close()
+		if err := h.SeedLive(ctx, host.LiveSeedInput{
+			TenantID: tenant, OwnerEmail: values["CHASE_OWNER_EMAIL"], BoxRootID: rootID,
+			PineconeNamespace: pineconeNamespace(values, tenant), Documents: docs,
 		}); err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision seed:", err)
 			os.Exit(1)
 		}
-		fmt.Printf("SEEDED: pinecone records=%d namespace=%s\n", len(records), tenant)
+		fmt.Printf("SEEDED: box_docs=%d pinecone_records=%d namespace=%s\n", len(docs), len(records), pineconeNamespace(values, tenant))
 	case "verify":
 		_, values, err := loadValues(*manifestPath, *dir, *profile)
 		if err != nil {
@@ -384,9 +617,15 @@ func main() {
 			os.Exit(1)
 		}
 		targets := map[string]string{
-			"core": values["CHASE_CORE_URL"], "core-local": "http://127.0.0.1:8080",
+			"core":                values["CHASE_CORE_URL"],
+			"provider-worker":     values["CHASE_PROVIDER_WORKER_URL"],
+			"notification-worker": values["CHASE_NOTIFICATION_WORKER_URL"],
+			"inference-worker":    values["CHASE_INFERENCE_WORKER_URL"],
 		}
-		client := &http.Client{Timeout: 5 * time.Second}
+		if *profile == "local" {
+			targets["core"] = firstNonEmpty(values["CHASE_CORE_URL"], "http://127.0.0.1:8080")
+		}
+		client := &http.Client{Timeout: 8 * time.Second}
 		keys := make([]string, 0, len(targets))
 		for k := range targets {
 			keys = append(keys, k)
@@ -396,6 +635,8 @@ func main() {
 		for _, k := range keys {
 			base := strings.TrimRight(strings.TrimSpace(targets[k]), "/")
 			if base == "" {
+				fmt.Printf("HEALTH %s: BLOCKED (service URL missing)\n", k)
+				failed = true
 				continue
 			}
 			resp, err := client.Get(base + "/healthz")
@@ -403,11 +644,16 @@ func main() {
 				fmt.Printf("HEALTH %s: BLOCKED\n", k)
 				failed = true
 			} else {
-				fmt.Printf("HEALTH %s: OK\n", k)
+				fmt.Printf("HEALTH %s: LIVE PASS\n", k)
 			}
 			if resp != nil {
 				resp.Body.Close()
 			}
+		}
+		_, verr := ownerconfig.Validate(mustLoadManifest(*manifestPath), *profile, values, envMap())
+		if verr != nil {
+			fmt.Printf("CONFIGURATION: BLOCKED (%v)\n", verr)
+			failed = true
 		}
 		if failed {
 			os.Exit(1)

@@ -34,7 +34,8 @@ approved Gmail send. Stripe and Resend are separate supporting demonstrations.
 - `cmd/chase-notification-worker/` — Resend-only notification worker
 - `cmd/chase-inference-worker/` — model-only inference worker
 - `cmd/chase-config/` — agent-managed external config init/validate/status/render/plan
-- `cmd/chase-provision/` — gated Fly/Neon provisioning and live operations helpers
+- `cmd/chase-provision/` — plan-bound gated Fly/Neon/provider provisioning and live operations
+- `cmd/chase-approve/` — loopback OIDC + Owner-held-key plan approval page
 - `cmd/chase-keygen/` — 0600 Ed25519 identity generator for Core/Agent
 - `internal/domain/` — pure business vocabulary and rules
 - `internal/store/` — PostgreSQL schema, migrations, RLS, repository
@@ -42,8 +43,10 @@ approved Gmail send. Stripe and Resend are separate supporting demonstrations.
 - `internal/host/` — Core composition, HTTP API, sessions, seed
 - `internal/providers/` — ordinary Go provider extensions and worker contracts
 - `internal/security/` — Gmail token vault and Core/Agent Ed25519 service tokens
-- `internal/ownerconfig/` — versioned config manifest parser/validator/service renderer
-- `internal/provisioning/` — Fly/Neon provisioning helpers (secrets via stdin only)
+- `internal/ownerconfig/` — manifest parser/validator, authorized acquisition/provenance, service renderer
+- `internal/ownerapproval/` — canonical plan digest, Owner signature verification, single-use operation consumption
+- `internal/safeio/` — symlink-rejecting atomic protected file operations
+- `internal/provisioning/` — Fly/Neon/Sprite CLI helpers (secrets via stdin only, scoped roles, connector gateway)
 - `internal/evidence/` — deterministic PDF extraction and demo corpus
 - `internal/agent/` — Role 2a long-poll and proposal runner
 - `docs/` — instruction discovery, architecture record, corpus notes
@@ -64,26 +67,39 @@ task evidence        # capture local acceptance evidence under plans/evidence/
 task corpus:verify   # deterministic corpus metadata
 task config:test     # external config/provisioning isolation tests
 task live:preflight  # CONFIGURED/MISSING/INVALID setting names only (never prints values)
-task keys:provision  # agent-run Core/Agent Ed25519 provisioning (never prints keys)
+task keys:provision  # staged Fly secret distribution (requires genuine plan approval; never prints values)
 task owner:fly-auth  # browser-mediated Fly auth fallback initiated by coding agent
-task owner:config:init      # agent-managed external config population
-task owner:config:validate  # live config validation (names/status only)
-task owner:live:plan        # read-only provisioning/deployment plan
-task owner:full-setup       # validate + plan, then stop for Owner authorization
+task owner:config:init      # agent-managed authorized discovery + protected config refresh
+task owner:config:validate  # live config validation with provenance (names/status only)
+task owner:config:status    # names + CONFIGURED/MISSING/INVALID only
+task owner:local:configure  # initialize/validate local profile
+task owner:local:status     # local names/status only
+task owner:local:verify     # static + hermetic + PG18 + race/browser gates
+task owner:live:plan        # read-only plan digest/targets/ops/migrations/secret key names/seed actions/expiry
+task owner:live:approve     # OIDC + Owner-held browser key approval page for saved plan
+task owner:full-setup       # read-only plan, then stop for genuine Owner approval
 ```
 
 External live/local configuration lives outside the repository at
-`~/.chase/live.env` and `~/.chase/local.env` (0600), managed by the coding
-agent from authorized platform/connector/OAuth sources; generated identities
-live in `~/.chase/keys/`. The versioned non-secret manifest is
+`~/.chase/{live,local}.env` (0600), `~/.chase/keys/`, and `~/.chase/state/`
+(directory 0700), managed by the coding agent from authorized platform/connector
+sources with per-key provenance; generated identities live in `keys/` and never
+in the general env file. The versioned non-secret manifest is
 `config/chase-config.json`. The Owner never edits `.env`, runs terminal
-commands, or copies credentials. `owner:full-setup` and all live mutation tasks
-require explicit Owner authorization after the read-only plan.
+commands, or copies credentials. Live mutations (`provision`, `migrate`,
+`secrets`, `deploy`, `seed`) require a genuine Owner-signed approval bound to
+the canonical plan digest, targets, operations, migrations, secret key names,
+seed actions, and expiry via the loopback OIDC + Owner-held-key approval page;
+ambient `CHASE_OWNER_AUTHORIZATION` and unsigned/agent-written approval files
+are rejected; the OIDC + browser-key trust boundary and same-UID limitation are
+documented in `docs/owner-config-guide.md`.
 
-The UI has a local headless-Chrome smoke test (`TestBrowserSmokeSignInPermissionAndCaseStates`)
-using the environment's existing Chrome binary; if unavailable it skips with a
-truthful `NOT RUN` reason. The final live Owner-browser acceptance checklist is
-in `docs/owner-setup-checklist.md`.
+The UI has a real-Core local PostgreSQL 18 headless-Chrome dry run
+(`TestBrowserDryRunRealCoreFullLocalFlow`, `TestBrowserDryRunRealCoreBlockedState`)
+plus the stub-API DOM smoke (`TestBrowserSmokeSignInPermissionAndCaseStates`)
+using the environment's existing Chrome binary; unavailable browser prerequisites
+skip with a truthful `NOT RUN` reason. The final live Owner-browser acceptance
+checklist is in `docs/owner-setup-checklist.md`.
 
 Local database tests require Docker and use the canonical PostgreSQL 18 image
 digest. Live Fly/Neon/provider gates require owner-held credentials and are
@@ -108,32 +124,46 @@ Core: `CHASE_DATABASE_URL`, `CHASE_MIGRATION_DATABASE_URL`, `CHASE_DB_MODE=local
 Workers: `CHASE_CORE_PUBLIC_KEYS`, `CHASE_CORE_URL`, `CHASE_AGENT_PRIVATE_KEY`,
 `CHASE_HTTP_ADDR`, `CHASE_PROVIDER_MODE=local|live`,
 `CHASE_NOTIFICATION_MODE=local|live`, `CHASE_INFERENCE_MODE=local|live`,
-`CHASE_OWNER_EMAIL`, `BOX_ACCESS_TOKEN`, `PINECONE_API_KEY`,
-`PINECONE_INDEX_HOST`, `PINECONE_NAMESPACE_PREFIX`, `STRIPE_SECRET_KEY`,
-`STRIPE_PRICE_ID`, `RESEND_API_KEY`, `RESEND_FROM`, `INFERENCE_BASE_URL`,
-`INFERENCE_API_KEY`, `INFERENCE_MODEL`.
+`CHASE_OWNER_EMAIL`, `BOX_ACCESS_TOKEN`, `BOX_API_BASE_URL`, `BOX_UPLOAD_URL`,
+`PINECONE_API_KEY`, `PINECONE_INDEX_HOST`, `PINECONE_INDEX_NAME`,
+`PINECONE_NAMESPACE_PREFIX`, `STRIPE_SECRET_KEY`, `STRIPE_API_BASE_URL`,
+`STRIPE_PRICE_ID`, `RESEND_API_KEY`, `RESEND_API_BASE_URL`, `RESEND_FROM`,
+`INFERENCE_BASE_URL`, `INFERENCE_API_KEY`, `INFERENCE_MODEL`.
+Existing Fly Sprite connector grants populate the `*_API_BASE_URL` /
+`*_INDEX_HOST` gateway URLs; provider API keys remain optional and are never
+copied out of Fly connectors.
 
-Webhooks: `STRIPE_WEBHOOK_SECRET`, `RESEND_WEBHOOK_SECRET`.
+Webhooks: `STRIPE_WEBHOOK_SECRET`, `RESEND_WEBHOOK_SECRET` (optional bootstrap
+settings; webhook verification remains fail-closed when empty).
+
+Control-plane/taskfile-only: `FLY_API_TOKEN`, `FLY_ORG`, app names,
+`NEON_API_KEY`, `NEON_PROJECT_ID`, `NEON_BRANCH_ID`, `NEON_BRANCH_NAME`,
+Neon endpoint/branch metadata, Neon database/role names, and the migration
+DSN.
 
 ## Known limits
 
-- The Owner is browser/chat-only; Taskfile commands are coding-agent operations. No Owner CLI or secret entry is required.
-- Live Fly/Neon/OIDC/Box/Pinecone/Stripe/Resend/Gmail paths are NOT RUN in
-  the sandbox without owner credentials; provisioning and deployment targets
-  fail closed without authorized platform access and explicit approval.
+- The Owner is browser/chat-only; Taskfile commands are coding-agent operations. No Owner CLI or secret entry is copied manually.
+- Fly CLI auth, Neon CLI auth (PG18 project), and existing Fly Sprite connector grants for Box/Pinecone/Stripe/Resend were discovered read-only in this workspace. Live provisioning/deployment is **BLOCKED** pending required settings acquired through authorized mechanisms (notably Google OAuth client credentials, inference connector settings, controlled sender emails) and genuine Owner plan approval; no live mutation occurred.
 - Option A bounded Core-owned Gmail OAuth transport is implemented and locally
-  tested; live send remains disabled until all four Owner/live gates pass.
+  tested (including 429, redirect/endpoint safety, UNKNOWN/reconcile/recovery,
+  and real-Core local browser flow); live send remains disabled until local
+  gates, live Google OAuth/Gmail verification, deployment authorization, and
+  exact-payload UI approval pass.
 - Gmail send is wired through the API v3 `sdk.Flow` + `sdk.TxApprovalAs` +
   `sdk.Effect` path. Option A uses the isolated bounded Core-owned Gmail OAuth
   transport adapter because Miniapp Studio's generic `fx.Conn` intentionally
   rejects caller-supplied Authorization headers. Gmail retrieval remains a
-  Core-owned extension (`internal/host/gmail.go`). Option B is an explicit
-  fallback decision, not an automatic switch.
-- The local worker backends are explicitly labelled local reference fixtures;
-  they are never reported as live provider success.
+  Core-owned extension (`internal/host/gmail.go`). Option B is only a truthful
+  fallback if Option A fails readiness gates, never an automatic switch.
+- Provider workers reuse existing Fly connectors via `sprite.internal`
+  gateways inside the Sprite; no provider credential is copied into CHASE
+  configuration. The local worker backends are explicitly labelled local
+  reference fixtures and are never reported as live provider success.
 - The published t1 v0.2.12 module contains a test-only import of the retired root
   `store` package; `go mod tidy -e` is used to resolve the module graph without
   modifying Miniapp Studio.
-- Local Flow recovery evidence and limitations are recorded in `docs/recovery.md`;
-  live Fly/Neon recovery, deployment, corpus delivery, and provider verification
-  remain `BLOCKED`/`NOT RUN` until Owner authorization.
+- Local Flow recovery evidence and limitations are recorded in `docs/recovery.md`
+  and `docs/plan6.3-verification.md`; live Fly/Neon recovery, deployment, corpus
+  delivery, live send, and provider verification remain `BLOCKED`/`NOT RUN`
+  until the missing prerequisites and Owner approvals exist.

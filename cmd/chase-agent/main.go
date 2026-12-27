@@ -17,7 +17,7 @@ func main() {
 	if coreURL == "" {
 		coreURL = "http://127.0.0.1:8080"
 	}
-	cfg := agent.Config{CoreURL: coreURL, PollToken: os.Getenv("CHASE_AGENT_POLL_TOKEN")}
+	cfg := agent.Config{CoreURL: coreURL}
 	if privRaw := os.Getenv("CHASE_AGENT_PRIVATE_KEY"); privRaw != "" {
 		priv, err := security.ParseEd25519PrivateKey(privRaw)
 		if err != nil {

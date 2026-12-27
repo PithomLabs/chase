@@ -6,9 +6,7 @@
       "profiles": [
         "live"
       ],
-      "required_for": [
-        "live"
-      ],
+      "required_for": [],
       "secret": true,
       "format": "postgres_url",
       "destinations": [
@@ -22,13 +20,10 @@
       "profiles": [
         "live"
       ],
-      "required_for": [
-        "live"
-      ],
+      "required_for": [],
       "secret": true,
       "format": "postgres_url",
       "destinations": [
-        "core",
         "taskfile"
       ],
       "acquisition": "platform_api"
@@ -65,7 +60,7 @@
       "destinations": [
         "core"
       ],
-      "acquisition": "platform_api"
+      "acquisition": "generated"
     },
     {
       "name": "CHASE_OWNER_EMAIL",
@@ -96,7 +91,7 @@
       "destinations": [
         "core"
       ],
-      "acquisition": "platform_api"
+      "acquisition": "generated"
     },
     {
       "name": "CHASE_HTTP_ADDR",
@@ -228,9 +223,7 @@
         "local",
         "live"
       ],
-      "required_for": [
-        "live"
-      ],
+      "required_for": [],
       "secret": false,
       "format": "identifier",
       "destinations": [
@@ -456,9 +449,7 @@
       "profiles": [
         "live"
       ],
-      "required_for": [
-        "live"
-      ],
+      "required_for": [],
       "secret": false,
       "format": "url",
       "destinations": [
@@ -471,9 +462,7 @@
       "profiles": [
         "live"
       ],
-      "required_for": [
-        "live"
-      ],
+      "required_for": [],
       "secret": false,
       "format": "url",
       "destinations": [
@@ -486,9 +475,7 @@
       "profiles": [
         "live"
       ],
-      "required_for": [
-        "live"
-      ],
+      "required_for": [],
       "secret": false,
       "format": "url",
       "destinations": [
@@ -501,9 +488,7 @@
       "profiles": [
         "live"
       ],
-      "required_for": [
-        "live"
-      ],
+      "required_for": [],
       "secret": true,
       "format": "nonempty",
       "destinations": [
@@ -516,9 +501,7 @@
       "profiles": [
         "live"
       ],
-      "required_for": [
-        "live"
-      ],
+      "required_for": [],
       "secret": true,
       "format": "nonempty",
       "destinations": [
@@ -626,9 +609,7 @@
       "profiles": [
         "live"
       ],
-      "required_for": [
-        "live"
-      ],
+      "required_for": [],
       "secret": true,
       "format": "nonempty",
       "destinations": [
@@ -647,7 +628,7 @@
       "destinations": [
         "provider-worker"
       ],
-      "acquisition": "generated"
+      "acquisition": "connector"
     },
     {
       "name": "BOX_UPLOAD_URL",
@@ -660,16 +641,14 @@
       "destinations": [
         "provider-worker"
       ],
-      "acquisition": "generated"
+      "acquisition": "connector"
     },
     {
       "name": "PINECONE_API_KEY",
       "profiles": [
         "live"
       ],
-      "required_for": [
-        "live"
-      ],
+      "required_for": [],
       "secret": true,
       "format": "nonempty",
       "destinations": [
@@ -710,9 +689,7 @@
       "profiles": [
         "live"
       ],
-      "required_for": [
-        "live"
-      ],
+      "required_for": [],
       "secret": true,
       "format": "nonempty",
       "destinations": [
@@ -725,9 +702,7 @@
       "profiles": [
         "live"
       ],
-      "required_for": [
-        "live"
-      ],
+      "required_for": [],
       "secret": false,
       "format": "nonempty",
       "destinations": [
@@ -766,9 +741,7 @@
       "profiles": [
         "live"
       ],
-      "required_for": [
-        "live"
-      ],
+      "required_for": [],
       "secret": true,
       "format": "nonempty",
       "destinations": [
@@ -809,9 +782,7 @@
       "profiles": [
         "live"
       ],
-      "required_for": [
-        "live"
-      ],
+      "required_for": [],
       "secret": true,
       "format": "nonempty",
       "destinations": [
@@ -824,9 +795,7 @@
       "profiles": [
         "live"
       ],
-      "required_for": [
-        "live"
-      ],
+      "required_for": [],
       "secret": false,
       "format": "nonempty",
       "destinations": [
@@ -959,6 +928,7 @@
       "secret": false,
       "format": "identifier",
       "destinations": [
+        "core",
         "taskfile"
       ],
       "acquisition": "platform_api"
@@ -972,6 +942,7 @@
       "secret": false,
       "format": "identifier",
       "destinations": [
+        "core",
         "taskfile"
       ],
       "acquisition": "platform_api"
@@ -1037,6 +1008,7 @@
       "secret": false,
       "format": "nonempty",
       "destinations": [
+        "core",
         "taskfile"
       ],
       "acquisition": "platform_api"
@@ -1050,6 +1022,7 @@
       "secret": false,
       "format": "nonempty",
       "destinations": [
+        "core",
         "taskfile"
       ],
       "acquisition": "platform_api"
@@ -1063,6 +1036,7 @@
       "secret": false,
       "format": "nonempty",
       "destinations": [
+        "core",
         "taskfile"
       ],
       "acquisition": "platform_api"
@@ -1076,6 +1050,7 @@
       "secret": false,
       "format": "nonempty",
       "destinations": [
+        "core",
         "taskfile"
       ],
       "acquisition": "platform_api"
@@ -1089,6 +1064,7 @@
       "secret": false,
       "format": "enum",
       "destinations": [
+        "core",
         "taskfile"
       ],
       "acquisition": "platform_api",
@@ -1110,7 +1086,7 @@
       "destinations": [
         "taskfile"
       ],
-      "acquisition": "platform_api"
+      "acquisition": "generated"
     },
     {
       "name": "NEON_MIGRATION_ROLE",
@@ -1123,7 +1099,7 @@
       "destinations": [
         "taskfile"
       ],
-      "acquisition": "platform_api"
+      "acquisition": "generated"
     },
     {
       "name": "NEON_RUNTIME_ROLE",
@@ -1136,7 +1112,79 @@
       "destinations": [
         "taskfile"
       ],
-      "acquisition": "platform_api"
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_APPROVAL_REDIRECT_URL",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "browser_authorization"
+    },
+    {
+      "name": "CHASE_SKIP_STARTUP_MIGRATIONS",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "enum",
+      "enum": [
+        "true",
+        "false"
+      ],
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "PINECONE_INDEX_NAME",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "identifier",
+      "destinations": [
+        "provider-worker",
+        "taskfile"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "STRIPE_API_BASE_URL",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "provider-worker"
+      ],
+      "acquisition": "connector"
+    },
+    {
+      "name": "RESEND_API_BASE_URL",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "notification-worker"
+      ],
+      "acquisition": "connector"
     }
   ]
 }

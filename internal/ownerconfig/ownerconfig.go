@@ -18,7 +18,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/pithomlabs/chase/internal/keygen"
+	"github.com/pithomlabs/chase/internal/safeio"
 	"github.com/pithomlabs/chase/internal/security"
 )
 
@@ -226,48 +226,66 @@ func ParseDotenv(raw string) (map[string]string, error) {
 	return out, nil
 }
 
+func checkProtectedDir(path string) error {
+	st, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("configuration directory unavailable")
+		}
+		return err
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return fmt.Errorf("configuration directory must be a non-symlink directory")
+	}
+	return nil
+}
+
 func LoadEnvFile(path string) (map[string]string, error) {
-	st, err := os.Stat(path)
+	raw, err := safeio.ReadFile(path, 0o600, true)
 	if err != nil {
-		return nil, fmt.Errorf("config file unavailable: %s", filepath.Base(path))
-	}
-	if st.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("config file permissions must be 0600 (found %o)", st.Mode().Perm())
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read config file: %w", err)
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("config file unavailable: %s", filepath.Base(path))
+		}
+		return nil, err
 	}
 	return ParseDotenv(string(raw))
 }
 
 func LoadEffectiveValues(dir, profile string) (map[string]string, error) {
+	if err := checkProtectedDir(dir); err != nil {
+		return nil, err
+	}
 	values, err := LoadEnvFile(filepath.Join(dir, profile+".env"))
 	if err != nil {
 		return nil, err
 	}
-	// Generated Ed25519 identities live in separate 0600 files and are merged
-	// only for validation/rendering; they are not required in the general env.
-	for _, name := range keyFileNames {
-		path := filepath.Join(dir, "keys", name)
-		st, err := os.Stat(path)
-		if err != nil {
-			continue
+	for _, name := range []string{"CHASE_CORE_SIGNING_KEY", "CHASE_AGENT_PRIVATE_KEY"} {
+		if _, present := values[name]; present {
+			return nil, fmt.Errorf("generated private key %s must live only in the protected keys directory", name)
 		}
-		if st.Mode().Perm()&0o077 != 0 {
-			return nil, fmt.Errorf("key file permissions must be 0600 for %s", name)
+	}
+	keyDir := filepath.Join(dir, "keys")
+	if st, err := os.Lstat(keyDir); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			return nil, fmt.Errorf("key directory must be a non-symlink directory")
 		}
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return nil, err
-		}
-		kv, err := ParseDotenv(string(raw))
-		if err != nil {
-			return nil, fmt.Errorf("parse %s: %w", name, err)
-		}
-		for k, v := range kv {
-			if strings.TrimSpace(values[k]) == "" {
-				values[k] = v
+		for _, name := range keyFileNames {
+			path := filepath.Join(keyDir, name)
+			if _, err := os.Lstat(path); err != nil {
+				continue
+			}
+			raw, err := safeio.ReadFile(path, 0o600, true)
+			if err != nil {
+				return nil, fmt.Errorf("protected key file invalid: %s", name)
+			}
+			kv, err := ParseDotenv(string(raw))
+			if err != nil {
+				return nil, fmt.Errorf("parse %s: %w", name, err)
+			}
+			for k, v := range kv {
+				if strings.TrimSpace(values[k]) == "" {
+					values[k] = v
+				}
 			}
 		}
 	}
@@ -288,7 +306,10 @@ func validFormat(k KeySpec, value, profile string) error {
 			return errors.New("invalid URL")
 		}
 		if profile == "live" && u.Scheme != "https" {
-			return errors.New("live URL must use https")
+			// Only Fly Sprites' internal connector gateway may use HTTP.
+			if !(u.Scheme == "http" && strings.EqualFold(u.Hostname(), "sprite.internal") && strings.HasPrefix(u.Path, "/v1/gateway/")) {
+				return errors.New("live URL must use https (or trusted sprite.internal connector gateway)")
+			}
 		}
 		return nil
 	case "postgres_url":
@@ -494,103 +515,8 @@ func generateGmailKey() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-// Init creates/updates the protected external config file and generated key
-// files without printing values. Discoverable values come from the authorized
-// agent environment; unresolved values remain MISSING/BLOCKED rather than
-// being assigned to the Owner for manual copying.
-func Init(m *Manifest, dir, profile string, inherited map[string]string) (string, []Status, error) {
-	if profile != "local" && profile != "live" {
-		return "", nil, fmt.Errorf("unknown profile %q", profile)
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", nil, err
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return "", nil, err
-	}
-	kid := "core-v1"
-	if inherited != nil && strings.TrimSpace(inherited["CHASE_CORE_SIGNING_KID"]) != "" {
-		kid = strings.TrimSpace(inherited["CHASE_CORE_SIGNING_KID"])
-	}
-	if err := keygen.EnsureKeyFiles(filepath.Join(dir, "keys"), kid); err != nil {
-		return "", nil, err
-	}
-	path := filepath.Join(dir, profile+".env")
-	values := map[string]string{}
-	if _, err := os.Stat(path); err == nil {
-		existing, lerr := LoadEnvFile(path)
-		if lerr != nil {
-			return "", nil, lerr
-		}
-		for k, v := range existing {
-			values[k] = v
-		}
-	}
-	defaults := LocalDefaults(profile)
-	for _, k := range m.Keys {
-		if !m.AppliesTo(k, profile) {
-			continue
-		}
-		if strings.TrimSpace(values[k.Name]) != "" {
-			continue
-		}
-		if externalKeyNames[k.Name] {
-			continue // key files are merged by LoadEffectiveValues
-		}
-		if inherited != nil && strings.TrimSpace(inherited[k.Name]) != "" {
-			values[k.Name] = strings.TrimSpace(inherited[k.Name])
-			continue
-		}
-		if def, ok := defaults[k.Name]; ok {
-			values[k.Name] = def
-		}
-	}
-	if strings.TrimSpace(values["CHASE_GMAIL_KEY"]) == "" {
-		if key, err := generateGmailKey(); err == nil {
-			values["CHASE_GMAIL_KEY"] = key
-		}
-	}
-	var b strings.Builder
-	b.WriteString("# CHASE external configuration (agent-managed; mode 0600; never commit)\n")
-	for _, k := range m.Keys {
-		if !m.AppliesTo(k, profile) {
-			continue
-		}
-		v, ok := values[k.Name]
-		if !ok || strings.TrimSpace(v) == "" {
-			continue
-		}
-		// Generated private identities stay in keys/*.env, not this file.
-		if externalKeyNames[k.Name] {
-			continue
-		}
-		b.WriteString(k.Name)
-		b.WriteByte('=')
-		b.WriteString(strconv.Quote(v))
-		b.WriteByte('\n')
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
-		return "", nil, err
-	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		return "", nil, err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return "", nil, err
-	}
-	effective, err := LoadEffectiveValues(dir, profile)
-	if err != nil {
-		return "", nil, err
-	}
-	// Validate without inherited conflict for init-created values; unresolved
-	// values are reported as MISSING for the coding agent/platform automation.
-	statuses, _ := Validate(m, profile, effective, nil)
-	return path, statuses, nil
-}
-
-// WriteEnvFile atomically writes a flat protected env file. It is used only
-// for agent-managed external files; values are never printed.
+// WriteEnvFile atomically writes a flat protected env file with symlink
+// rejection and 0600 permissions. Values are never printed.
 func WriteEnvFile(path string, values map[string]string) error {
 	keys := make([]string, 0, len(values))
 	for k := range values {
@@ -609,14 +535,7 @@ func WriteEnvFile(path string, values map[string]string) error {
 		b.WriteString(strconv.Quote(v))
 		b.WriteByte('\n')
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return safeio.WriteFileAtomic(path, []byte(b.String()), 0o600)
 }
 
 // Plan summarises intended destination/key names without values.

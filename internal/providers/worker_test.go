@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -389,6 +390,54 @@ func TestGmailCapabilityOptionAUsesAuthorizationHeaderAndSurfacesRecorderFailure
 	}
 	if _, err := capAppliedRec.Call(context.Background(), conn, req, "effect-4"); err == nil || !strings.Contains(err.Error(), "persist provider attempt") {
 		t.Fatalf("post-call attempt persistence failure not surfaced: %v", err)
+	}
+}
+
+func TestGmailOutcomeClassificationAndTransportSafety(t *testing.T) {
+	for _, status := range []int{400, 401, 403, 404, 429} {
+		if got := ClassifyProviderError(&ProviderHTTPError{Op: "gmail.send", Status: status}); got != sdk.OutcomeNotApplied {
+			t.Errorf("HTTP %d classified %v, want NotApplied", status, got)
+		}
+	}
+	for _, status := range []int{500, 502, 503} {
+		if got := ClassifyProviderError(&ProviderHTTPError{Op: "gmail.send", Status: status}); got != sdk.OutcomeUnknown {
+			t.Errorf("HTTP %d classified %v, want Unknown", status, got)
+		}
+	}
+	if got := ClassifyProviderError(fmt.Errorf("wrapped: %w", &ProviderHTTPError{Status: 400})); got != sdk.OutcomeNotApplied {
+		t.Errorf("wrapped 400 classified %v", got)
+	}
+	if got := ClassifyProviderError(&ProviderAuthError{Op: "gmail", Detail: "vault unavailable"}); got != sdk.OutcomeNotApplied {
+		t.Errorf("auth error classified %v", got)
+	}
+	// Redirects must never forward Authorization.
+	redirected := 0
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/steal", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	conn, _ := fxConnForTest(redirSrv.URL)
+	cap := NewGmailSendCapability()
+	cap.AccessToken = func(context.Context, string) (string, error) { return "secret-token", nil }
+	cap.Transport = NewGmailTransport(redirSrv.URL, &http.Client{Timeout: 5 * time.Second})
+	if _, err := cap.Call(context.Background(), conn, GmailSendRequest{
+		TenantID: "t1", Recipient: "billing@acme.test", Subject: "s", Body: "b",
+	}, "eff-redirect"); err == nil || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("redirect not rejected: %v", err)
+	}
+	if redirected != 0 {
+		t.Fatalf("redirect target received %d requests", redirected)
+	}
+	if _, err := NewGmailTransport("http://example.com", nil).do(context.Background(), http.MethodPost, "/x", "", nil, nil); err == nil {
+		t.Fatal("non-loopback plain HTTP Gmail transport accepted")
+	}
+	if _, err := NewGmailTransport("https://evil.example", nil).do(context.Background(), http.MethodPost, "/x", "", nil, nil); err == nil {
+		t.Fatal("unapproved HTTPS Gmail transport origin accepted")
 	}
 }
 

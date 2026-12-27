@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/pithomlabs/chase/internal/safeio"
 )
 
 func WriteKeyFiles(dir, kid string) error {
@@ -19,7 +21,7 @@ func WriteKeyFiles(dir, kid string) error {
 	if strings.TrimSpace(kid) == "" {
 		return fmt.Errorf("key id required")
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := safeio.EnsureDir(dir, 0o700); err != nil {
 		return fmt.Errorf("output directory: %w", err)
 	}
 	corePub, corePriv, err := ed25519.GenerateKey(rand.Reader)
@@ -46,11 +48,8 @@ func WriteKeyFiles(dir, kid string) error {
 		"core.env": coreEnv, "agent.env": agentEnv, "workers.env": workerEnv,
 	} {
 		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		if err := safeio.WriteFileAtomic(path, []byte(content), 0o600); err != nil {
 			return fmt.Errorf("write %s: %w", name, err)
-		}
-		if err := os.Chmod(path, 0o600); err != nil {
-			return fmt.Errorf("chmod %s: %w", name, err)
 		}
 	}
 	return nil

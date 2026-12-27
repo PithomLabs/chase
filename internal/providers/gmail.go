@@ -66,11 +66,13 @@ func (t *GmailTransport) do(ctx context.Context, method, path, query string, hea
 	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
 		return sdk.ProviderResponse{}, fmt.Errorf("gmail transport origin invalid")
 	}
-	if base.Scheme == "http" {
-		h := strings.ToLower(strings.Trim(base.Hostname(), "[]"))
-		if h != "localhost" && h != "127.0.0.1" && h != "::1" {
-			return sdk.ProviderResponse{}, fmt.Errorf("gmail transport requires HTTPS outside loopback")
-		}
+	host := strings.ToLower(strings.Trim(base.Hostname(), "[]"))
+	loopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
+	if base.Scheme == "http" && !loopback {
+		return sdk.ProviderResponse{}, fmt.Errorf("gmail transport requires HTTPS outside loopback")
+	}
+	if !loopback && host != "gmail.googleapis.com" {
+		return sdk.ProviderResponse{}, fmt.Errorf("gmail transport origin is not the approved Google Gmail endpoint")
 	}
 	if strings.Contains(path, "..") || strings.Contains(path, "://") {
 		return sdk.ProviderResponse{}, fmt.Errorf("gmail transport path rejected")

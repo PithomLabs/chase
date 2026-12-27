@@ -163,14 +163,17 @@ func TestGmailSweepPromotesStalePendingAttemptToUnknown(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("apply helper: %v", err)
 	}
+	if err := h.recordGmailProviderApplied(ctx, providers.GmailSendRequest{
+		TenantID: DemoTenantID, InvoiceID: inv.ID, ProposalID: proposal.ID, ApprovalID: approval.ID,
+		Recipient: client.ContactEmail, Subject: proposal.Subject, Body: proposal.Body,
+		MessageID: in.MessageID,
+	}, providers.GmailSendResponse{
+		ProviderMessageID: "gm-stale", ThreadID: "th-stale", Status: "applied",
+		EffectID: "eff-stale-1",
+	}); err != nil {
+		t.Fatalf("record provider-applied attempt: %v", err)
+	}
 	if err := store.InTenantTx(ctx, h.Pool, DemoTenantID, func(db store.DB) error {
-		if err := store.UpsertGmailSendAttempt(ctx, db, store.GmailSendAttempt{
-			TenantID: DemoTenantID, ActionID: in.ActionID, EffectID: "eff-stale-1",
-			Outcome: "provider_applied", ProviderMessageID: "gm-stale", ThreadID: "th-stale",
-			Detail: "provider reported applied; awaiting Flow receipt",
-		}); err != nil {
-			return err
-		}
 		_, err := db.Exec(ctx, `UPDATE chase_gmail_send_attempts SET updated_at=now()-interval '2 minutes'
 WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, in.ActionID)
 		return err

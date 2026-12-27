@@ -197,7 +197,7 @@ func ClassifyProviderError(err error) sdk.Outcome {
 	var pe *ProviderHTTPError
 	if errors.As(err, &pe) {
 		switch pe.Status {
-		case 400, 401, 403, 404:
+		case 400, 401, 403, 404, 429:
 			return sdk.OutcomeNotApplied
 		default:
 			return sdk.OutcomeUnknown

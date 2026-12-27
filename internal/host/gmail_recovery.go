@@ -7,6 +7,8 @@ import (
 	"github.com/riverqueue/river"
 )
 
+const gmailAttemptSweepQueue = "gmail-attempt-sweep"
+
 type gmailAttemptSweepArgs struct{}
 
 func (gmailAttemptSweepArgs) Kind() string { return "chase.gmail-attempt-sweep" }

@@ -53,7 +53,7 @@ tasks:
   security:test:
     desc: Identity, durable JTI replay, component-token, Gmail and worker negative tests on disposable PostgreSQL 18
     cmds:
-      - ./scripts/test-db.sh -v -run 'TestOIDC|TestGoogleOIDC|TestCoreToken|TestComponentCannot|TestServiceTokenReplay|TestAgentRunTokensReplay|TestWorkerTokenReplay|TestProviderWorker|TestNotificationWorker|TestGmailOAuth|TestGmailDisconnectRequiresOwnerMembership|TestDashboardWithoutSession|TestCSRF|TestGmailCapabilityRejects|TestOptionA|TestGmailSweepPromotes|TestGmailMatchCaseThread|TestGmailSyncAndStripeHTTP|TestGmail4xx|TestGmailMissingThread|TestGmailUnknown|TestGmailRestart'
+      - ./scripts/test-db.sh -v -run 'TestOIDC|TestGoogleOIDC|TestCoreToken|TestComponentCannot|TestServiceTokenReplay|TestAgentRunTokensReplay|TestWorkerTokenReplay|TestProviderWorker|TestNotificationWorker|TestGmailOAuth|TestGmailDisconnectRequiresOwnerMembership|TestDashboardWithoutSession|TestCSRF|TestGmailCapability|TestOptionA|TestGmailSweepPromotes|TestGmailMatchCaseThread|TestGmailSyncAndStripeHTTP|TestGmail4xx|TestGmailMissingThread|TestGmailUnknown|TestGmailRestart|TestGmailOutcomeClassification|TestGoogleEndpoint|TestHostBuildRejectsUntrusted'
 
   rls:test:
     desc: Full-table NOBYPASSRLS tenant isolation, composite FKs, and runtime role separation on disposable PostgreSQL 18
@@ -117,7 +117,7 @@ tasks:
       - CHASE_INFERENCE_MODE=live go run ./cmd/chase-inference-worker
 
   keys:provision:
-    desc: Agent-run Ed25519 key generation and Fly secret installation (never prints key values)
+    desc: Agent-run key/config refresh and staged Fly secret distribution (requires genuine Owner plan approval; never prints values)
     cmds:
       - ./scripts/keys-provision.sh
 
@@ -148,16 +148,24 @@ tasks:
     cmds:
       - go run ./cmd/chase-config init --profile local
       - go run ./cmd/chase-config validate --profile local
+  owner:local:status:
+    desc: Report CONFIGURED/MISSING/INVALID setting names for local configuration
+    cmds:
+      - go run ./cmd/chase-config status --profile local
   owner:local:verify:
-    desc: Run local static/hermetic/PG18/browser verification for the local profile
+    desc: Run local static/hermetic/PG18/race/browser verification for the local profile
     cmds:
       - task: verify:db
   owner:live:plan:
     desc: Read-only live configuration/provisioning plan (names only, no mutations)
     cmds:
       - go run ./cmd/chase-provision plan --profile live
+  owner:live:approve:
+    desc: Start the OIDC + Owner-held-key browser approval page for the saved plan digest
+    cmds:
+      - go run ./cmd/chase-approve --profile live
   owner:live:provision:
-    desc: Authorized provisioning of Neon roles and Fly apps/Sprites (requires CHASE_OWNER_AUTHORIZATION=approved)
+    desc: Authorized provisioning of Neon roles and Fly apps/Sprites (requires genuine plan-bound Owner approval)
     cmds:
       - go run ./cmd/chase-provision provision --profile live
   owner:live:migrate:
@@ -169,7 +177,7 @@ tasks:
     cmds:
       - go run ./cmd/chase-provision secrets --profile live
   owner:live:deploy:
-    desc: Authorized deployment of Core Fly Machine and four isolated Sprites
+    desc: Authorized deployment of Core Fly Machine and four isolated Sprites; activates all staged secrets via deploy
     cmds:
       - go run ./cmd/chase-provision deploy --profile live
   owner:live:seed:
@@ -189,10 +197,10 @@ tasks:
     cmds:
       - go run ./cmd/chase-provision rollback --profile live
   owner:full-setup:
-    desc: Gated orchestration; runs a read-only plan first, then stops for explicit Owner authorization before any external mutation
+    desc: Gated orchestration; generates the read-only plan digest and stops for genuine Owner browser approval before any external mutation
     cmds:
       - task: owner:live:plan
-      - 'echo "STOP: review the plan and obtain explicit Owner authorization before running owner:live:provision/migrate/secrets/deploy/seed"'
+      - 'echo "STOP: complete genuine Owner approval via owner:live:approve before running owner:live:provision/migrate/secrets/deploy/seed"'
   config:test:
     desc: Owner configuration parser/manifest and provisioning isolation tests
     cmds:

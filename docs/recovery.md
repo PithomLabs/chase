@@ -15,10 +15,13 @@ approval/send Flow. All tests are coding-agent operations run through
 | Reconcile transitions `unknown → applied` with complete receipt | `TestGmailUnknownReconcilesToAppliedWithCompleteReceipt` | Authoritative reconcile response carries `effect_id` and thread ID; receipt stores the reconciled result and audit |
 | Restart mid-reconcile resumes without blind resend | `TestGmailRestartMidReconcileResumesWithoutBlindResend` | Process restart while action is `unknown`; the resumed Flow reconciles to `applied` with exactly one provider send |
 | Definite 4xx is not applied | `TestGmail4xxIsNotAppliedFailsWithoutUnknownOrAutomaticRetry` | 4xx records `failed` (not `unknown`), preserves EffectID, blocks UI with a truthful message, and never resends automatically |
-| Framework post-call pending attempt guard | `TestGmailSweepPromotesStalePendingAttemptToUnknown` | Existing ops River client runs the Core Gmail-attempt sweep; a provider-applied attempt whose Flow receipt never completed is promoted to UNKNOWN with EffectID/audit and blocks blind resend |
+| Framework post-call pending attempt guard | `TestGmailSweepPromotesStalePendingAttemptToUnknown` | Existing ops River client runs the Core Gmail-attempt sweep on its dedicated `gmail-attempt-sweep` queue (so the main River client cannot consume it as an unhandled job kind); a provider-applied attempt whose Flow receipt never completed is promoted to UNKNOWN with EffectID/audit and blocks blind resend |
 
 Limitations: these are local deterministic tests with local provider doubles;
 live Fly/Neon restart and worker topology remain `BLOCKED/NOT RUN` until
-Owner-authorized deployment. Option A live Gmail send remains disabled
-(`CHASE_GMAIL_SEND_MODE=disabled`) until the Owner explicitly decides, and
-requires the bounded Core-owned Gmail transport before live send.
+Owner-authorized deployment and secure live configuration. Option A is the
+selected implementation target; live Gmail send remains disabled
+(`CHASE_GMAIL_SEND_MODE=disabled`) until local Option A gates, live
+Google/Gmail OAuth verification, deployment authorization, and exact-payload
+UI approval pass. The real-Core local Playwright flow additionally verifies
+refresh/recovery and persisted completion with mocked provider doubles.

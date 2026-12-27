@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"time"
 )
@@ -39,6 +40,7 @@ func (ExecRunner) Run(ctx context.Context, name string, args []string, stdin str
 type FlyClient struct {
 	Bin   string
 	Run   Runner
+	Org   string
 	Extra []string // env entries like FLY_API_TOKEN=... never logged
 }
 
@@ -100,6 +102,19 @@ func (f *FlyClient) DeployApp(ctx context.Context, app, configPath string) error
 	return nil
 }
 
+// ActivateSecrets applies previously staged secrets explicitly. It must only
+// be called after every service stream has staged successfully.
+func (f *FlyClient) ActivateSecrets(ctx context.Context, app string) error {
+	if app == "" {
+		return fmt.Errorf("Fly app required")
+	}
+	_, _, err := f.Run.Run(ctx, f.Bin, []string{"secrets", "deploy", "--app", app}, "", f.Extra)
+	if err != nil {
+		return fmt.Errorf("Fly staged secret activation failed for %s", app)
+	}
+	return nil
+}
+
 func (f *FlyClient) CreateSprite(ctx context.Context, name, org, image string, alwaysOn bool) error {
 	if name == "" || org == "" {
 		return fmt.Errorf("Sprite name and org required")
@@ -112,7 +127,8 @@ func (f *FlyClient) CreateSprite(ctx context.Context, name, org, image string, a
 		args = append(args, "--no-auto-idle")
 	}
 	_, stderr, err := f.Run.Run(ctx, f.Bin, args, "", f.Extra)
-	if err != nil && !strings.Contains(strings.ToLower(stderr), "already exists") {
+	if err != nil && !strings.Contains(strings.ToLower(stderr), "already exists") &&
+		!strings.Contains(strings.ToLower(stderr), "already been taken") {
 		return fmt.Errorf("create Sprite %s failed", name)
 	}
 	return nil
@@ -120,12 +136,21 @@ func (f *FlyClient) CreateSprite(ctx context.Context, name, org, image string, a
 
 // PushSpriteEnv writes the service env file through stdin into the sprite
 // (never via command args) and restricts its permissions.
+func (f *FlyClient) execPrefix(sprite string) []string {
+	args := []string{"sprites", "exec"}
+	if f.Org != "" {
+		args = append(args, "--org", f.Org)
+	}
+	args = append(args, "-s", sprite)
+	return args
+}
+
 func (f *FlyClient) PushSpriteEnv(ctx context.Context, sprite, stream string) error {
 	if sprite == "" || stream == "" {
 		return fmt.Errorf("Sprite and env stream required")
 	}
 	script := "umask 077; mkdir -p /home/sprite/.chase; cat > /home/sprite/.chase/service.env"
-	args := []string{"sprites", "exec", "-s", sprite, "--stdin", "--no-port-forward", "--", "sh", "-c", script}
+	args := append(f.execPrefix(sprite), "--stdin", "--no-port-forward", "--", "sh", "-c", script)
 	_, _, err := f.Run.Run(ctx, f.Bin, args, stream, f.Extra)
 	if err != nil {
 		return fmt.Errorf("Sprite env delivery failed for %s", sprite)
@@ -133,8 +158,26 @@ func (f *FlyClient) PushSpriteEnv(ctx context.Context, sprite, stream string) er
 	return nil
 }
 
+// UploadFile uploads a local binary/file into a Sprite using flyctl's
+// documented --file source:dest mechanism and marks it executable.
+func (f *FlyClient) UploadFile(ctx context.Context, sprite, localPath, destPath string) error {
+	if sprite == "" || localPath == "" || destPath == "" {
+		return fmt.Errorf("Sprite, local file and destination required")
+	}
+	args := append(f.execPrefix(sprite), "--no-port-forward", "--file", localPath+":"+destPath, "--", "chmod", "0755", destPath)
+	_, _, err := f.Run.Run(ctx, f.Bin, args, "", f.Extra)
+	if err != nil {
+		return fmt.Errorf("Sprite binary upload failed for %s", sprite)
+	}
+	return nil
+}
+
 func (f *FlyClient) RegisterSpriteService(ctx context.Context, sprite, serviceName, command string, port int, alwaysOn bool) error {
-	args := []string{"sprites", "services", "register", "-s", sprite, serviceName}
+	// flyctl v0.5.x: fly sprites services register [flags] [sprite-name] <service>
+	args := []string{"sprites", "services", "register"}
+	if f.Org != "" {
+		args = append(args, "--org", f.Org)
+	}
 	if port > 0 {
 		args = append(args, "--port", fmt.Sprintf("%d", port))
 	}
@@ -142,11 +185,129 @@ func (f *FlyClient) RegisterSpriteService(ctx context.Context, sprite, serviceNa
 	if alwaysOn {
 		args = append(args, "--restart", "always")
 	}
+	args = append(args, sprite, serviceName)
 	_, _, err := f.Run.Run(ctx, f.Bin, args, "", f.Extra)
 	if err != nil {
 		return fmt.Errorf("Sprite service registration failed for %s/%s", sprite, serviceName)
 	}
 	return nil
+}
+
+func (f *FlyClient) SpriteURL(ctx context.Context, sprite string) (string, error) {
+	if sprite == "" {
+		return "", fmt.Errorf("Sprite required")
+	}
+	args := []string{"sprites", "url"}
+	if f.Org != "" {
+		args = append(args, "--org", f.Org)
+	}
+	args = append(args, sprite, "--json")
+	out, _, err := f.Run.Run(ctx, f.Bin, args, "", f.Extra)
+	if err != nil {
+		return "", fmt.Errorf("Sprite URL lookup failed for %s", sprite)
+	}
+	var doc struct {
+		URL string `json:"url"`
+	}
+	if json.Unmarshal([]byte(out), &doc) != nil || strings.TrimSpace(doc.URL) == "" {
+		return "", fmt.Errorf("Sprite URL lookup returned malformed data for %s", sprite)
+	}
+	return strings.TrimRight(strings.TrimSpace(doc.URL), "/"), nil
+}
+
+func (f *FlyClient) SetSpritePublicURL(ctx context.Context, sprite string) error {
+	if sprite == "" {
+		return fmt.Errorf("Sprite required")
+	}
+	args := []string{"sprites", "config", "update"}
+	if f.Org != "" {
+		args = append(args, "--org", f.Org)
+	}
+	args = append(args, "--url-auth", "public", sprite)
+	_, _, err := f.Run.Run(ctx, f.Bin, args, "", f.Extra)
+	if err != nil {
+		return fmt.Errorf("Sprite public URL configuration failed for %s", sprite)
+	}
+	return nil
+}
+
+// SpriteCurl performs an HTTP request from inside a Sprite (where Fly
+// connector gateways are reachable) without exposing credentials. The body and
+// response are JSON/text; callers must never place secrets in the body.
+func (f *FlyClient) SpriteExec(ctx context.Context, sprite, script, stdin string) (string, error) {
+	if sprite == "" || script == "" {
+		return "", fmt.Errorf("Sprite and script required")
+	}
+	args := append(f.execPrefix(sprite), "--no-port-forward")
+	if stdin != "" {
+		args = append(args, "--stdin")
+	}
+	args = append(args, "--", "sh", "-c", script)
+	stdout, _, err := f.Run.Run(ctx, f.Bin, args, stdin, f.Extra)
+	if err != nil {
+		return "", fmt.Errorf("Sprite command failed for %s", sprite)
+	}
+	return stdout, nil
+}
+
+// SpriteCurlRaw performs an HTTP request from inside a Sprite with explicit
+// headers/body. No provider credential is included by callers; gateways attach
+// credentials inside the Sprite.
+func (f *FlyClient) SpriteCurlRaw(ctx context.Context, sprite, method, endpoint string, headers map[string]string, body string) (string, error) {
+	if sprite == "" || endpoint == "" {
+		return "", fmt.Errorf("Sprite and endpoint required")
+	}
+	args := append(f.execPrefix(sprite), "--no-port-forward")
+	if body != "" {
+		args = append(args, "--stdin")
+	}
+	args = append(args, "--", "curl", "-sS", "--fail-with-body", "--max-time", "45", "-X", method)
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		args = append(args, "-H", k+": "+headers[k])
+	}
+	if body != "" {
+		args = append(args, "--data-binary", "@-")
+	}
+	args = append(args, endpoint)
+	stdout, _, err := f.Run.Run(ctx, f.Bin, args, body, f.Extra)
+	if err != nil {
+		return "", fmt.Errorf("Sprite HTTP request failed for %s", sprite)
+	}
+	return stdout, nil
+}
+
+func (f *FlyClient) SpriteCurl(ctx context.Context, sprite, method, endpoint string, headers map[string]string, body string) (string, error) {
+	if body != "" && (headers == nil || headers["Content-Type"] == "") {
+		h := map[string]string{}
+		for k, v := range headers {
+			h[k] = v
+		}
+		h["Content-Type"] = "application/json"
+		headers = h
+	}
+	return f.SpriteCurlRaw(ctx, sprite, method, endpoint, headers, body)
+}
+
+// SpriteMultipartUpload uploads a local file into a Sprite and posts it as a
+// multipart file upload through a connector gateway. Attributes are metadata
+// only (folder/file names), never credentials.
+func (f *FlyClient) SpriteMultipartUpload(ctx context.Context, sprite, endpoint, localPath, remotePath, attributes string) (string, error) {
+	if sprite == "" || endpoint == "" || localPath == "" || remotePath == "" || attributes == "" {
+		return "", fmt.Errorf("Sprite multipart upload requires sprite, endpoint, files and attributes")
+	}
+	args := append(f.execPrefix(sprite), "--no-port-forward", "--file", localPath+":"+remotePath, "--",
+		"curl", "-sS", "--fail-with-body", "--max-time", "60", "-X", "POST",
+		"-F", "attributes="+attributes, "-F", "file=@"+remotePath+";type=application/pdf", endpoint)
+	stdout, _, err := f.Run.Run(ctx, f.Bin, args, "", f.Extra)
+	if err != nil {
+		return "", fmt.Errorf("Sprite multipart upload failed for %s", sprite)
+	}
+	return stdout, nil
 }
 
 type NeonClient struct {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -55,14 +56,17 @@ func main() {
 	}
 	switch cmd {
 	case "init":
-		path, statuses, ierr := ownerconfig.Init(manifest, *dir, *profile, inheritedEnv())
+		res, ierr := ownerconfig.Initialize(context.Background(), manifest, *dir, *profile, ownerconfig.InitOptions{Runner: ownerconfig.ExecRunner{}})
 		if ierr != nil {
 			fmt.Fprintln(os.Stderr, "chase-config init:", ierr)
 			os.Exit(1)
 		}
-		fmt.Printf("INITIALIZED: %s\n", filepath.Base(path))
-		for _, line := range ownerconfig.StatusLines(statuses) {
+		fmt.Printf("INITIALIZED: %s\n", filepath.Base(res.Path))
+		for _, line := range ownerconfig.StatusLines(res.Statuses) {
 			fmt.Println(line)
+		}
+		for k := range res.Provenance.Blocked {
+			fmt.Printf("BLOCKED: %s\n", k)
 		}
 	case "validate", "status":
 		values, lerr := ownerconfig.LoadEffectiveValues(*dir, *profile)
@@ -73,6 +77,13 @@ func main() {
 		statuses, verr := ownerconfig.Validate(manifest, *profile, values, inheritedEnv())
 		for _, line := range ownerconfig.StatusLines(statuses) {
 			fmt.Println(line)
+		}
+		if verr == nil {
+			if prov, perr := ownerconfig.LoadProvenance(*dir, *profile); perr != nil {
+				verr = perr
+			} else {
+				verr = ownerconfig.ValidateProvenance(manifest, *profile, values, prov)
+			}
 		}
 		if verr != nil {
 			fmt.Fprintln(os.Stderr, "chase-config:", verr)
@@ -92,6 +103,13 @@ func main() {
 			fmt.Fprintln(os.Stderr, "chase-config:", verr)
 			os.Exit(1)
 		}
+		if prov, perr := ownerconfig.LoadProvenance(*dir, *profile); perr != nil {
+			fmt.Fprintln(os.Stderr, "chase-config:", perr)
+			os.Exit(1)
+		} else if verr := ownerconfig.ValidateProvenance(manifest, *profile, values, prov); verr != nil {
+			fmt.Fprintln(os.Stderr, "chase-config:", verr)
+			os.Exit(1)
+		}
 		out, rerr := ownerconfig.RenderService(manifest, *profile, values, *service)
 		if rerr != nil {
 			fmt.Fprintln(os.Stderr, "chase-config render:", rerr)
@@ -105,6 +123,7 @@ func main() {
 			os.Exit(1)
 		}
 		statuses, plan, _ := ownerconfig.Plan(manifest, *profile, values, inheritedEnv())
+		_ = statuses
 		fmt.Printf("PLAN profile=%s\n", *profile)
 		dests := make([]string, 0, len(plan))
 		for d := range plan {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ type fakeCall struct {
 type fakeRunner struct {
 	mu    sync.Mutex
 	calls []fakeCall
+	out   string
 	err   error
 }
 
@@ -23,25 +25,47 @@ func (f *fakeRunner) Run(_ context.Context, name string, args []string, stdin st
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, fakeCall{name: name, args: strings.Join(args, " "), stdin: stdin})
-	return "", "", f.err
+	return f.out, "", f.err
 }
 
 func TestFlyProvisioningKeepsSecretsOutOfArgsAndUsesStdin(t *testing.T) {
-	r := &fakeRunner{}
+	r := &fakeRunner{out: `{"sprite":"chase-provider-worker","url":"https://chase-provider.sprites.app","auth":"public"}`}
 	f := NewFlyClient(r, nil)
+	f.Org = "chase-org"
+	ctx := context.Background()
 	stream := "BOX_ACCESS_TOKEN=super-secret-box-token\nCHASE_CORE_PUBLIC_KEYS=core-v1:abc\n"
-	if err := f.ImportSecrets(context.Background(), "chase-provider-worker", stream); err != nil {
+	if err := f.ImportSecrets(ctx, "chase-provider-worker", stream); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.PushSpriteEnv(context.Background(), "chase-provider-worker", stream); err != nil {
+	if err := f.PushSpriteEnv(ctx, "chase-provider-worker", stream); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.CreateSprite(context.Background(), "chase-agent", "chase-org", "registry.example/chase@sha256:abc", true); err != nil {
+	if err := f.CreateSprite(ctx, "chase-agent", "chase-org", "registry.example/chase@sha256:abc", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.ActivateSecrets(ctx, "chase-core"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RegisterSpriteService(ctx, "chase-provider-worker", "http", "exec /usr/local/bin/chase", 8091, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.UploadFile(ctx, "chase-agent", "/tmp/chase-agent", "/home/sprite/chase"); err != nil {
+		t.Fatal(err)
+	}
+	u, err := f.SpriteURL(ctx, "chase-provider-worker")
+	if err != nil || u != "https://chase-provider.sprites.app" {
+		t.Fatalf("SpriteURL = %q, %v", u, err)
+	}
+	if err := f.SetSpritePublicURL(ctx, "chase-provider-worker"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.SpriteCurl(ctx, "chase-provider-worker", http.MethodPost, "http://sprite.internal/v1/gateway/pinecone/x/indexes/chase",
+		map[string]string{"X-Pinecone-Api-Version": "2026-10"}, `{"documents":[]}`); err != nil {
 		t.Fatal(err)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.calls) != 3 {
+	if len(r.calls) != 9 {
 		t.Fatalf("calls = %d", len(r.calls))
 	}
 	for _, c := range r.calls {
@@ -53,12 +77,31 @@ func TestFlyProvisioningKeepsSecretsOutOfArgsAndUsesStdin(t *testing.T) {
 		!strings.Contains(r.calls[0].args, "secrets import --app chase-provider-worker --stage") {
 		t.Fatalf("secrets import call = %+v", r.calls[0])
 	}
-	if !strings.Contains(r.calls[1].args, "sprites exec -s chase-provider-worker --stdin") ||
+	if r.calls[1].args != "sprites exec --org chase-org -s chase-provider-worker --stdin --no-port-forward -- sh -c umask 077; mkdir -p /home/sprite/.chase; cat > /home/sprite/.chase/service.env" ||
 		!strings.Contains(r.calls[1].stdin, "super-secret-box-token") {
 		t.Fatalf("sprite env call = %+v", r.calls[1])
 	}
 	if !strings.Contains(r.calls[2].args, "--no-auto-idle") {
 		t.Fatalf("agent sprite not always-on: %s", r.calls[2].args)
+	}
+	if r.calls[3].args != "secrets deploy --app chase-core" {
+		t.Fatalf("activation args = %q", r.calls[3].args)
+	}
+	if r.calls[4].args != "sprites services register --org chase-org --port 8091 --cmd exec /usr/local/bin/chase chase-provider-worker http" {
+		t.Fatalf("sprite service register args = %q", r.calls[4].args)
+	}
+	if r.calls[5].args != "sprites exec --org chase-org -s chase-agent --no-port-forward --file /tmp/chase-agent:/home/sprite/chase -- chmod 0755 /home/sprite/chase" {
+		t.Fatalf("upload args = %q", r.calls[5].args)
+	}
+	if r.calls[6].args != "sprites url --org chase-org chase-provider-worker --json" {
+		t.Fatalf("url args = %q", r.calls[6].args)
+	}
+	if r.calls[7].args != "sprites config update --org chase-org --url-auth public chase-provider-worker" {
+		t.Fatalf("config update args = %q", r.calls[7].args)
+	}
+	if !strings.HasPrefix(r.calls[8].args, "sprites exec --org chase-org -s chase-provider-worker --no-port-forward --stdin -- curl ") ||
+		!strings.Contains(r.calls[8].args, "--data-binary @-") || r.calls[8].stdin != `{"documents":[]}` {
+		t.Fatalf("sprite curl call = %+v", r.calls[8])
 	}
 }
 
@@ -110,5 +153,73 @@ func TestNeonProvisioningCreatesMissingRolesAndReturnsURIs(t *testing.T) {
 	}
 	if postCount != 1 {
 		t.Fatalf("expected exactly one missing role create, calls=%v", calls)
+	}
+}
+
+type neonScriptedRunner struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (r *neonScriptedRunner) Run(_ context.Context, _ string, args []string, _ string, _ []string) (string, string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	joined := strings.Join(args, " ")
+	r.calls = append(r.calls, joined)
+	switch {
+	case strings.HasPrefix(joined, "branches list"):
+		count := 0
+		for _, c := range r.calls {
+			if strings.HasPrefix(c, "branches create") {
+				count++
+			}
+		}
+		if count == 0 {
+			return `[{"id":"br-parent","name":"production","primary":true,"pg_version":18}]`, "", nil
+		}
+		return `[{"id":"br-parent","name":"production","primary":true,"pg_version":18},{"id":"br-new","name":"chase","primary":false,"parent_id":"br-parent","pg_version":18}]`, "", nil
+	case strings.HasPrefix(joined, "branches create"):
+		return "", "", nil
+	case strings.HasPrefix(joined, "roles list"):
+		return `[]`, "", nil
+	case strings.HasPrefix(joined, "roles create"):
+		return "", "", nil
+	case strings.HasPrefix(joined, "databases list"):
+		return `[]`, "", nil
+	case strings.HasPrefix(joined, "databases create"):
+		return "", "", nil
+	case strings.Contains(joined, "--role-name chase_runtime_app"):
+		return "postgresql://runtime:pw@ep-chase.example.test/chase?sslmode=verify-full\n", "", nil
+	case strings.HasPrefix(joined, "connection-string br-new "):
+		return "postgresql://owner:pw@ep-chase.example.test/chase?sslmode=verify-full\n", "", nil
+	default:
+		return "", "", os.ErrNotExist
+	}
+}
+
+func TestNeonCLIProvisioningScopedRolesAndBranchContract(t *testing.T) {
+	r := &neonScriptedRunner{}
+	n := NewNeonCLIClient(r, nil)
+	res, err := n.ProvisionCLI(context.Background(), "proj", "chase", "chase", "chase_migration_owner", "chase_runtime_app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Branch.ID != "br-new" || res.Branch.Name != "chase" || res.Branch.Endpoint != "ep-chase.example.test" {
+		t.Fatalf("branch result = %+v", res.Branch)
+	}
+	if !strings.Contains(res.RuntimeDSN, "runtime:pw@ep-chase.example.test") || !strings.Contains(res.RuntimeDSN, "sslmode=verify-full") ||
+		!strings.Contains(res.MigrationDSN, "owner:pw@ep-chase.example.test") || !strings.Contains(res.MigrationDSN, "sslmode=verify-full") {
+		t.Fatal("connection strings missing expected role/host/TLS")
+	}
+	joined := strings.Join(r.calls, "\n")
+	for _, want := range []string{
+		"branches create --project-id proj --parent br-parent --name chase --no-secrets",
+		"roles create --project-id proj --branch br-new --name chase_migration_owner --access admin",
+		"databases create --project-id proj --branch br-new --name chase --owner-name chase_migration_owner",
+		"roles create --project-id proj --branch br-new --name chase_runtime_app --access read_write --database chase",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing Neon CLI call %q in:\n%s", want, joined)
+		}
 	}
 }

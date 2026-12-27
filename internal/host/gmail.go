@@ -26,6 +26,9 @@ func (h *Host) gmailAccessToken(ctx context.Context, tenantID string) (string, e
 	if h.Cfg.GoogleClientID == "" || h.Cfg.GoogleClientSecret == "" {
 		return "", fmt.Errorf("Google OAuth client not configured")
 	}
+	if err := validateGoogleEndpointURL(h.Cfg.GoogleTokenURL, "token"); err != nil {
+		return "", err
+	}
 	var encrypted, keyVersion string
 	if err := store.InTenantReadTx(ctx, h.Pool, tenantID, func(db store.DB) error {
 		var err error
@@ -58,7 +61,7 @@ func (h *Host) gmailAccessToken(ctx context.Context, tenantID string) (string, e
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	resp, err := boundedNoRedirectClient(15 * time.Second).Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -484,4 +487,38 @@ WHERE tenant_id=$3 AND id=$4 AND status='pending'`, c.effectID, detail, tenantID
 		updated++
 	}
 	return updated, nil
+}
+
+func boundedNoRedirectClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return fmt.Errorf("Google endpoint redirects are rejected")
+		},
+	}
+}
+
+// validateGoogleEndpointURL enforces fixed HTTPS Google endpoints outside
+// loopback test/demo origins.
+func validateGoogleEndpointURL(raw, kind string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return fmt.Errorf("Google %s endpoint invalid", kind)
+	}
+	rawPath := strings.TrimSpace(raw)
+	if strings.Contains(u.Path, "..") || strings.Contains(rawPath, "..") || u.User != nil {
+		return fmt.Errorf("Google %s endpoint path rejected", kind)
+	}
+	host := strings.ToLower(u.Hostname())
+	loopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
+	if loopback {
+		return nil
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("Google %s endpoint must use HTTPS", kind)
+	}
+	if !strings.HasSuffix(host, ".googleapis.com") && !strings.HasSuffix(host, ".google.com") && host != "accounts.google.com" {
+		return fmt.Errorf("Google %s endpoint host is not a trusted Google endpoint", kind)
+	}
+	return nil
 }

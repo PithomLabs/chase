@@ -471,13 +471,16 @@ func (h *Host) revokeGoogleToken(ctx context.Context, refreshToken string) error
 	if endpoint == "" {
 		endpoint = "https://oauth2.googleapis.com/revoke"
 	}
+	if err := validateGoogleEndpointURL(endpoint, "revoke"); err != nil {
+		return err
+	}
 	form := url.Values{"token": {refreshToken}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	resp, err := boundedNoRedirectClient(10 * time.Second).Do(req)
 	if err != nil {
 		return fmt.Errorf("Google token revocation failed")
 	}

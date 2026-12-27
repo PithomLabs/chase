@@ -53,8 +53,8 @@ func main() {
 		if err != nil {
 			log.Fatalf("chase-provider-worker: %v", err)
 		}
-		stripe, err = providers.NewLiveStripeOps(os.Getenv("STRIPE_SECRET_KEY"), os.Getenv("STRIPE_PRICE_ID"),
-			os.Getenv("STRIPE_SUCCESS_URL"), os.Getenv("STRIPE_CANCEL_URL"))
+		stripe, err = providers.NewLiveStripeOpsWithBase(os.Getenv("STRIPE_SECRET_KEY"), os.Getenv("STRIPE_PRICE_ID"),
+			os.Getenv("STRIPE_SUCCESS_URL"), os.Getenv("STRIPE_CANCEL_URL"), os.Getenv("STRIPE_API_BASE_URL"))
 		if err != nil {
 			log.Fatalf("chase-provider-worker: %v", err)
 		}

@@ -45,17 +45,42 @@ func newLiveRequest(ctx context.Context, method, endpoint, bearer string, body i
 	return req, nil
 }
 
+// isSpriteGatewayURL reports whether raw is a Fly Sprite internal connector
+// gateway URL. Only this exact internal origin may be used without a bearer
+// credential (the gateway attaches the provider credential inside the Sprite).
+func isSpriteGatewayURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "http" || !strings.EqualFold(u.Hostname(), "sprite.internal") {
+		return false
+	}
+	return strings.HasPrefix(u.Path, "/v1/gateway/")
+}
+
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "http" {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
 // --- Box ---
 
 type LiveBoxOps struct {
 	Token     string
 	BaseURL   string
 	UploadURL string
+	gateway   bool
 }
 
 func NewLiveBoxOps(token, baseURL, uploadURL string) (*LiveBoxOps, error) {
+	gateway := false
 	if strings.TrimSpace(token) == "" {
-		return nil, fmt.Errorf("live Box ops require BOX_ACCESS_TOKEN")
+		if baseURL == "" || uploadURL == "" || !isSpriteGatewayURL(baseURL) || !isSpriteGatewayURL(uploadURL) {
+			return nil, fmt.Errorf("live Box ops require BOX_ACCESS_TOKEN or trusted Fly connector gateway URLs")
+		}
+		gateway = true
 	}
 	if baseURL == "" {
 		baseURL = "https://api.box.com/2.0"
@@ -63,11 +88,21 @@ func NewLiveBoxOps(token, baseURL, uploadURL string) (*LiveBoxOps, error) {
 	if uploadURL == "" {
 		uploadURL = "https://upload.box.com/api/2.0/files/content"
 	}
-	return &LiveBoxOps{Token: token, BaseURL: strings.TrimRight(baseURL, "/"), UploadURL: uploadURL}, nil
+	if gateway && (!isSpriteGatewayURL(baseURL) || !isSpriteGatewayURL(uploadURL)) {
+		return nil, fmt.Errorf("live Box connector gateway URL invalid")
+	}
+	return &LiveBoxOps{Token: token, BaseURL: strings.TrimRight(baseURL, "/"), UploadURL: uploadURL, gateway: gateway}, nil
+}
+
+func (b *LiveBoxOps) bearer() string {
+	if b.gateway {
+		return ""
+	}
+	return b.Token
 }
 
 func (b *LiveBoxOps) getJSON(ctx context.Context, endpoint string, out any) error {
-	httpReq, err := newLiveRequest(ctx, http.MethodGet, endpoint, b.Token, nil, "")
+	httpReq, err := newLiveRequest(ctx, http.MethodGet, endpoint, b.bearer(), nil, "")
 	if err != nil {
 		return err
 	}
@@ -144,7 +179,7 @@ func (b *LiveBoxOps) Verify(ctx context.Context, req BoxVerifyRequest) (BoxVerif
 		return BoxVerifyResponse{}, fmt.Errorf("box: file is outside the registered tenant root")
 	}
 	endpoint := b.BaseURL + "/files/" + url.PathEscape(req.BoxFileID) + "/content?version=" + url.QueryEscape(req.BoxVersionID)
-	httpReq, err := newLiveRequest(ctx, http.MethodGet, endpoint, b.Token, nil, "")
+	httpReq, err := newLiveRequest(ctx, http.MethodGet, endpoint, b.bearer(), nil, "")
 	if err != nil {
 		return BoxVerifyResponse{}, err
 	}
@@ -191,7 +226,7 @@ func (b *LiveBoxOps) UploadIndex(ctx context.Context, req BoxUploadIndexRequest)
 	}
 	_, _ = io.WriteString(part, req.Content)
 	_ = mw.Close()
-	httpReq, err := newLiveRequest(ctx, http.MethodPost, b.UploadURL, b.Token, &buf, mw.FormDataContentType())
+	httpReq, err := newLiveRequest(ctx, http.MethodPost, b.UploadURL, b.bearer(), &buf, mw.FormDataContentType())
 	if err != nil {
 		return BoxUploadIndexResponse{}, err
 	}
@@ -226,63 +261,124 @@ func (b *LiveBoxOps) UploadIndex(ctx context.Context, req BoxUploadIndexRequest)
 type LivePineconeOps struct {
 	APIKey    string
 	IndexHost string
-	Namespace string
+	gateway   bool
 }
 
 func NewLivePineconeOps(apiKey, indexHost string) (*LivePineconeOps, error) {
-	if strings.TrimSpace(apiKey) == "" || strings.TrimSpace(indexHost) == "" {
-		return nil, fmt.Errorf("live Pinecone ops require PINECONE_API_KEY and PINECONE_INDEX_HOST")
+	host := strings.TrimSpace(indexHost)
+	if host == "" {
+		return nil, fmt.Errorf("live Pinecone ops require PINECONE_INDEX_HOST")
 	}
-	host := strings.TrimRight(indexHost, "/")
-	if !strings.HasPrefix(host, "http://") && !strings.HasPrefix(host, "https://") {
-		host = "https://" + host
+	gateway := isSpriteGatewayURL(host)
+	if strings.TrimSpace(apiKey) == "" && !gateway {
+		return nil, fmt.Errorf("live Pinecone ops require PINECONE_API_KEY or trusted Fly connector gateway URL")
 	}
-	return &LivePineconeOps{APIKey: apiKey, IndexHost: host}, nil
+	if !gateway {
+		if !strings.HasPrefix(host, "http://") && !strings.HasPrefix(host, "https://") {
+			host = "https://" + host
+		}
+		if strings.HasPrefix(host, "http://") && !isLoopbackURL(host) {
+			return nil, fmt.Errorf("live Pinecone index host must use HTTPS")
+		}
+	}
+	host = strings.TrimRight(host, "/")
+	return &LivePineconeOps{APIKey: apiKey, IndexHost: host, gateway: gateway}, nil
+}
+
+func (p *LivePineconeOps) requestHeaders() map[string]string {
+	h := map[string]string{"X-Pinecone-Api-Version": "2026-10"}
+	if !p.gateway && strings.TrimSpace(p.APIKey) != "" {
+		h["Api-Key"] = p.APIKey
+	}
+	return h
+}
+
+func (p *LivePineconeOps) doJSON(ctx context.Context, endpoint string, body []byte, out any) error {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	for k, v := range p.requestHeaders() {
+		httpReq.Header.Set(k, v)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json")
+	resp, err := liveClient().Do(httpReq)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &ProviderHTTPError{Op: "pinecone.request", Status: resp.StatusCode, Body: truncateBody(raw)}
+	}
+	if out != nil {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return fmt.Errorf("pinecone: malformed JSON response: %w", err)
+		}
+	}
+	return nil
+}
+
+// PineconeDocument is one Documents API record with CHASE provenance fields.
+type PineconeDocument struct {
+	ID           string `json:"_id"`
+	Text         string `json:"text"`
+	TenantID     string `json:"tenant_id"`
+	DocumentID   string `json:"document_id"`
+	BoxFileID    string `json:"box_file_id"`
+	BoxVersionID string `json:"box_version_id"`
+	ContentHash  string `json:"content_hash"`
+	ChunkID      string `json:"chunk_id"`
+	Page         int    `json:"page"`
+	Section      string `json:"section"`
+	ChunkIndex   int    `json:"chunk_index"`
+}
+
+// BuildPineconeUpsertDocuments validates records and returns the Documents API
+// upsert request body (all provenance fields stored as document metadata).
+func BuildPineconeUpsertDocuments(tenant string, records []VectorRecord) ([]byte, error) {
+	if strings.TrimSpace(tenant) == "" {
+		return nil, fmt.Errorf("pinecone: tenant required")
+	}
+	docs := make([]PineconeDocument, 0, len(records))
+	for _, r := range records {
+		if r.ID == "" || r.ChunkID == "" || r.DocumentID == "" || r.BoxFileID == "" ||
+			r.BoxVersionID == "" || r.ContentHash == "" || r.Page < 1 || strings.TrimSpace(r.Section) == "" ||
+			strings.TrimSpace(r.Text) == "" {
+			return nil, fmt.Errorf("pinecone: record missing required provenance metadata")
+		}
+		docs = append(docs, PineconeDocument{
+			ID: r.ID, Text: r.Text, TenantID: tenant, DocumentID: r.DocumentID,
+			BoxFileID: r.BoxFileID, BoxVersionID: r.BoxVersionID, ContentHash: r.ContentHash,
+			ChunkID: r.ChunkID, Page: r.Page, Section: r.Section, ChunkIndex: r.ChunkIndex,
+		})
+	}
+	return json.Marshal(map[string]any{"documents": docs})
 }
 
 func (p *LivePineconeOps) Upsert(ctx context.Context, req PineconeUpsertRequest) (PineconeUpsertResponse, error) {
 	if req.Namespace == "" {
 		return PineconeUpsertResponse{}, fmt.Errorf("pinecone: namespace required")
 	}
-	type record struct {
-		ID       string            `json:"id"`
-		Values   []float64         `json:"values,omitempty"`
-		Metadata map[string]string `json:"metadata,omitempty"`
-		Text     string            `json:"text,omitempty"`
-	}
-	// Pinecone-hosted integrated inference accepts text records through the
-	// records API. The exact index endpoint/profile is deployment configuration.
-	recs := make([]record, 0, len(req.Records))
-	for _, r := range req.Records {
-		if r.ID == "" || r.ChunkID == "" || r.DocumentID == "" || r.BoxFileID == "" ||
-			r.BoxVersionID == "" || r.ContentHash == "" || r.Page < 1 || strings.TrimSpace(r.Section) == "" {
-			return PineconeUpsertResponse{}, fmt.Errorf("pinecone: record missing required provenance metadata")
-		}
-		recs = append(recs, record{ID: r.ID, Text: r.Text, Metadata: map[string]string{
-			"tenant_id": req.TenantID, "document_id": r.DocumentID,
-			"box_file_id": r.BoxFileID, "box_version_id": r.BoxVersionID,
-			"content_hash": r.ContentHash, "chunk_id": r.ChunkID,
-			"page": strconv.Itoa(r.Page), "section": r.Section,
-			"chunk_index": strconv.Itoa(r.ChunkIndex),
-		}})
-	}
-	body, _ := json.Marshal(map[string]any{"records": recs, "namespace": req.Namespace})
-	endpoint := p.IndexHost + "/records/namespaces/" + url.PathEscape(req.Namespace) + "/upsert"
-	httpReq, err := newLiveRequest(ctx, http.MethodPost, endpoint, p.APIKey, bytes.NewReader(body), "application/json")
+	body, err := BuildPineconeUpsertDocuments(req.TenantID, req.Records)
 	if err != nil {
 		return PineconeUpsertResponse{}, err
 	}
-	httpReq.Header.Set("Api-Key", p.APIKey)
-	resp, err := liveClient().Do(httpReq)
-	if err != nil {
+	endpoint := p.IndexHost + "/namespaces/" + url.PathEscape(req.Namespace) + "/documents/upsert"
+	var out struct {
+		UpsertedCount *int `json:"upserted_count"`
+	}
+	if err := p.doJSON(ctx, endpoint, body, &out); err != nil {
 		return PineconeUpsertResponse{}, err
 	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return PineconeUpsertResponse{}, &ProviderHTTPError{Op: "pinecone.upsert", Status: resp.StatusCode, Body: truncateBody(raw)}
+	if out.UpsertedCount != nil && *out.UpsertedCount != len(req.Records) {
+		return PineconeUpsertResponse{}, fmt.Errorf("pinecone: upsert count mismatch: got %d want %d", *out.UpsertedCount, len(req.Records))
 	}
-	return PineconeUpsertResponse{Upserted: len(recs)}, nil
+	return PineconeUpsertResponse{Upserted: len(req.Records)}, nil
 }
 
 func (p *LivePineconeOps) Query(ctx context.Context, req PineconeQueryRequest) (PineconeQueryResponse, error) {
@@ -291,70 +387,55 @@ func (p *LivePineconeOps) Query(ctx context.Context, req PineconeQueryRequest) (
 		top = 4
 	}
 	body, _ := json.Marshal(map[string]any{
-		"query": map[string]any{
-			"inputs": map[string]any{"text": req.Query},
-			"top_k":  top,
+		"score_by": []map[string]any{{
+			"type": "text", "fields": []string{"text"}, "query": req.Query,
+		}},
+		"top_k":  top,
+		"filter": map[string]any{"tenant_id": map[string]any{"$eq": req.TenantID}},
+		"include_fields": []string{
+			"text", "tenant_id", "document_id", "box_file_id", "box_version_id",
+			"content_hash", "chunk_id", "page", "section",
 		},
-		"namespace": req.Namespace,
-		"filter":    map[string]any{"tenant_id": map[string]any{"$eq": req.TenantID}},
 	})
-	endpoint := p.IndexHost + "/records/namespaces/" + url.PathEscape(req.Namespace) + "/search"
-	httpReq, err := newLiveRequest(ctx, http.MethodPost, endpoint, p.APIKey, bytes.NewReader(body), "application/json")
-	if err != nil {
-		return PineconeQueryResponse{}, err
-	}
-	httpReq.Header.Set("Api-Key", p.APIKey)
-	resp, err := liveClient().Do(httpReq)
-	if err != nil {
-		return PineconeQueryResponse{}, err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return PineconeQueryResponse{}, &ProviderHTTPError{Op: "pinecone.query", Status: resp.StatusCode, Body: truncateBody(raw)}
-	}
+	endpoint := p.IndexHost + "/namespaces/" + url.PathEscape(req.Namespace) + "/documents/search"
 	var doc struct {
-		Result struct {
-			Hits []struct {
-				ID     string         `json:"_id"`
-				Score  float64        `json:"_score"`
-				Fields map[string]any `json:"fields"`
-			} `json:"hits"`
-		} `json:"result"`
+		Matches []map[string]any `json:"matches"`
 	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return PineconeQueryResponse{}, fmt.Errorf("pinecone: malformed query response: %w", err)
+	if err := p.doJSON(ctx, endpoint, body, &doc); err != nil {
+		return PineconeQueryResponse{}, err
 	}
 	out := PineconeQueryResponse{}
-	for _, hit := range doc.Result.Hits {
-		if hit.ID == "" || hit.Fields == nil {
-			return PineconeQueryResponse{}, fmt.Errorf("pinecone: partial hit missing id/fields")
-		}
+	for _, hit := range doc.Matches {
 		str := func(k string) string {
-			if v, ok := hit.Fields[k].(string); ok {
+			if v, ok := hit[k].(string); ok {
 				return v
 			}
 			return ""
 		}
-		if str("tenant_id") != req.TenantID {
-			return PineconeQueryResponse{}, fmt.Errorf("pinecone: hit tenant metadata mismatch")
+		id := str("_id")
+		score := 0.0
+		if v, ok := hit["_score"].(float64); ok {
+			score = v
 		}
 		page := 0
-		switch v := hit.Fields["page"].(type) {
+		switch v := hit["page"].(type) {
 		case float64:
 			page = int(v)
 		case string:
 			page, _ = strconv.Atoi(v)
 		}
+		if str("tenant_id") != req.TenantID {
+			return PineconeQueryResponse{}, fmt.Errorf("pinecone: hit tenant metadata mismatch")
+		}
 		cand := PineconeCandidate{
-			ID: hit.ID, ChunkID: str("chunk_id"), Score: hit.Score, Text: str("text"),
+			ID: id, ChunkID: str("chunk_id"), Score: score, Text: str("text"),
 			DocumentID: str("document_id"), BoxFileID: str("box_file_id"),
 			BoxVersionID: str("box_version_id"), ContentHash: str("content_hash"),
 			Page: page, Section: str("section"),
 		}
-		if cand.ChunkID == "" || cand.Text == "" || cand.DocumentID == "" || cand.BoxFileID == "" ||
+		if id == "" || cand.ChunkID == "" || cand.Text == "" || cand.DocumentID == "" || cand.BoxFileID == "" ||
 			cand.BoxVersionID == "" || cand.ContentHash == "" || cand.Page < 1 || cand.Section == "" {
-			return PineconeQueryResponse{}, fmt.Errorf("pinecone: hit %q missing required provenance metadata", hit.ID)
+			return PineconeQueryResponse{}, fmt.Errorf("pinecone: hit missing required provenance metadata")
 		}
 		out.Candidates = append(out.Candidates, cand)
 	}
@@ -368,11 +449,28 @@ type LiveStripeOps struct {
 	PriceID    string
 	SuccessURL string
 	CancelURL  string
+	baseURL    string
+	gateway    bool
 }
 
 func NewLiveStripeOps(secretKey, priceID, successURL, cancelURL string) (*LiveStripeOps, error) {
-	if strings.TrimSpace(secretKey) == "" || strings.TrimSpace(priceID) == "" {
-		return nil, fmt.Errorf("live Stripe ops require STRIPE_SECRET_KEY and STRIPE_PRICE_ID")
+	return NewLiveStripeOpsWithBase(secretKey, priceID, successURL, cancelURL, "https://api.stripe.com")
+}
+
+func NewLiveStripeOpsWithBase(secretKey, priceID, successURL, cancelURL, baseURL string) (*LiveStripeOps, error) {
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if baseURL == "" {
+		baseURL = "https://api.stripe.com"
+	}
+	gateway := isSpriteGatewayURL(baseURL)
+	if strings.TrimSpace(priceID) == "" {
+		return nil, fmt.Errorf("live Stripe ops require STRIPE_PRICE_ID")
+	}
+	if strings.TrimSpace(secretKey) == "" && !gateway {
+		return nil, fmt.Errorf("live Stripe ops require STRIPE_SECRET_KEY or trusted Fly connector gateway URL")
+	}
+	if !gateway && !strings.HasPrefix(baseURL, "https://") && !isLoopbackURL(baseURL) {
+		return nil, fmt.Errorf("live Stripe API base URL must use HTTPS")
 	}
 	if successURL == "" {
 		successURL = "https://example.invalid/chase/stripe/success"
@@ -380,7 +478,7 @@ func NewLiveStripeOps(secretKey, priceID, successURL, cancelURL string) (*LiveSt
 	if cancelURL == "" {
 		cancelURL = "https://example.invalid/chase/stripe/cancel"
 	}
-	return &LiveStripeOps{SecretKey: secretKey, PriceID: priceID, SuccessURL: successURL, CancelURL: cancelURL}, nil
+	return &LiveStripeOps{SecretKey: secretKey, PriceID: priceID, SuccessURL: successURL, CancelURL: cancelURL, baseURL: baseURL, gateway: gateway}, nil
 }
 
 func (s *LiveStripeOps) CreateCheckout(ctx context.Context, req StripeCheckoutRequest) (StripeCheckoutResponse, error) {
@@ -393,8 +491,16 @@ func (s *LiveStripeOps) CreateCheckout(ctx context.Context, req StripeCheckoutRe
 		"customer_email":          {req.ClientEmail},
 		"metadata[tenant_id]":     {req.TenantID},
 	}
-	httpReq, err := newLiveRequest(ctx, http.MethodPost, "https://api.stripe.com/v1/checkout/sessions",
-		s.SecretKey, strings.NewReader(form.Encode()), "application/x-www-form-urlencoded")
+	base := s.baseURL
+	if base == "" {
+		base = "https://api.stripe.com"
+	}
+	bearer := s.SecretKey
+	if s.gateway {
+		bearer = ""
+	}
+	httpReq, err := newLiveRequest(ctx, http.MethodPost, base+"/v1/checkout/sessions",
+		bearer, strings.NewReader(form.Encode()), "application/x-www-form-urlencoded")
 	if err != nil {
 		return StripeCheckoutResponse{}, err
 	}
@@ -420,26 +526,48 @@ func (s *LiveStripeOps) CreateCheckout(ctx context.Context, req StripeCheckoutRe
 // --- Resend ---
 
 type LiveResendOps struct {
-	APIKey string
-	From   string
+	APIKey  string
+	From    string
+	baseURL string
+	gateway bool
 }
 
 func NewLiveResendOps(apiKey, from string) (*LiveResendOps, error) {
-	if strings.TrimSpace(apiKey) == "" {
-		return nil, fmt.Errorf("live Resend ops require RESEND_API_KEY")
+	return NewLiveResendOpsWithBase(apiKey, from, "https://api.resend.com")
+}
+
+func NewLiveResendOpsWithBase(apiKey, from, baseURL string) (*LiveResendOps, error) {
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if baseURL == "" {
+		baseURL = "https://api.resend.com"
+	}
+	gateway := isSpriteGatewayURL(baseURL)
+	if strings.TrimSpace(apiKey) == "" && !gateway {
+		return nil, fmt.Errorf("live Resend ops require RESEND_API_KEY or trusted Fly connector gateway URL")
+	}
+	if !gateway && !strings.HasPrefix(baseURL, "https://") && !isLoopbackURL(baseURL) {
+		return nil, fmt.Errorf("live Resend API base URL must use HTTPS")
 	}
 	if from == "" {
 		from = "CHASE <notifications@example.invalid>"
 	}
-	return &LiveResendOps{APIKey: apiKey, From: from}, nil
+	return &LiveResendOps{APIKey: apiKey, From: from, baseURL: baseURL, gateway: gateway}, nil
 }
 
 func (r *LiveResendOps) SendApprovalNeeded(ctx context.Context, req ResendMessage) (ResendResponse, error) {
 	body, _ := json.Marshal(map[string]any{
 		"from": r.From, "to": []string{req.To}, "subject": req.Subject, "text": req.Text,
 	})
-	httpReq, err := newLiveRequest(ctx, http.MethodPost, "https://api.resend.com/emails",
-		r.APIKey, bytes.NewReader(body), "application/json")
+	base := r.baseURL
+	if base == "" {
+		base = "https://api.resend.com"
+	}
+	bearer := r.APIKey
+	if r.gateway {
+		bearer = ""
+	}
+	httpReq, err := newLiveRequest(ctx, http.MethodPost, base+"/emails",
+		bearer, bytes.NewReader(body), "application/json")
 	if err != nil {
 		return ResendResponse{}, err
 	}

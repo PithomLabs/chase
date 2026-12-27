@@ -34,7 +34,7 @@ func main() {
 		backend = providers.NewLocalResendOps()
 		log.Printf("chase-notification-worker mode=local (reference fixtures; NOT LIVE)")
 	case "live":
-		backend, err = providers.NewLiveResendOps(os.Getenv("RESEND_API_KEY"), os.Getenv("RESEND_FROM"))
+		backend, err = providers.NewLiveResendOpsWithBase(os.Getenv("RESEND_API_KEY"), os.Getenv("RESEND_FROM"), os.Getenv("RESEND_API_BASE_URL"))
 		if err != nil {
 			log.Fatalf("chase-notification-worker: %v", err)
 		}
