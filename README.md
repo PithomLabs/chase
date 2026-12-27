@@ -33,12 +33,17 @@ approved Gmail send. Stripe and Resend are separate supporting demonstrations.
 - `cmd/chase-provider-worker/` — Box / Pinecone / Stripe constrained worker
 - `cmd/chase-notification-worker/` — Resend-only notification worker
 - `cmd/chase-inference-worker/` — model-only inference worker
+- `cmd/chase-config/` — agent-managed external config init/validate/status/render/plan
+- `cmd/chase-provision/` — gated Fly/Neon provisioning and live operations helpers
+- `cmd/chase-keygen/` — 0600 Ed25519 identity generator for Core/Agent
 - `internal/domain/` — pure business vocabulary and rules
 - `internal/store/` — PostgreSQL schema, migrations, RLS, repository
 - `internal/app/` — Miniapp Studio API v3 registration and approval Flow
 - `internal/host/` — Core composition, HTTP API, sessions, seed
 - `internal/providers/` — ordinary Go provider extensions and worker contracts
 - `internal/security/` — Gmail token vault and Core/Agent Ed25519 service tokens
+- `internal/ownerconfig/` — versioned config manifest parser/validator/service renderer
+- `internal/provisioning/` — Fly/Neon provisioning helpers (secrets via stdin only)
 - `internal/evidence/` — deterministic PDF extraction and demo corpus
 - `internal/agent/` — Role 2a long-poll and proposal runner
 - `docs/` — instruction discovery, architecture record, corpus notes
@@ -57,10 +62,23 @@ task test:race:db   # full race suite on disposable Docker PostgreSQL 18
 task acceptance      # golden path + RLS + blocked reasons + webhooks
 task evidence        # capture local acceptance evidence under plans/evidence/
 task corpus:verify   # deterministic corpus metadata
+task config:test     # external config/provisioning isolation tests
 task live:preflight  # CONFIGURED/MISSING/INVALID setting names only (never prints values)
 task keys:provision  # agent-run Core/Agent Ed25519 provisioning (never prints keys)
 task owner:fly-auth  # browser-mediated Fly auth fallback initiated by coding agent
+task owner:config:init      # agent-managed external config population
+task owner:config:validate  # live config validation (names/status only)
+task owner:live:plan        # read-only provisioning/deployment plan
+task owner:full-setup       # validate + plan, then stop for Owner authorization
 ```
+
+External live/local configuration lives outside the repository at
+`~/.chase/live.env` and `~/.chase/local.env` (0600), managed by the coding
+agent from authorized platform/connector/OAuth sources; generated identities
+live in `~/.chase/keys/`. The versioned non-secret manifest is
+`config/chase-config.json`. The Owner never edits `.env`, runs terminal
+commands, or copies credentials. `owner:full-setup` and all live mutation tasks
+require explicit Owner authorization after the read-only plan.
 
 The UI has a local headless-Chrome smoke test (`TestBrowserSmokeSignInPermissionAndCaseStates`)
 using the environment's existing Chrome binary; if unavailable it skips with a
@@ -101,13 +119,16 @@ Webhooks: `STRIPE_WEBHOOK_SECRET`, `RESEND_WEBHOOK_SECRET`.
 
 - The Owner is browser/chat-only; Taskfile commands are coding-agent operations. No Owner CLI or secret entry is required.
 - Live Fly/Neon/OIDC/Box/Pinecone/Stripe/Resend/Gmail paths are NOT RUN in
-  the sandbox without owner credentials.
+  the sandbox without owner credentials; provisioning and deployment targets
+  fail closed without authorized platform access and explicit approval.
+- Option A bounded Core-owned Gmail OAuth transport is implemented and locally
+  tested; live send remains disabled until all four Owner/live gates pass.
 - Gmail send is wired through the API v3 `sdk.Flow` + `sdk.TxApprovalAs` +
-  `sdk.Effect` path. Gmail retrieval is implemented as a Core-owned extension
-  (`internal/host/gmail.go`). The published v0.2.12 `sdk.ReadCapability` path
-  does not carry fx credential minting; the live Gmail credential decision
-  remains an owner decision per the review (Option A temporary Core-owned Gmail
-  transport exception vs Option B reduced no-send demo).
+  `sdk.Effect` path. Option A uses the isolated bounded Core-owned Gmail OAuth
+  transport adapter because Miniapp Studio's generic `fx.Conn` intentionally
+  rejects caller-supplied Authorization headers. Gmail retrieval remains a
+  Core-owned extension (`internal/host/gmail.go`). Option B is an explicit
+  fallback decision, not an automatic switch.
 - The local worker backends are explicitly labelled local reference fixtures;
   they are never reported as live provider success.
 - The published t1 v0.2.12 module contains a test-only import of the retired root

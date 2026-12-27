@@ -317,6 +317,81 @@ func TestLiveInferenceRejectsMalformedModelOutput(t *testing.T) {
 	}
 }
 
+func TestGmailCapabilityOptionAUsesAuthorizationHeaderAndSurfacesRecorderFailure(t *testing.T) {
+	var sendAuth, reconcileAuth string
+	var mu sync.Mutex
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if r.Method == http.MethodPost {
+			sendAuth = r.Header.Get("Authorization")
+		} else {
+			reconcileAuth = r.Header.Get("Authorization")
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`{"messages":[{"id":"gm-1","threadId":"th-1"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"gm-1","threadId":"th-1"}`))
+	}))
+	defer ts.Close()
+	conn, err := fxConnForTest(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cap := NewGmailSendCapability()
+	cap.AccessToken = func(context.Context, string) (string, error) { return "option-a-token", nil }
+	cap.Transport = NewGmailTransport(ts.URL, &http.Client{Timeout: 5 * time.Second})
+	req := GmailSendRequest{
+		TenantID: "t1", InvoiceID: "i1", ApprovalID: "a1", ProposalID: "p1",
+		Recipient: "billing@acme.test", Subject: "Re: Invoice", Body: "Hello",
+		MessageID: "m1@chase.local",
+	}
+	resp, err := cap.Call(context.Background(), conn, req, "effect-1")
+	if err != nil || resp.Status != "applied" {
+		t.Fatalf("Option A send = %+v, %v", resp, err)
+	}
+	if _, outcome, err := cap.Reconcile(context.Background(), conn, req, "effect-1"); err != nil || outcome != sdk.OutcomeApplied {
+		t.Fatalf("Option A reconcile outcome=%v err=%v", outcome, err)
+	}
+	mu.Lock()
+	if sendAuth != "Bearer option-a-token" || reconcileAuth != "Bearer option-a-token" {
+		t.Fatalf("auth headers send=%q reconcile=%q", sendAuth, reconcileAuth)
+	}
+	mu.Unlock()
+	// Missing token is a definite not-applied auth failure, not an unknown send.
+	capBad := NewGmailSendCapability()
+	capBad.AccessToken = func(context.Context, string) (string, error) { return "", errors.New("vault unavailable") }
+	capBad.Transport = NewGmailTransport(ts.URL, &http.Client{Timeout: 5 * time.Second})
+	if _, err := capBad.Call(context.Background(), conn, req, "effect-2"); err == nil || capBad.Classify(err) != sdk.OutcomeNotApplied {
+		t.Fatalf("missing token err=%v classify=%v", err, capBad.Classify(err))
+	}
+	// Recorder persistence failures must be surfaced, not silently discarded.
+	badJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"only-id"}`))
+	}))
+	defer badJSON.Close()
+	badConn, _ := fxConnForTest(badJSON.URL)
+	capRec := NewGmailSendCapability()
+	capRec.UnknownRecorder = func(context.Context, GmailSendRequest, string, string) error {
+		return errors.New("db unavailable")
+	}
+	if _, err := capRec.Call(context.Background(), badConn, req, "effect-3"); err == nil || !strings.Contains(err.Error(), "outcome persistence failed") {
+		t.Fatalf("recorder failure not surfaced: %v", err)
+	}
+	// A post-call attempt-recorder failure is surfaced as an error (so Flow
+	// cannot treat the send as silently confirmed).
+	capAppliedRec := NewGmailSendCapability()
+	capAppliedRec.AppliedAttemptRecorder = func(context.Context, GmailSendRequest, GmailSendResponse) error {
+		return errors.New("attempt db unavailable")
+	}
+	if _, err := capAppliedRec.Call(context.Background(), conn, req, "effect-4"); err == nil || !strings.Contains(err.Error(), "persist provider attempt") {
+		t.Fatalf("post-call attempt persistence failure not surfaced: %v", err)
+	}
+}
+
 func TestGmailCapabilityRejectsHeaderInjection(t *testing.T) {
 	hits := 0
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

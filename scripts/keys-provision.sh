@@ -24,11 +24,18 @@ fi
 : "${CHASE_NOTIFICATION_WORKER_APP:?CHASE_NOTIFICATION_WORKER_APP app name required}"
 : "${CHASE_INFERENCE_WORKER_APP:?CHASE_INFERENCE_WORKER_APP app name required}"
 
-TMPDIR_KEYS="$(mktemp -d "${TMPDIR:-/tmp}/chase-keys.XXXXXX")"
-cleanup() { rm -rf "$TMPDIR_KEYS"; }
-trap cleanup EXIT
-chmod 700 "$TMPDIR_KEYS"
-go run ./cmd/chase-keygen -dir "$TMPDIR_KEYS" -kid "${CHASE_CORE_SIGNING_KID:-core-v1}"
+CONFIG_DIR="${CHASE_CONFIG_DIR:-$HOME/.chase}"
+if [ -f "$CONFIG_DIR/keys/core.env" ] && [ -f "$CONFIG_DIR/keys/agent.env" ] && [ -f "$CONFIG_DIR/keys/workers.env" ]; then
+  TMPDIR_KEYS="$CONFIG_DIR/keys"
+  cleanup() { :; }
+  trap cleanup EXIT
+else
+  TMPDIR_KEYS="$(mktemp -d "${TMPDIR:-/tmp}/chase-keys.XXXXXX")"
+  cleanup() { rm -rf "$TMPDIR_KEYS"; }
+  trap cleanup EXIT
+  chmod 700 "$TMPDIR_KEYS"
+  go run ./cmd/chase-keygen -dir "$TMPDIR_KEYS" -kid "${CHASE_CORE_SIGNING_KID:-core-v1}"
+fi
 
 # fly secrets import reads KEY=VALUE lines from stdin; secret values never enter
 # argv or output.

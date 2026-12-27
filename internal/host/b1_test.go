@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,8 @@ import (
 	"github.com/pithomlabs/chase/internal/app"
 	"github.com/pithomlabs/chase/internal/domain"
 	"github.com/pithomlabs/chase/internal/providers"
+	"github.com/pithomlabs/chase/internal/security"
+	"github.com/pithomlabs/chase/internal/store"
 )
 
 func waitDashboardState(t *testing.T, gw *goldenWorld, sess, wantState, wantReason string) domain.DashboardState {
@@ -84,6 +87,16 @@ func TestGmail4xxIsNotAppliedFailsWithoutUnknownOrAutomaticRetry(t *testing.T) {
 		`SELECT count(*) FROM chase_audit_records WHERE tenant_id=$1 AND action='gmail.not_applied'`,
 		DemoTenantID).Scan(&audits); err != nil || audits != 1 {
 		t.Fatalf("not_applied audits = %d err=%v, want 1", audits, err)
+	}
+	var actionEffect, attemptOutcome string
+	if err := gw.host.Pool.QueryRow(context.Background(),
+		`SELECT x.effect_id, a.outcome FROM chase_external_actions x
+LEFT JOIN chase_gmail_send_attempts a ON a.tenant_id=x.tenant_id AND a.action_id=x.id
+WHERE x.tenant_id=$1 AND x.approval_id=$2`, DemoTenantID, approval.ID).Scan(&actionEffect, &attemptOutcome); err != nil {
+		t.Fatal(err)
+	}
+	if actionEffect == "" || attemptOutcome != "not_applied" {
+		t.Fatalf("not_applied evidence = effect=%q attempt=%q", actionEffect, attemptOutcome)
 	}
 	var receipt struct {
 		ProviderRef string
@@ -171,6 +184,67 @@ WHERE tenant_id=$1 AND effect_id=$2`, DemoTenantID, state.Action.EffectID).
 	time.Sleep(400 * time.Millisecond)
 	if gw.gmailHits.Load() != 1 {
 		t.Fatalf("Gmail retried after reconcile-applied: hits=%d", gw.gmailHits.Load())
+	}
+}
+
+func TestOptionAGmailSendInjectsCoreOwnedAuthorizationHeader(t *testing.T) {
+	gw := newGoldenWorldWithConfig(t, func(c *Config) {
+		c.GmailSendMode = "option-a"
+	})
+	sess, approval := gw.driveRole2AToApproval(t)
+	setupConnectedGmailForTest(t, gw)
+	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
+		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
+	}, nil); code != http.StatusOK {
+		t.Fatalf("approve HTTP %d", code)
+	}
+	state := waitDashboardState(t, gw, sess, "completed", "")
+	if state.Action == nil || state.Action.Status != domain.ActionApplied {
+		t.Fatalf("option-a action = %+v", state.Action)
+	}
+	if gw.gmailHits.Load() != 1 {
+		t.Fatalf("Gmail send hits = %d, want 1", gw.gmailHits.Load())
+	}
+	gw.gmailMu.Lock()
+	defer gw.gmailMu.Unlock()
+	if len(gw.gmailSendAuth) != 1 || gw.gmailSendAuth[0] != "Bearer test-access-token" {
+		t.Fatalf("Option A send Authorization header = %q, want Bearer test-access-token", gw.gmailSendAuth)
+	}
+}
+
+func TestOptionAGmailTokenRefreshFailureIsNotApplied(t *testing.T) {
+	gw := newGoldenWorldWithConfig(t, func(c *Config) {
+		c.GmailSendMode = "option-a"
+	})
+	h := gw.host
+	ctx := context.Background()
+	sess, approval := gw.driveRole2AToApproval(t)
+	// A failing token endpoint must prevent any provider send attempt.
+	failToken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+	}))
+	defer failToken.Close()
+	h.Cfg.GoogleTokenURL = failToken.URL
+	enc, ver, err := h.Vault.Encrypt([]byte("bad-refresh-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InTenantTx(ctx, h.Pool, DemoTenantID, func(db store.DB) error {
+		return store.UpsertGmailConnection(ctx, db, DemoTenantID, h.Cfg.OwnerEmail,
+			security.EncodeCiphertext(enc), ver, "connected")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
+		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
+	}, nil); code != http.StatusOK {
+		t.Fatalf("approve HTTP %d", code)
+	}
+	waitActionStatus(t, gw, approval.ID, domain.ActionFailed)
+	waitDashboardState(t, gw, sess, "blocked", domain.BlockedGmailNotApplied)
+	if gw.gmailHits.Load() != 0 {
+		t.Fatalf("Gmail provider called after token refresh failure: hits=%d", gw.gmailHits.Load())
 	}
 }
 

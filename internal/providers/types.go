@@ -4,6 +4,7 @@ package providers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -174,11 +175,27 @@ func (e *ProviderHTTPError) Error() string {
 	return fmt.Sprintf("provider %s: HTTP %d: %s", e.Op, e.Status, e.Body)
 }
 
+// ProviderAuthError reports that Core could not obtain provider credentials
+// before making the external call. It is a definite not-applied failure.
+type ProviderAuthError struct {
+	Op     string
+	Detail string
+}
+
+func (e *ProviderAuthError) Error() string {
+	return fmt.Sprintf("provider %s credentials unavailable: %s", e.Op, e.Detail)
+}
+
 func ClassifyProviderError(err error) sdk.Outcome {
 	if err == nil {
 		return sdk.OutcomeApplied
 	}
-	if pe, ok := err.(*ProviderHTTPError); ok {
+	var authErr *ProviderAuthError
+	if errors.As(err, &authErr) {
+		return sdk.OutcomeNotApplied
+	}
+	var pe *ProviderHTTPError
+	if errors.As(err, &pe) {
 		switch pe.Status {
 		case 400, 401, 403, 404:
 			return sdk.OutcomeNotApplied

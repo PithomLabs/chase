@@ -53,12 +53,12 @@ tasks:
   security:test:
     desc: Identity, durable JTI replay, component-token, Gmail and worker negative tests on disposable PostgreSQL 18
     cmds:
-      - ./scripts/test-db.sh -v -run 'TestOIDC|TestGoogleOIDC|TestCoreToken|TestComponentCannot|TestServiceTokenReplay|TestAgentRunTokensReplay|TestWorkerTokenReplay|TestProviderWorker|TestNotificationWorker|TestGmailOAuth|TestGmailDisconnectRequiresOwnerMembership|TestDashboardWithoutSession|TestCSRF|TestGmailCapabilityRejects'
+      - ./scripts/test-db.sh -v -run 'TestOIDC|TestGoogleOIDC|TestCoreToken|TestComponentCannot|TestServiceTokenReplay|TestAgentRunTokensReplay|TestWorkerTokenReplay|TestProviderWorker|TestNotificationWorker|TestGmailOAuth|TestGmailDisconnectRequiresOwnerMembership|TestDashboardWithoutSession|TestCSRF|TestGmailCapabilityRejects|TestOptionA|TestGmailSweepPromotes|TestGmailMatchCaseThread|TestGmailSyncAndStripeHTTP|TestGmail4xx|TestGmailMissingThread|TestGmailUnknown|TestGmailRestart'
 
   rls:test:
     desc: Full-table NOBYPASSRLS tenant isolation, composite FKs, and runtime role separation on disposable PostgreSQL 18
     cmds:
-      - ./scripts/test-db.sh -v -run 'TestFullTenantRLSMatrix|TestTenantRLSIsolation|TestVerifyRuntimeRole|TestBuildRequiresSeparate'
+      - ./scripts/test-db.sh -v -run 'TestFullTenantRLSMatrix|TestTenantRLSIsolation|TestRuntimeRoleCheckFailsClosedForPrivilegedOrOwnerRuntime|TestHostBuildRejectsUnsafeRuntimeRoles|TestBuildRequiresSeparate'
 
   admission:check:
     desc: P2-07 admission applicability check (standalone host is documented N/A)
@@ -87,9 +87,9 @@ tasks:
       - go run ./cmd/chase-agent
 
   worker:provider:
-    desc: Run constrained Provider Connector Worker
+    desc: Run constrained Provider Connector Worker in explicit local fixture mode
     cmds:
-      - go run ./cmd/chase-provider-worker
+      - CHASE_PROVIDER_MODE=local go run ./cmd/chase-provider-worker
 
   worker:provider:live:
     desc: Run Provider Worker in live mode (requires owner credentials)
@@ -97,9 +97,9 @@ tasks:
       - CHASE_PROVIDER_MODE=live go run ./cmd/chase-provider-worker
 
   worker:notification:
-    desc: Run constrained Notification Worker
+    desc: Run constrained Notification Worker in explicit local fixture mode
     cmds:
-      - go run ./cmd/chase-notification-worker
+      - CHASE_NOTIFICATION_MODE=local go run ./cmd/chase-notification-worker
 
   worker:notification:live:
     desc: Run Notification Worker in live mode (requires owner credentials)
@@ -107,9 +107,9 @@ tasks:
       - CHASE_NOTIFICATION_MODE=live go run ./cmd/chase-notification-worker
 
   worker:inference:
-    desc: Run constrained Inference Worker
+    desc: Run constrained Inference Worker in explicit local fixture mode
     cmds:
-      - go run ./cmd/chase-inference-worker
+      - CHASE_INFERENCE_MODE=local go run ./cmd/chase-inference-worker
 
   worker:inference:live:
     desc: Run Inference Worker in live mode (requires owner credentials)
@@ -130,6 +130,73 @@ tasks:
     desc: Coding-agent credential preflight; reports setting names and CONFIGURED/MISSING/INVALID only
     cmds:
       - ./scripts/live-preflight.sh
+
+  owner:config:init:
+    desc: Agent-run external live configuration initialization and authorized-source population (values never printed)
+    cmds:
+      - go run ./cmd/chase-config init --profile live
+  owner:config:validate:
+    desc: Validate external live configuration without printing values
+    cmds:
+      - go run ./cmd/chase-config validate --profile live
+  owner:config:status:
+    desc: Report CONFIGURED/MISSING/INVALID setting names for live configuration
+    cmds:
+      - go run ./cmd/chase-config status --profile live
+  owner:local:configure:
+    desc: Initialize and validate the external local profile (no live secrets loaded)
+    cmds:
+      - go run ./cmd/chase-config init --profile local
+      - go run ./cmd/chase-config validate --profile local
+  owner:local:verify:
+    desc: Run local static/hermetic/PG18/browser verification for the local profile
+    cmds:
+      - task: verify:db
+  owner:live:plan:
+    desc: Read-only live configuration/provisioning plan (names only, no mutations)
+    cmds:
+      - go run ./cmd/chase-provision plan --profile live
+  owner:live:provision:
+    desc: Authorized provisioning of Neon roles and Fly apps/Sprites (requires CHASE_OWNER_AUTHORIZATION=approved)
+    cmds:
+      - go run ./cmd/chase-provision provision --profile live
+  owner:live:migrate:
+    desc: Authorized migration using CHASE_MIGRATION_DATABASE_URL only (requires Owner authorization)
+    cmds:
+      - go run ./cmd/chase-provision migrate --profile live
+  owner:live:secrets:
+    desc: Authorized per-service secret distribution via stdin (requires Owner authorization; values never printed)
+    cmds:
+      - go run ./cmd/chase-provision secrets --profile live
+  owner:live:deploy:
+    desc: Authorized deployment of Core Fly Machine and four isolated Sprites
+    cmds:
+      - go run ./cmd/chase-provision deploy --profile live
+  owner:live:seed:
+    desc: Authorized Box-verified / Pinecone seeding (no synthetic Gmail rows)
+    cmds:
+      - go run ./cmd/chase-provision seed --profile live
+  owner:live:verify:
+    desc: Read-only live health/configuration verification
+    cmds:
+      - go run ./cmd/chase-provision verify --profile live
+  owner:live:status:
+    desc: Consolidated live configuration readiness report (names/statuses only)
+    cmds:
+      - go run ./cmd/chase-config status --profile live
+  owner:live:rollback:
+    desc: Best-effort rollback status (requires authorized platform history)
+    cmds:
+      - go run ./cmd/chase-provision rollback --profile live
+  owner:full-setup:
+    desc: Gated orchestration; runs a read-only plan first, then stops for explicit Owner authorization before any external mutation
+    cmds:
+      - task: owner:live:plan
+      - 'echo "STOP: review the plan and obtain explicit Owner authorization before running owner:live:provision/migrate/secrets/deploy/seed"'
+  config:test:
+    desc: Owner configuration parser/manifest and provisioning isolation tests
+    cmds:
+      - go test ./internal/ownerconfig ./internal/provisioning ./cmd/chase-config ./cmd/chase-provision -count=1
 
   evidence:
     desc: Run and capture local acceptance evidence

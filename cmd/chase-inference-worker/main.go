@@ -11,6 +11,7 @@ import (
 	"github.com/PithomLabs/miniapp-studio/t1/httpbound"
 
 	"github.com/pithomlabs/chase/internal/providers"
+	"github.com/pithomlabs/chase/internal/runtimeconfig"
 	"github.com/pithomlabs/chase/internal/security"
 )
 
@@ -23,9 +24,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	mode := os.Getenv("CHASE_INFERENCE_MODE")
-	if mode == "" {
-		mode = "local"
+	mode, err := runtimeconfig.RequireMode("CHASE_INFERENCE_MODE", os.Getenv("CHASE_INFERENCE_MODE"))
+	if err != nil {
+		log.Fatalf("chase-inference-worker: %v", err)
 	}
 	var backend providers.InferenceOps
 	switch mode {

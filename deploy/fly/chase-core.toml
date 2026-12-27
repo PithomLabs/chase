@@ -1,0 +1,23 @@
+# CHASE Core Fly Machine configuration. No secrets are stored here; the
+# coding agent installs per-service secrets through Taskfile/Fly stdin import.
+app = "chase-core"
+primary_region = "sin"
+
+[build]
+  dockerfile = "../../Dockerfile"
+  [build.args]
+    BIN = "chase-core"
+
+[env]
+  CHASE_HTTP_ADDR = "0.0.0.0:8080"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = false
+  auto_start_machines = true
+  min_machines_running = 1
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

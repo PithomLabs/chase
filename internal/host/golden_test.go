@@ -46,6 +46,7 @@ type goldenWorld struct {
 	gmailSent          []string
 	gmailRead          []providers.GmailMessage
 	gmailAuth          []string
+	gmailSendAuth      []string
 	gmailHits          atomic.Int32
 	gmailReconcileHits atomic.Int32
 	inferHits          atomic.Int32
@@ -76,6 +77,11 @@ GRANT USAGE ON SCHEMA public TO PUBLIC;`); err != nil {
 }
 
 func newGoldenWorld(t *testing.T) *goldenWorld {
+	t.Helper()
+	return newGoldenWorldWithConfig(t, nil)
+}
+
+func newGoldenWorldWithConfig(t *testing.T, mutate func(*Config)) *goldenWorld {
 	t.Helper()
 	dsn := os.Getenv("TEST_CHASE_DATABASE_URL")
 	if dsn == "" {
@@ -127,6 +133,7 @@ func newGoldenWorld(t *testing.T) *goldenWorld {
 			_ = json.Unmarshal(raw, &req)
 			gw.gmailMu.Lock()
 			gw.gmailSent = append(gw.gmailSent, req.Raw)
+			gw.gmailSendAuth = append(gw.gmailSendAuth, r.Header.Get("Authorization"))
 			gw.gmailMu.Unlock()
 			gw.gmailHits.Add(1)
 			status := gw.gmailSendStatus
@@ -217,6 +224,9 @@ func newGoldenWorld(t *testing.T) *goldenWorld {
 		DBMaxConns:            8,
 		AgentPollTimeout:      2 * time.Second,
 		AgentLease:            time.Minute,
+	}
+	if mutate != nil {
+		mutate(&cfg)
 	}
 	gw.cfg = cfg
 	h, err := Build(ctx, cfg)

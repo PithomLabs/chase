@@ -194,7 +194,41 @@ func TestGmailOAuthOwnerBindingAndDisconnect(t *testing.T) {
 		t.Fatalf("wrong mailbox wrote %d connection rows", cnt)
 	}
 
-	// The Owner mailbox succeeds.
+	// The Owner mailbox requires a bound Google subject; email equality alone
+	// is insufficient.
+	h.OIDC = fakeOIDCVerifier{verify: func(context.Context, string, string) (security.OIDCIdentity, error) {
+		return security.OIDCIdentity{Subject: "owner-sub-1", Email: h.Cfg.OwnerEmail, EmailVerified: true}, nil
+	}}
+	state, browser, _ = startOAuth(t, gw, "/gmail/connect", sess)
+	if resp, _ := callback(t, gw, "/gmail/callback", state, browser); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unbound-subject gmail callback status = %d, want 403", resp.StatusCode)
+	}
+	if err := store.InTenantTx(ctx, h.Pool, DemoTenantID, func(db store.DB) error {
+		_, err := db.Exec(ctx, `UPDATE chase_memberships SET google_sub='owner-sub-1' WHERE tenant_id=$1 AND principal=$2`,
+			DemoTenantID, h.Cfg.OwnerEmail)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Mismatched subject with the same Owner email is rejected.
+	h.OIDC = fakeOIDCVerifier{verify: func(context.Context, string, string) (security.OIDCIdentity, error) {
+		return security.OIDCIdentity{Subject: "different-sub", Email: h.Cfg.OwnerEmail, EmailVerified: true}, nil
+	}}
+	state, browser, _ = startOAuth(t, gw, "/gmail/connect", sess)
+	if resp, _ := callback(t, gw, "/gmail/callback", state, browser); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("mismatched-subject gmail callback status = %d, want 403", resp.StatusCode)
+	}
+	// A Google revocation endpoint is invoked on disconnect without exposing the
+	// token in audit evidence.
+	var revokedToken string
+	revokeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		revokedToken = r.Form.Get("token")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer revokeSrv.Close()
+	h.Cfg.GoogleRevokeURL = revokeSrv.URL
+	// The Owner mailbox succeeds when the stable subject matches.
 	h.OIDC = fakeOIDCVerifier{verify: func(context.Context, string, string) (security.OIDCIdentity, error) {
 		return security.OIDCIdentity{Subject: "owner-sub-1", Email: h.Cfg.OwnerEmail, EmailVerified: true}, nil
 	}}
@@ -236,6 +270,17 @@ func TestGmailOAuthOwnerBindingAndDisconnect(t *testing.T) {
 	}
 	if status != "revoked" || ct != "" {
 		t.Fatalf("after disconnect status=%q ciphertext_empty=%v", status, ct == "")
+	}
+	if revokedToken != "refresh-1" {
+		t.Fatalf("Google revocation endpoint did not receive the refresh token, got %q", revokedToken)
+	}
+	var revokeAudit string
+	if err := h.Pool.QueryRow(ctx, `SELECT detail->>'google_revocation' FROM chase_audit_records
+WHERE tenant_id=$1 AND action='gmail.revoked' ORDER BY created_at DESC LIMIT 1`, DemoTenantID).Scan(&revokeAudit); err != nil {
+		t.Fatal(err)
+	}
+	if revokeAudit != "succeeded" {
+		t.Fatalf("google revocation audit = %q", revokeAudit)
 	}
 }
 

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/PithomLabs/miniapp-studio/flowtranslate"
@@ -215,14 +216,13 @@ func Build(svc *Service) (*Bundle, error) {
 	syncSpec := sdk.Spec[GmailSyncInput]{
 		Permission: PermGmailSync,
 		LogicalKey: func(in GmailSyncInput) string {
-			id := in.SyncID
-			if id == "" {
-				id = fmt.Sprintf("auto-%d", time.Now().UnixNano())
-			}
-			return "gmail-sync:" + id
+			return "gmail-sync:" + strings.TrimSpace(in.SyncID)
 		},
 	}
 	syncHandler := func(ctx sdk.Writer, in GmailSyncInput) (GmailSyncOutput, error) {
+		if strings.TrimSpace(in.SyncID) == "" {
+			return GmailSyncOutput{}, fmt.Errorf("sync_id required")
+		}
 		if svc.SyncGmail == nil {
 			return GmailSyncOutput{}, fmt.Errorf("Gmail sync unavailable")
 		}
@@ -255,14 +255,13 @@ func Build(svc *Service) (*Bundle, error) {
 	stripeSpec := sdk.Spec[StripeCheckoutInput]{
 		Permission: PermStripeCheckout,
 		LogicalKey: func(in StripeCheckoutInput) string {
-			id := in.CheckoutID
-			if id == "" {
-				id = fmt.Sprintf("auto-%d", time.Now().UnixNano())
-			}
-			return "chase-saas-subscription:" + id
+			return "chase-saas-subscription:" + strings.TrimSpace(in.CheckoutID)
 		},
 	}
 	stripeHandler := func(ctx sdk.Writer, in StripeCheckoutInput) (StripeCheckoutOutput, error) {
+		if strings.TrimSpace(in.CheckoutID) == "" {
+			return StripeCheckoutOutput{}, fmt.Errorf("checkout_id required")
+		}
 		db := store.FromSDKWrite(ctx.DB())
 		tenantID := ctx.Identity().Tenant
 		tenant, err := store.GetTenant(ctx.Context(), db, tenantID)

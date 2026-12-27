@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/mail"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -18,17 +19,92 @@ import (
 )
 
 // GmailSendCapability implements sdk.Capability for one approved Gmail send.
-// The OAuth access token is injected by Miniapp Studio's fx credential path;
-// this adapter never reads or logs the refresh token.
+// In Option A Core injects a short-lived OAuth access token through the
+// bounded AccessToken callback; tokens are never stored here or logged.
 type GmailSendCapability struct {
 	ID string
 	// UnknownRecorder durably marks an approved send action UNKNOWN when a
-	// provider error leaves application state ambiguous. It never receives
-	// token material.
-	UnknownRecorder func(ctx context.Context, req GmailSendRequest, detail string)
+	// provider error leaves application state ambiguous. It receives the
+	// framework EffectID and never receives token material.
+	UnknownRecorder func(ctx context.Context, req GmailSendRequest, detail, effectID string) error
 	// NotAppliedRecorder durably marks a definite not-applied provider
 	// rejection (e.g. HTTP 400/401/403/404) without claiming UNKNOWN.
-	NotAppliedRecorder func(ctx context.Context, req GmailSendRequest, detail string)
+	NotAppliedRecorder func(ctx context.Context, req GmailSendRequest, detail, effectID string) error
+	// AppliedAttemptRecorder durably records that the provider reported a
+	// complete success so a later framework failure cannot leave the action
+	// silently pending without reconciliation evidence.
+	AppliedAttemptRecorder func(ctx context.Context, req GmailSendRequest, resp GmailSendResponse) error
+	// AccessToken returns a short-lived Core-owned Gmail OAuth access token.
+	AccessToken func(ctx context.Context, tenantID string) (string, error)
+	// Transport is the bounded Core-owned Option A transport. The framework
+	// fx.Conn deliberately rejects caller-supplied Authorization headers, so
+	// Option A stays inside this one isolated adapter (pinned origin, no
+	// redirects, bounded time/body) rather than modifying Miniapp Studio.
+	Transport *GmailTransport
+}
+
+// GmailTransport is the bounded Core-owned Gmail HTTP transport used by the
+// approved send Effect when Option A is enabled. It never logs or stores the
+// access token and never follows redirects.
+type GmailTransport struct {
+	BaseURL string
+	Client  *http.Client
+}
+
+func NewGmailTransport(baseURL string, client *http.Client) *GmailTransport {
+	if client == nil {
+		client = &http.Client{Timeout: 20 * time.Second}
+	}
+	return &GmailTransport{BaseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"), Client: client}
+}
+
+func (t *GmailTransport) do(ctx context.Context, method, path, query string, headers map[string]string, body []byte) (sdk.ProviderResponse, error) {
+	if t == nil || t.BaseURL == "" {
+		return sdk.ProviderResponse{}, fmt.Errorf("gmail transport unavailable")
+	}
+	base, err := url.Parse(t.BaseURL)
+	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
+		return sdk.ProviderResponse{}, fmt.Errorf("gmail transport origin invalid")
+	}
+	if base.Scheme == "http" {
+		h := strings.ToLower(strings.Trim(base.Hostname(), "[]"))
+		if h != "localhost" && h != "127.0.0.1" && h != "::1" {
+			return sdk.ProviderResponse{}, fmt.Errorf("gmail transport requires HTTPS outside loopback")
+		}
+	}
+	if strings.Contains(path, "..") || strings.Contains(path, "://") {
+		return sdk.ProviderResponse{}, fmt.Errorf("gmail transport path rejected")
+	}
+	u := *base
+	u.Path = strings.TrimRight(base.Path, "/") + path
+	if query != "" {
+		u.RawQuery = query
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
+	if err != nil {
+		return sdk.ProviderResponse{}, err
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	client := t.Client
+	if client == nil {
+		client = &http.Client{Timeout: 20 * time.Second}
+	}
+	pinned := *client
+	pinned.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return fmt.Errorf("gmail transport redirects rejected")
+	}
+	resp, err := pinned.Do(req)
+	if err != nil {
+		return sdk.ProviderResponse{}, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return sdk.ProviderResponse{}, err
+	}
+	return sdk.ProviderResponse{StatusCode: resp.StatusCode, Body: raw, Header: map[string]string{}}, nil
 }
 
 func NewGmailSendCapability() *GmailSendCapability {
@@ -83,17 +159,34 @@ func (c *GmailSendCapability) Call(ctx any, conn sdk.Connection, req GmailSendRe
 	if err != nil {
 		return GmailSendResponse{}, err
 	}
-	resp, err := conn.Do(cctx, sdk.ProviderRequest{
-		Method: "POST", Path: "/gmail/v1/users/me/messages/send",
-		Header: map[string]string{"Content-Type": "application/json"},
-		Body:   body,
-	})
+	headers, err := c.authHeaders(cctx, req.TenantID)
+	if err != nil {
+		if recErr := c.recordNotApplied(cctx, req, err.Error(), string(id)); recErr != nil {
+			return GmailSendResponse{}, fmt.Errorf("%w; outcome persistence failed: %v", err, recErr)
+		}
+		return GmailSendResponse{}, err
+	}
+	headers["Content-Type"] = "application/json"
+	var resp sdk.ProviderResponse
+	if c.Transport != nil {
+		resp, err = c.Transport.do(cctx, http.MethodPost, "/gmail/v1/users/me/messages/send", "", headers, body)
+	} else {
+		resp, err = conn.Do(cctx, sdk.ProviderRequest{
+			Method: "POST", Path: "/gmail/v1/users/me/messages/send",
+			Header: headers,
+			Body:   body,
+		})
+	}
 	if err != nil {
 		switch c.Classify(err) {
 		case sdk.OutcomeUnknown:
-			c.recordUnknown(cctx, req, "Gmail transport error after send attempt")
+			if recErr := c.recordUnknown(cctx, req, "Gmail transport error after send attempt", string(id)); recErr != nil {
+				return GmailSendResponse{}, fmt.Errorf("%w; outcome persistence failed: %v", err, recErr)
+			}
 		case sdk.OutcomeNotApplied:
-			c.recordNotApplied(cctx, req, "Gmail send was rejected before application: "+err.Error())
+			if recErr := c.recordNotApplied(cctx, req, "Gmail send was rejected before application: "+err.Error(), string(id)); recErr != nil {
+				return GmailSendResponse{}, fmt.Errorf("%w; outcome persistence failed: %v", err, recErr)
+			}
 		}
 		return GmailSendResponse{}, err
 	}
@@ -101,9 +194,13 @@ func (c *GmailSendCapability) Call(ctx any, conn sdk.Connection, req GmailSendRe
 		pe := &ProviderHTTPError{Op: "gmail.send", Status: resp.StatusCode, Body: truncateBody(resp.Body)}
 		switch c.Classify(pe) {
 		case sdk.OutcomeUnknown:
-			c.recordUnknown(cctx, req, fmt.Sprintf("Gmail send returned HTTP %d", resp.StatusCode))
+			if recErr := c.recordUnknown(cctx, req, fmt.Sprintf("Gmail send returned HTTP %d", resp.StatusCode), string(id)); recErr != nil {
+				return GmailSendResponse{}, fmt.Errorf("%w; outcome persistence failed: %v", pe, recErr)
+			}
 		case sdk.OutcomeNotApplied:
-			c.recordNotApplied(cctx, req, fmt.Sprintf("Gmail send was rejected (HTTP %d); not applied", resp.StatusCode))
+			if recErr := c.recordNotApplied(cctx, req, fmt.Sprintf("Gmail send was rejected (HTTP %d); not applied", resp.StatusCode), string(id)); recErr != nil {
+				return GmailSendResponse{}, fmt.Errorf("%w; outcome persistence failed: %v", pe, recErr)
+			}
 		}
 		return GmailSendResponse{}, pe
 	}
@@ -112,19 +209,31 @@ func (c *GmailSendCapability) Call(ctx any, conn sdk.Connection, req GmailSendRe
 		ThreadID string `json:"threadId"`
 	}
 	if err := json.Unmarshal(resp.Body, &wire); err != nil {
-		c.recordUnknown(cctx, req, "Gmail send response was malformed")
-		return GmailSendResponse{}, fmt.Errorf("gmail: decode send response: %w", err)
+		orig := fmt.Errorf("gmail: decode send response: %w", err)
+		if recErr := c.recordUnknown(cctx, req, "Gmail send response was malformed", string(id)); recErr != nil {
+			return GmailSendResponse{}, fmt.Errorf("%w; outcome persistence failed: %v", orig, recErr)
+		}
+		return GmailSendResponse{}, orig
 	}
 	if wire.ID == "" || wire.ThreadID == "" {
-		c.recordUnknown(cctx, req, "Gmail send response lacked message or thread id")
-		return GmailSendResponse{}, fmt.Errorf("gmail: send response lacked message id or thread id")
+		orig := fmt.Errorf("gmail: send response lacked message id or thread id")
+		if recErr := c.recordUnknown(cctx, req, "Gmail send response lacked message or thread id", string(id)); recErr != nil {
+			return GmailSendResponse{}, fmt.Errorf("%w; outcome persistence failed: %v", orig, recErr)
+		}
+		return GmailSendResponse{}, orig
 	}
-	return GmailSendResponse{
+	out := GmailSendResponse{
 		ProviderMessageID: wire.ID,
 		ThreadID:          wire.ThreadID,
 		Status:            "applied",
 		EffectID:          string(id),
-	}, nil
+	}
+	if c.AppliedAttemptRecorder != nil {
+		if recErr := c.AppliedAttemptRecorder(cctx, req, out); recErr != nil {
+			return GmailSendResponse{}, fmt.Errorf("gmail: persist provider attempt: %w", recErr)
+		}
+	}
+	return out, nil
 }
 
 func (c *GmailSendCapability) Reconcile(ctx any, conn sdk.Connection, req GmailSendRequest, id sdk.EffectID) (GmailSendResponse, sdk.Outcome, error) {
@@ -136,10 +245,21 @@ func (c *GmailSendCapability) Reconcile(ctx any, conn sdk.Connection, req GmailS
 	if !ok || cctx == nil {
 		cctx = context.Background()
 	}
-	resp, err := conn.Do(cctx, sdk.ProviderRequest{
-		Method: "GET", Path: "/gmail/v1/users/me/messages",
-		Query: map[string]string{"q": "rfc822msgid:" + req.MessageID},
-	})
+	headers, err := c.authHeaders(cctx, req.TenantID)
+	if err != nil {
+		return GmailSendResponse{}, sdk.OutcomeUnknown, err
+	}
+	var resp sdk.ProviderResponse
+	if c.Transport != nil {
+		resp, err = c.Transport.do(cctx, http.MethodGet, "/gmail/v1/users/me/messages",
+			"q="+url.QueryEscape("rfc822msgid:"+req.MessageID), headers, nil)
+	} else {
+		resp, err = conn.Do(cctx, sdk.ProviderRequest{
+			Method: "GET", Path: "/gmail/v1/users/me/messages",
+			Header: headers,
+			Query:  map[string]string{"q": "rfc822msgid:" + req.MessageID},
+		})
+	}
 	if err != nil {
 		return GmailSendResponse{}, sdk.OutcomeUnknown, err
 	}
@@ -160,13 +280,19 @@ func (c *GmailSendCapability) Reconcile(ctx any, conn sdk.Connection, req GmailS
 		if found.Messages[0].ID == "" || found.Messages[0].ThreadID == "" {
 			return GmailSendResponse{}, sdk.OutcomeUnknown, fmt.Errorf("gmail: reconcile response missing message or thread id")
 		}
-		return GmailSendResponse{
+		out := GmailSendResponse{
 			ProviderMessageID: found.Messages[0].ID,
 			ThreadID:          found.Messages[0].ThreadID,
 			Status:            "applied",
 			EffectID:          string(id),
 			Reconciled:        true,
-		}, sdk.OutcomeApplied, nil
+		}
+		if c.AppliedAttemptRecorder != nil {
+			if recErr := c.AppliedAttemptRecorder(cctx, req, out); recErr != nil {
+				return GmailSendResponse{}, sdk.OutcomeUnknown, fmt.Errorf("gmail: persist reconciled attempt: %w", recErr)
+			}
+		}
+		return out, sdk.OutcomeApplied, nil
 	}
 	// Zero results may be eventual consistency; never assume NotApplied.
 	return GmailSendResponse{}, sdk.OutcomeUnknown, nil
@@ -176,16 +302,34 @@ func (c *GmailSendCapability) Classify(err error) sdk.Outcome {
 	return ClassifyProviderError(err)
 }
 
-func (c *GmailSendCapability) recordUnknown(ctx context.Context, req GmailSendRequest, detail string) {
-	if c.UnknownRecorder != nil {
-		c.UnknownRecorder(ctx, req, detail)
+func (c *GmailSendCapability) authHeaders(ctx context.Context, tenantID string) (map[string]string, error) {
+	headers := map[string]string{}
+	if c.AccessToken == nil {
+		return headers, nil
 	}
+	token, err := c.AccessToken(ctx, tenantID)
+	if err != nil {
+		return nil, &ProviderAuthError{Op: "gmail", Detail: err.Error()}
+	}
+	if strings.TrimSpace(token) == "" {
+		return nil, &ProviderAuthError{Op: "gmail", Detail: "access token was empty"}
+	}
+	headers["Authorization"] = "Bearer " + token
+	return headers, nil
 }
 
-func (c *GmailSendCapability) recordNotApplied(ctx context.Context, req GmailSendRequest, detail string) {
-	if c.NotAppliedRecorder != nil {
-		c.NotAppliedRecorder(ctx, req, detail)
+func (c *GmailSendCapability) recordUnknown(ctx context.Context, req GmailSendRequest, detail, effectID string) error {
+	if c.UnknownRecorder != nil {
+		return c.UnknownRecorder(ctx, req, detail, effectID)
 	}
+	return nil
+}
+
+func (c *GmailSendCapability) recordNotApplied(ctx context.Context, req GmailSendRequest, detail, effectID string) error {
+	if c.NotAppliedRecorder != nil {
+		return c.NotAppliedRecorder(ctx, req, detail, effectID)
+	}
+	return nil
 }
 
 func validateHeaderField(name, value string) error {

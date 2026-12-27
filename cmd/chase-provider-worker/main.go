@@ -13,6 +13,7 @@ import (
 	"github.com/pithomlabs/chase/internal/evidence"
 	"github.com/pithomlabs/chase/internal/host"
 	"github.com/pithomlabs/chase/internal/providers"
+	"github.com/pithomlabs/chase/internal/runtimeconfig"
 	"github.com/pithomlabs/chase/internal/security"
 )
 
@@ -25,9 +26,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	mode := os.Getenv("CHASE_PROVIDER_MODE")
-	if mode == "" {
-		mode = "local"
+	mode, err := runtimeconfig.RequireMode("CHASE_PROVIDER_MODE", os.Getenv("CHASE_PROVIDER_MODE"))
+	if err != nil {
+		log.Fatalf("chase-provider-worker: %v", err)
 	}
 	var box providers.BoxOps
 	var pine providers.PineconeOps

@@ -18,7 +18,17 @@ func main() {
 	cfg := host.LoadConfig()
 	seed := flag.Bool("seed-demo", false, "seed the single Acme demo tenant and return")
 	verifyCorpus := flag.Bool("verify-corpus", false, "verify deterministic demo corpus metadata and return")
+	migrateOnly := flag.Bool("migrate-only", false, "apply database migrations using CHASE_MIGRATION_DATABASE_URL and return")
 	flag.Parse()
+	if *migrateOnly {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := host.MigrateOnly(ctx, cfg); err != nil {
+			log.Fatalf("chase-core migrate: %v", err)
+		}
+		fmt.Println("migrations applied")
+		return
+	}
 	if *verifyCorpus {
 		docs := evidence.DemoDocuments()
 		for _, d := range docs {

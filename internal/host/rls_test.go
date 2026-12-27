@@ -42,6 +42,7 @@ var rlsTables = []rlsTableCase{
 	{"chase_entitlements", "tenant_id", "rls-b", "status"},
 	{"chase_gmail_thread_bindings", "thread_id", "thread-rls-b", "binding_source"},
 	{"chase_token_nonces", "jti", "jti-rls-b", "audience"},
+	{"chase_gmail_send_attempts", "action_id", "act-rls-b", "detail"},
 }
 
 func seedRLSTenant(t *testing.T, pool *pgxpool.Pool, tenant string) {
@@ -66,6 +67,7 @@ func seedRLSTenant(t *testing.T, pool *pgxpool.Pool, tenant string) {
 			{`INSERT INTO chase_proposals (id,tenant_id,run_id,invoice_id,base_revision,client_email,subject,body,action,digest,status) VALUES ($1,$2,$3,$4,1,'a@x.test','subj','body','respond','digest','pending')`, []any{"prop-" + tenant, tenant, "run-" + tenant, "inv-" + tenant}},
 			{`INSERT INTO chase_approvals (id,tenant_id,proposal_id,owner,action,recipient,subject,body_digest,payload_digest,invoice_revision,status,expires_at) VALUES ($1,$2,$3,'owner@x.test','respond','a@x.test','subj','bd','pd',1,'pending',now()+interval '1 hour')`, []any{"appr-" + tenant, tenant, "prop-" + tenant}},
 			{`INSERT INTO chase_external_actions (id,tenant_id,approval_id,effect_id,provider,status) VALUES ($1,$2,$3,'','gmail','pending')`, []any{"act-" + tenant, tenant, "appr-" + tenant}},
+			{`INSERT INTO chase_gmail_send_attempts (tenant_id,action_id,effect_id,outcome) VALUES ($1,$2,'eff-rls','provider_applied')`, []any{tenant, "act-" + tenant}},
 			{`INSERT INTO chase_send_receipts (id,tenant_id,effect_id,provider_message_id,thread_id) VALUES ($1,$2,'eff','pm','th')`, []any{"rcpt-" + tenant, tenant}},
 			{`INSERT INTO chase_notifications (id,tenant_id,kind,recipient,subject,status,provider_id) VALUES ($1,$2,'approval-needed','owner@x.test','subj','sent',$3)`, []any{"ntf-" + tenant, tenant, "pid-" + tenant}},
 			{`INSERT INTO chase_stripe_events (tenant_id,event_id,event_type) VALUES ($1,$2,'checkout.session.completed')`, []any{tenant, "evt-" + tenant}},
@@ -217,6 +219,7 @@ GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO chase_rls_app;`); err !=
 		`INSERT INTO chase_approvals (id,tenant_id,proposal_id,owner,action,recipient,subject,body_digest,payload_digest,invoice_revision,expires_at) VALUES ('xb-appr','rls-a','prop-rls-b','o','a','a@x.test','s','b','p',1,now())`,
 		`INSERT INTO chase_external_actions (id,tenant_id,approval_id,effect_id,provider,status) VALUES ('xb-act','rls-a','appr-rls-b','','gmail','pending')`,
 		`INSERT INTO chase_gmail_thread_bindings (tenant_id,thread_id,client_id,invoice_id) VALUES ('rls-a','xb-thread','client-rls-b','inv-rls-a')`,
+		`INSERT INTO chase_gmail_send_attempts (tenant_id,action_id,effect_id,outcome) VALUES ('rls-a','act-rls-b','eff-xb','unknown')`,
 	}
 	for _, stmt := range fkBad {
 		if err := withTenant("rls-a", func(db store.DB) error {

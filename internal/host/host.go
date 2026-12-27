@@ -124,7 +124,9 @@ func Build(ctx context.Context, cfg Config) (*Host, error) {
 	}
 
 	var endpointPolicy dbenv.EndpointPolicy
-	if cfg.LocalDB {
+	if cfg.endpointPolicyForTest != nil {
+		endpointPolicy = *cfg.endpointPolicyForTest
+	} else if cfg.LocalDB {
 		endpointPolicy, err = dbenv.LocalTestPolicy("127.0.0.1", "localhost")
 		if err != nil {
 			return nil, err
@@ -371,6 +373,11 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 	gmailCap := providers.NewGmailSendCapability()
 	gmailCap.UnknownRecorder = h.recordGmailUnknown
 	gmailCap.NotAppliedRecorder = h.recordGmailNotApplied
+	gmailCap.AppliedAttemptRecorder = h.recordGmailProviderApplied
+	if h.Cfg.GmailSendMode != "local" {
+		gmailCap.AccessToken = h.gmailAccessToken
+		gmailCap.Transport = providers.NewGmailTransport(gmailBase, &http.Client{Timeout: 15 * time.Second})
+	}
 	if err := execb.BindCapability(host, gmailCap,
 		app.GmailSendDeclaration(), gmailConn); err != nil {
 		return fmt.Errorf("bind gmail capability: %w", err)
@@ -416,6 +423,7 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 	}
 	opsWorkers := river.NewWorkers()
 	river.AddWorker(opsWorkers, sweepWorker)
+	river.AddWorker(opsWorkers, &gmailAttemptSweepWorker{h: h})
 	opsClient, err := river.NewClient(riverpgxv5.New(h.Pool), &river.Config{
 		Queues: map[string]river.QueueConfig{
 			"default":        {MaxWorkers: 2},
@@ -427,6 +435,10 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 		return fmt.Errorf("ops river client: %w", err)
 	}
 	opsClient.PeriodicJobs().Add(execb.SweepPeriodicJob(river.PeriodicInterval(execb.SweepInterval)))
+	opsClient.PeriodicJobs().Add(river.NewPeriodicJob(river.PeriodicInterval(30*time.Second),
+		func() (river.JobArgs, *river.InsertOpts) {
+			return gmailAttemptSweepArgs{}, &river.InsertOpts{Queue: "default"}
+		}, &river.PeriodicJobOpts{ID: "gmail-attempt-sweep"}))
 	h.OpsRiver = opsClient
 	h.Sweep = sweepWorker
 
@@ -472,6 +484,11 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 			return fmt.Errorf("gmail vault: %w", verr)
 		}
 		h.Vault = vault
+	}
+	if h.Cfg.GmailSendMode == "option-a" {
+		if h.Vault == nil || strings.TrimSpace(h.Cfg.GoogleClientID) == "" || strings.TrimSpace(h.Cfg.GoogleClientSecret) == "" {
+			return fmt.Errorf("CHASE_GMAIL_SEND_MODE=option-a requires CHASE_GMAIL_KEY plus GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET")
+		}
 	}
 	h.HTTP = httpbound.NewServer(httpbound.Config{
 		ReadTimeout: 15 * time.Second, WriteTimeout: 60 * time.Second,

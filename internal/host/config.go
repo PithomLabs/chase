@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PithomLabs/miniapp-studio/dbenv"
+
 	"github.com/pithomlabs/chase/internal/security"
 )
 
@@ -39,6 +41,7 @@ type Config struct {
 	GoogleAuthURL         string
 	GoogleTokenURL        string
 	GoogleTokenInfoURL    string
+	GoogleRevokeURL       string
 	OIDCRedirectURL       string
 	GmailRedirectURL      string
 	GmailKey              string
@@ -49,6 +52,11 @@ type Config struct {
 	AgentPollTimeout      time.Duration
 	AgentLease            time.Duration
 	FlowClaimTTL          time.Duration
+
+	// endpointPolicyForTest allows same-package tests to exercise the
+	// non-local Host.Build startup role check against the disposable local
+	// PostgreSQL policy without weakening production endpoint policy.
+	endpointPolicyForTest *dbenv.EndpointPolicy
 }
 
 func LoadConfig() Config {
@@ -80,6 +88,7 @@ func LoadConfig() Config {
 		GoogleAuthURL:         getenv("GOOGLE_AUTH_URL", "https://accounts.google.com/o/oauth2/v2/auth"),
 		GoogleTokenURL:        getenv("GOOGLE_TOKEN_URL", "https://oauth2.googleapis.com/token"),
 		GoogleTokenInfoURL:    getenv("GOOGLE_TOKENINFO_URL", "https://oauth2.googleapis.com/tokeninfo"),
+		GoogleRevokeURL:       getenv("GOOGLE_REVOKE_URL", "https://oauth2.googleapis.com/revoke"),
 		OIDCRedirectURL:       getenv("CHASE_OIDC_REDIRECT_URL", "http://127.0.0.1:8080/auth/google/callback"),
 		GmailRedirectURL:      getenv("CHASE_GMAIL_REDIRECT_URL", "http://127.0.0.1:8080/gmail/callback"),
 		GmailKey:              os.Getenv("CHASE_GMAIL_KEY"),

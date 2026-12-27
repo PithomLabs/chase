@@ -185,59 +185,100 @@ func messageParticipants(m providers.GmailMessage) []string {
 	return out
 }
 
+func hasWord(text, word string) bool {
+	word = strings.ToLower(strings.TrimSpace(word))
+	if word == "" {
+		return false
+	}
+	for _, field := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9') && r != '-'
+	}) {
+		if field == word {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNegatedContext(text string) bool {
+	lower := strings.ToLower(text)
+	for _, marker := range []string{"unrelated", "do not confuse", "not related", "separate thread", "rather than", "different invoice", "not invoice"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Host) matchCaseThread(msgs []providers.GmailMessage, candidates []store.CaseCandidate) (store.CaseCandidate, bool) {
 	if len(msgs) == 0 || len(candidates) == 0 {
 		return store.CaseCandidate{}, false
 	}
 	participants := map[string]bool{}
-	var text strings.Builder
+	var subjectText, bodyText strings.Builder
 	for _, m := range msgs {
 		for _, p := range messageParticipants(m) {
 			participants[p] = true
 		}
-		text.WriteString(strings.ToLower(m.Subject + " " + m.Snippet + " " + m.Body + " "))
+		subjectText.WriteString(strings.ToLower(m.Subject + " "))
+		bodyText.WriteString(strings.ToLower(m.Subject + " " + m.Snippet + " " + m.Body + " "))
 	}
-	body := text.String()
+	allText := bodyText.String()
+	if hasNegatedContext(allText) {
+		return store.CaseCandidate{}, false
+	}
 	extra := map[string]bool{}
 	for _, e := range h.clientSenderEmails() {
 		extra[e] = true
 	}
-	var matches []store.CaseCandidate
+	var best store.CaseCandidate
+	bestScore := 0
+	tie := false
 	for _, c := range candidates {
-		senderAllowed := extra[strings.ToLower(c.ContactEmail)] || participants[strings.ToLower(c.ContactEmail)]
+		contact := strings.ToLower(strings.TrimSpace(c.ContactEmail))
+		senderAllowed := contact != "" && participants[contact]
 		if !senderAllowed {
-			// configured extra sender email still requires an independent
-			// invoice/client signal below.
-			anyExtra := false
 			for e := range extra {
 				if participants[e] {
-					anyExtra = true
+					senderAllowed = true
 					break
 				}
 			}
-			if !anyExtra {
-				continue
-			}
 		}
-		signals := 0
-		if strings.Contains(body, strings.ToLower(c.InvoiceNumber)) {
-			signals++
-		}
-		if strings.Contains(body, strings.ToLower(c.ClientName)) {
-			signals++
-		}
-		if strings.Contains(body, "invoice") {
-			signals++
-		}
-		if signals == 0 {
+		if !senderAllowed {
 			continue
 		}
-		matches = append(matches, c)
+		score := 0
+		invoice := strings.ToLower(strings.TrimSpace(c.InvoiceNumber))
+		if invoice != "" && (hasWord(subjectText.String(), invoice) || hasWord(allText, invoice)) {
+			score += 2
+		}
+		clientPhrase := strings.ToLower(strings.TrimSpace(c.ClientName))
+		if clientPhrase != "" && strings.Contains(allText, clientPhrase) {
+			score++
+		} else {
+			for _, token := range strings.Fields(clientPhrase) {
+				if len(token) >= 3 && hasWord(allText, token) {
+					score++
+					break
+				}
+			}
+		}
+		if score == 0 {
+			continue
+		}
+		if score > bestScore {
+			best = c
+			bestScore = score
+			tie = false
+		} else if score == bestScore {
+			tie = true
+		}
 	}
-	if len(matches) != 1 {
+	if bestScore == 0 || tie {
 		return store.CaseCandidate{}, false
 	}
-	return matches[0], true
+	return best, true
 }
 
 // domainGmailRef keeps the provider type conversion in one place.
@@ -248,30 +289,31 @@ func domainGmailRef(m providers.GmailMessage) (ref domain.GmailMessageRef) {
 	return ref
 }
 
-// recordGmailNotApplied persists a definite not-applied Gmail rejection
-// (4xx) without marking the send UNKNOWN. The approval remains consumed; a
-// fresh review/approval is required to try again, and nothing is resent
-// automatically.
-func (h *Host) recordGmailNotApplied(ctx context.Context, req providers.GmailSendRequest, detail string) {
+func (h *Host) recordGmailNotApplied(ctx context.Context, req providers.GmailSendRequest, detail, effectID string) error {
 	if len(detail) > 500 {
 		detail = detail[:500]
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_ = store.InTenantTx(cleanupCtx, h.Pool, req.TenantID, func(db store.DB) error {
+	return store.InTenantTx(cleanupCtx, h.Pool, req.TenantID, func(db store.DB) error {
 		actionID := "act_" + req.ProposalID
 		n, err := db.Exec(cleanupCtx, `UPDATE chase_external_actions
-SET status = 'failed', evidence = $1, updated_at = now()
-WHERE tenant_id = $2 AND id = $3 AND status = 'pending'`, detail, req.TenantID, actionID)
+SET status = 'failed', effect_id = $2, evidence = $1, updated_at = now()
+WHERE tenant_id = $3 AND id = $4 AND status = 'pending'`, detail, effectID, req.TenantID, actionID)
 		if err != nil {
 			return err
 		}
 		if n != 1 {
 			return fmt.Errorf("not-applied Gmail action row not found")
 		}
-		var runID string
-		if err := db.QueryRow(cleanupCtx, `SELECT run_id FROM chase_proposals
-WHERE tenant_id = $1 AND id = $2`, req.TenantID, req.ProposalID).Scan(&runID); err != nil {
+		runID, err := gmailProposalRunID(cleanupCtx, db, req.TenantID, req.ProposalID)
+		if err != nil {
+			return err
+		}
+		if err := store.UpsertGmailSendAttempt(cleanupCtx, db, store.GmailSendAttempt{
+			TenantID: req.TenantID, ActionID: actionID, EffectID: effectID,
+			Outcome: "not_applied", Detail: detail,
+		}); err != nil {
 			return err
 		}
 		if err := store.AddRunEvent(cleanupCtx, db, req.TenantID, runID,
@@ -279,33 +321,39 @@ WHERE tenant_id = $1 AND id = $2`, req.TenantID, req.ProposalID).Scan(&runID); e
 			return err
 		}
 		return store.AddAudit(cleanupCtx, db, req.TenantID, "chase-core",
-			"gmail.not_applied", actionID, map[string]any{"detail": detail})
+			"gmail.not_applied", actionID, map[string]any{"detail": detail, "effect_id": effectID})
 	})
 }
 
 // recordGmailUnknown persists the ambiguous-send business state and evidence.
-// It is invoked by the Gmail provider extension on the real Flow/Effect failure
-// path and never receives token material.
-func (h *Host) recordGmailUnknown(ctx context.Context, req providers.GmailSendRequest, detail string) {
+// It is invoked by the Gmail provider extension or the recovery sweep and
+// never receives token material. Persistence failures are returned so the
+// caller cannot silently leave an action pending.
+func (h *Host) recordGmailUnknown(ctx context.Context, req providers.GmailSendRequest, detail, effectID string) error {
 	if len(detail) > 500 {
 		detail = detail[:500]
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_ = store.InTenantTx(cleanupCtx, h.Pool, req.TenantID, func(db store.DB) error {
+	return store.InTenantTx(cleanupCtx, h.Pool, req.TenantID, func(db store.DB) error {
 		actionID := "act_" + req.ProposalID
 		n, err := db.Exec(cleanupCtx, `UPDATE chase_external_actions
-SET status = 'unknown', evidence = $1, updated_at = now()
-WHERE tenant_id = $2 AND id = $3 AND status IN ('pending','unknown')`, detail, req.TenantID, actionID)
+SET status = 'unknown', effect_id = $2, evidence = $1, updated_at = now()
+WHERE tenant_id = $3 AND id = $4 AND status IN ('pending','unknown')`, detail, effectID, req.TenantID, actionID)
 		if err != nil {
 			return err
 		}
 		if n != 1 {
 			return fmt.Errorf("unknown Gmail action row not found")
 		}
-		var runID string
-		if err := db.QueryRow(cleanupCtx, `SELECT run_id FROM chase_proposals
-WHERE tenant_id = $1 AND id = $2`, req.TenantID, req.ProposalID).Scan(&runID); err != nil {
+		runID, err := gmailProposalRunID(cleanupCtx, db, req.TenantID, req.ProposalID)
+		if err != nil {
+			return err
+		}
+		if err := store.UpsertGmailSendAttempt(cleanupCtx, db, store.GmailSendAttempt{
+			TenantID: req.TenantID, ActionID: actionID, EffectID: effectID,
+			Outcome: "unknown", Detail: detail,
+		}); err != nil {
 			return err
 		}
 		if err := store.AddRunEvent(cleanupCtx, db, req.TenantID, runID,
@@ -313,6 +361,127 @@ WHERE tenant_id = $1 AND id = $2`, req.TenantID, req.ProposalID).Scan(&runID); e
 			return err
 		}
 		return store.AddAudit(cleanupCtx, db, req.TenantID, "chase-core",
-			"gmail.unknown", actionID, map[string]any{"detail": detail})
+			"gmail.unknown", actionID, map[string]any{"detail": detail, "effect_id": effectID})
 	})
+}
+
+// recordGmailProviderApplied records a complete provider success before the
+// Flow receipt transaction. If the framework fails after the provider call,
+// the action stays pending only until the recovery sweep promotes it to
+// UNKNOWN; it never silently looks healthy.
+func (h *Host) recordGmailProviderApplied(ctx context.Context, req providers.GmailSendRequest, resp providers.GmailSendResponse) error {
+	if strings.TrimSpace(resp.EffectID) == "" || strings.TrimSpace(resp.ProviderMessageID) == "" || strings.TrimSpace(resp.ThreadID) == "" {
+		return fmt.Errorf("gmail: incomplete provider attempt evidence")
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return store.InTenantTx(cleanupCtx, h.Pool, req.TenantID, func(db store.DB) error {
+		actionID := "act_" + req.ProposalID
+		n, err := db.Exec(cleanupCtx, `UPDATE chase_external_actions
+SET effect_id = $1, updated_at = now()
+WHERE tenant_id = $2 AND id = $3 AND status IN ('pending','unknown','applied')`,
+			resp.EffectID, req.TenantID, actionID)
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return fmt.Errorf("provider-attempt Gmail action row not found")
+		}
+		return store.UpsertGmailSendAttempt(cleanupCtx, db, store.GmailSendAttempt{
+			TenantID: req.TenantID, ActionID: actionID, EffectID: resp.EffectID,
+			Outcome: "provider_applied", ProviderMessageID: resp.ProviderMessageID,
+			ThreadID: resp.ThreadID, Detail: "provider reported applied; awaiting Flow receipt",
+		})
+	})
+}
+
+func gmailProposalRunID(ctx context.Context, q store.Queryer, tenantID, proposalID string) (string, error) {
+	var runID string
+	if err := q.QueryRow(ctx, `SELECT run_id FROM chase_proposals
+WHERE tenant_id = $1 AND id = $2`, tenantID, proposalID).Scan(&runID); err != nil {
+		return "", err
+	}
+	return runID, nil
+}
+
+// SweepStaleGmailAttempts is called by the Core recovery job on the existing
+// ops River client. A provider attempt recorded longer than olderThan without
+// a completed Flow receipt is promoted to UNKNOWN, preserving EffectID and
+// blocking blind retries.
+func (h *Host) SweepStaleGmailAttempts(ctx context.Context, olderThan time.Time) (int, error) {
+	tenantID := h.Cfg.TenantID
+	if tenantID == "" {
+		tenantID = DemoTenantID
+	}
+	type stale struct {
+		actionID, effectID, detail string
+		proposalID                 string
+	}
+	var candidates []stale
+	if err := store.InTenantTx(ctx, h.Pool, tenantID, func(db store.DB) error {
+		rows, err := db.Query(ctx, `
+SELECT a.action_id, a.effect_id, a.detail, p.id
+FROM chase_gmail_send_attempts a
+JOIN chase_external_actions x ON x.tenant_id = a.tenant_id AND x.id = a.action_id
+LEFT JOIN chase_proposals p ON p.tenant_id = x.tenant_id AND p.id = substr(x.id, 5)
+WHERE a.tenant_id = $1 AND a.outcome IN ('provider_applied','unknown')
+  AND a.updated_at < $2 AND x.status = 'pending'
+ORDER BY a.updated_at LIMIT 100`, tenantID, olderThan.UTC())
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var s stale
+			var proposalID *string
+			if err := rows.Scan(&s.actionID, &s.effectID, &s.detail, &proposalID); err != nil {
+				return err
+			}
+			if proposalID != nil {
+				s.proposalID = *proposalID
+			}
+			candidates = append(candidates, s)
+		}
+		return rows.Err()
+	}); err != nil {
+		return 0, err
+	}
+	updated := 0
+	for _, c := range candidates {
+		detail := "provider attempt recorded without completed Flow receipt; outcome requires reconciliation"
+		if c.detail != "" {
+			detail = c.detail
+		}
+		err := store.InTenantTx(ctx, h.Pool, tenantID, func(db store.DB) error {
+			n, err := db.Exec(ctx, `UPDATE chase_external_actions
+SET status='unknown', effect_id=$1, evidence=$2, updated_at=now()
+WHERE tenant_id=$3 AND id=$4 AND status='pending'`, c.effectID, detail, tenantID, c.actionID)
+			if err != nil || n != 1 {
+				return err
+			}
+			if err := store.UpsertGmailSendAttempt(ctx, db, store.GmailSendAttempt{
+				TenantID: tenantID, ActionID: c.actionID, EffectID: c.effectID,
+				Outcome: "unknown", Detail: detail,
+			}); err != nil {
+				return err
+			}
+			var runID string
+			if c.proposalID != "" {
+				_ = db.QueryRow(ctx, `SELECT run_id FROM chase_proposals WHERE tenant_id=$1 AND id=$2`,
+					tenantID, c.proposalID).Scan(&runID)
+			}
+			if runID != "" {
+				if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepGmailSend, "blocked", detail); err != nil {
+					return err
+				}
+			}
+			return store.AddAudit(ctx, db, tenantID, "chase-core", "gmail.unknown", c.actionID,
+				map[string]any{"detail": detail, "effect_id": c.effectID, "source": "recovery_sweep"})
+		})
+		if err != nil {
+			return updated, err
+		}
+		updated++
+	}
+	return updated, nil
 }

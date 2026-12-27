@@ -137,14 +137,17 @@ func TestOwnerAPIRoutesRequireMembershipAndGrants(t *testing.T) {
 	if err := h.Grants.Revoke(ctx, DemoTenantID, h.Cfg.OwnerEmail, "op:"+app.OpStripeCheckout, app.PermStripeCheckout); err != nil {
 		t.Fatal(err)
 	}
-	if code := gw.corePost(t, "/api/stripe/checkout", ownerSess, app.StripeCheckoutInput{Plan: "standard"}, nil); code != http.StatusForbidden {
+	if code := gw.corePost(t, "/api/stripe/checkout", ownerSess, app.StripeCheckoutInput{Plan: "standard", CheckoutID: "co-1"}, nil); code != http.StatusForbidden {
 		t.Fatalf("stripe without grant status = %d, want 403", code)
 	}
 	if err := h.Grants.Grant(ctx, DemoTenantID, h.Cfg.OwnerEmail, "op:"+app.OpStripeCheckout, app.PermStripeCheckout); err != nil {
 		t.Fatal(err)
 	}
+	if code := gw.corePost(t, "/api/stripe/checkout", ownerSess, app.StripeCheckoutInput{Plan: "standard"}, nil); code != http.StatusBadRequest {
+		t.Fatalf("stripe without nonce status = %d, want 400", code)
+	}
 	var stripeOut app.StripeCheckoutOutput
-	if code := gw.corePost(t, "/api/stripe/checkout", ownerSess, app.StripeCheckoutInput{Plan: "standard"}, &stripeOut); code != http.StatusOK {
+	if code := gw.corePost(t, "/api/stripe/checkout", ownerSess, app.StripeCheckoutInput{Plan: "standard", CheckoutID: "co-1"}, &stripeOut); code != http.StatusOK {
 		t.Fatalf("stripe checkout status = %d", code)
 	}
 	if stripeOut.SessionID == "" || stripeOut.URL == "" {
@@ -234,12 +237,14 @@ func TestGmailUnknownOutcomePersistsAndBlocksUI(t *testing.T) {
 	if gw.gmailHits.Load() != 1 {
 		t.Fatalf("Gmail was retried after UNKNOWN: hits=%d", gw.gmailHits.Load())
 	}
-	var actionStatus string
-	if err := hPoolQuery(t, gw, `SELECT status FROM chase_external_actions WHERE approval_id=$1`, approval.ID, &actionStatus); err != nil {
+	var actionStatus, actionEffect string
+	if err := gw.host.Pool.QueryRow(context.Background(),
+		`SELECT status, effect_id FROM chase_external_actions WHERE tenant_id=$1 AND approval_id=$2`,
+		DemoTenantID, approval.ID).Scan(&actionStatus, &actionEffect); err != nil {
 		t.Fatal(err)
 	}
-	if actionStatus != domain.ActionUnknown {
-		t.Fatalf("external action status = %q, want unknown", actionStatus)
+	if actionStatus != domain.ActionUnknown || actionEffect == "" {
+		t.Fatalf("external action = %q effect=%q, want unknown with effect_id", actionStatus, actionEffect)
 	}
 }
 

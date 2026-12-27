@@ -1,0 +1,1142 @@
+{
+  "version": 1,
+  "keys": [
+    {
+      "name": "CHASE_DATABASE_URL",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": true,
+      "format": "postgres_url",
+      "destinations": [
+        "core",
+        "taskfile"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "CHASE_MIGRATION_DATABASE_URL",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": true,
+      "format": "postgres_url",
+      "destinations": [
+        "core",
+        "taskfile"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "CHASE_DB_MODE",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "enum",
+      "enum": [
+        "local",
+        "neon"
+      ],
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_TENANT_ID",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "identifier",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "CHASE_OWNER_EMAIL",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "email",
+      "destinations": [
+        "core",
+        "notification-worker"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "CHASE_OWNER_NAME",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "nonempty",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "CHASE_HTTP_ADDR",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "nonempty",
+      "destinations": [
+        "core",
+        "provider-worker",
+        "notification-worker",
+        "inference-worker"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_CORE_SIGNING_KEY",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": true,
+      "format": "ed25519_private",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_CORE_SIGNING_KID",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "identifier",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_CORE_PUBLIC_KEYS",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "core_public_keys",
+      "destinations": [
+        "agent",
+        "provider-worker",
+        "notification-worker",
+        "inference-worker"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_AGENT_PUBLIC_KEY",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "ed25519_public",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_PROVIDER_PUBLIC_KEY",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "ed25519_public",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "CHASE_NOTIFICATION_PUBLIC_KEY",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "ed25519_public",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "CHASE_INFERENCE_PUBLIC_KEY",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "ed25519_public",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "CHASE_OWNER_GOOGLE_SUB",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "identifier",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "oauth"
+    },
+    {
+      "name": "CHASE_CLIENT_SENDER_EMAILS",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "email_list",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "browser_authorization"
+    },
+    {
+      "name": "CHASE_GMAIL_SEND_MODE",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "enum",
+      "enum": [
+        "disabled",
+        "option-a",
+        "local"
+      ],
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "GOOGLE_CLIENT_ID",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "nonempty",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "browser_authorization"
+    },
+    {
+      "name": "GOOGLE_CLIENT_SECRET",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": true,
+      "format": "nonempty",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "browser_authorization"
+    },
+    {
+      "name": "GOOGLE_ISSUER",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "GOOGLE_AUTH_URL",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "GOOGLE_TOKEN_URL",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "GOOGLE_TOKENINFO_URL",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "GOOGLE_REVOKE_URL",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_OIDC_REDIRECT_URL",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "browser_authorization"
+    },
+    {
+      "name": "CHASE_GMAIL_REDIRECT_URL",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "browser_authorization"
+    },
+    {
+      "name": "CHASE_GMAIL_KEY",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": true,
+      "format": "gmail_key",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_GMAIL_KEY_VERSION",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "identifier",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_GMAIL_BASE_URL",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_PROVIDER_WORKER_URL",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "CHASE_NOTIFICATION_WORKER_URL",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "CHASE_INFERENCE_WORKER_URL",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "STRIPE_WEBHOOK_SECRET",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": true,
+      "format": "nonempty",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "connector"
+    },
+    {
+      "name": "RESEND_WEBHOOK_SECRET",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": true,
+      "format": "nonempty",
+      "destinations": [
+        "core"
+      ],
+      "acquisition": "connector"
+    },
+    {
+      "name": "CHASE_AGENT_PRIVATE_KEY",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": true,
+      "format": "ed25519_private",
+      "destinations": [
+        "agent"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_CORE_URL",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "agent",
+        "provider-worker",
+        "notification-worker",
+        "inference-worker"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "CHASE_PROVIDER_MODE",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "enum",
+      "enum": [
+        "local",
+        "live"
+      ],
+      "destinations": [
+        "provider-worker"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_NOTIFICATION_MODE",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "enum",
+      "enum": [
+        "local",
+        "live"
+      ],
+      "destinations": [
+        "notification-worker"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_INFERENCE_MODE",
+      "profiles": [
+        "local",
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "enum",
+      "enum": [
+        "local",
+        "live"
+      ],
+      "destinations": [
+        "inference-worker"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "BOX_ACCESS_TOKEN",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": true,
+      "format": "nonempty",
+      "destinations": [
+        "provider-worker"
+      ],
+      "acquisition": "connector"
+    },
+    {
+      "name": "BOX_API_BASE_URL",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "provider-worker"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "BOX_UPLOAD_URL",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "provider-worker"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "PINECONE_API_KEY",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": true,
+      "format": "nonempty",
+      "destinations": [
+        "provider-worker"
+      ],
+      "acquisition": "connector"
+    },
+    {
+      "name": "PINECONE_INDEX_HOST",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "nonempty",
+      "destinations": [
+        "provider-worker"
+      ],
+      "acquisition": "connector"
+    },
+    {
+      "name": "PINECONE_NAMESPACE_PREFIX",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "nonempty",
+      "destinations": [
+        "provider-worker"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "STRIPE_SECRET_KEY",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": true,
+      "format": "nonempty",
+      "destinations": [
+        "provider-worker"
+      ],
+      "acquisition": "connector"
+    },
+    {
+      "name": "STRIPE_PRICE_ID",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "nonempty",
+      "destinations": [
+        "provider-worker"
+      ],
+      "acquisition": "connector"
+    },
+    {
+      "name": "STRIPE_SUCCESS_URL",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "provider-worker"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "STRIPE_CANCEL_URL",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "provider-worker"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "RESEND_API_KEY",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": true,
+      "format": "nonempty",
+      "destinations": [
+        "notification-worker"
+      ],
+      "acquisition": "connector"
+    },
+    {
+      "name": "RESEND_FROM",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "nonempty",
+      "destinations": [
+        "notification-worker"
+      ],
+      "acquisition": "connector"
+    },
+    {
+      "name": "INFERENCE_BASE_URL",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "inference-worker"
+      ],
+      "acquisition": "connector"
+    },
+    {
+      "name": "INFERENCE_API_KEY",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": true,
+      "format": "nonempty",
+      "destinations": [
+        "inference-worker"
+      ],
+      "acquisition": "connector"
+    },
+    {
+      "name": "INFERENCE_MODEL",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "nonempty",
+      "destinations": [
+        "inference-worker"
+      ],
+      "acquisition": "connector"
+    },
+    {
+      "name": "FLY_API_TOKEN",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": true,
+      "format": "nonempty",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "FLY_ORG",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "identifier",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "CHASE_CORE_APP",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "identifier",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_AGENT_APP",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "identifier",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_PROVIDER_WORKER_APP",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "identifier",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_NOTIFICATION_WORKER_APP",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "identifier",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "CHASE_INFERENCE_WORKER_APP",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [
+        "live"
+      ],
+      "secret": false,
+      "format": "identifier",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "NEON_API_KEY",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": true,
+      "format": "nonempty",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "NEON_PROJECT_ID",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "identifier",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "NEON_BRANCH_ID",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "identifier",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "NEON_API_BASE_URL",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "url",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "generated"
+    },
+    {
+      "name": "BOX_TENANT_ROOT_FOLDER_ID",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "nonempty",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "connector"
+    },
+    {
+      "name": "CHASE_CORE_IMAGE",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "nonempty",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "CHASE_SPRITE_IMAGE",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "nonempty",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "NEON_ENDPOINT_HOSTS",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "nonempty",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "NEON_PROJECT_NAME",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "nonempty",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "NEON_BRANCH_NAME",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "nonempty",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "NEON_PARENT_BRANCH",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "nonempty",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "NEON_BRANCH_PROTECTED",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "enum",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "platform_api",
+      "enum": [
+        "true",
+        "false",
+        "0",
+        "1"
+      ]
+    },
+    {
+      "name": "NEON_DATABASE_NAME",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "identifier",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "NEON_MIGRATION_ROLE",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "identifier",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "platform_api"
+    },
+    {
+      "name": "NEON_RUNTIME_ROLE",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "identifier",
+      "destinations": [
+        "taskfile"
+      ],
+      "acquisition": "platform_api"
+    }
+  ]
+}

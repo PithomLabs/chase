@@ -39,7 +39,8 @@ var ApprovalSignal = sdk.Approval[GmailSendInput, ApprovalDecision, ApprovalView
 )
 
 func BindApproval(r sdk.ApprovalReader, in GmailSendInput) (sdk.ApprovalSubject[ApprovalView], error) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	q := store.FromSDKRead(r.DB())
 	approval, err := store.GetApproval(ctx, q, in.TenantID, in.ApprovalID)
 	if err != nil {

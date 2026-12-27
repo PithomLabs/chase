@@ -102,13 +102,6 @@ func (h *Host) registerRoutes() {
 	h.registerAuthRoutes(mux)
 }
 
-func randomHexOrTime() string {
-	if s, err := randomSecretHex(16); err == nil {
-		return s
-	}
-	return fmt.Sprintf("time-%d", time.Now().UnixNano())
-}
-
 func (h *Host) session(r *http.Request) (webauth.Session, error) {
 	token, err := webauth.FromRequest(r)
 	if err != nil {
@@ -271,15 +264,16 @@ func (h *Host) handleGmailSync(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, fmt.Errorf("CSRF/origin validation failed"))
 		return
 	}
-	in := app.GmailSyncInput{SyncID: randomHexOrTime()}
+	in := app.GmailSyncInput{SyncID: strings.TrimSpace(r.Header.Get("Idempotency-Key"))}
 	if r.ContentLength != 0 {
 		if err := decodeJSON(r, &in); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		if strings.TrimSpace(in.SyncID) == "" {
-			in.SyncID = randomHexOrTime()
-		}
+	}
+	if strings.TrimSpace(in.SyncID) == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("sync_id or Idempotency-Key required"))
+		return
 	}
 	out, err := execa.InvokeCommand(r.Context(), h.Exec, h.Bundle.GmailSyncOp,
 		sess.Tenant, sess.Principal, in)
@@ -330,7 +324,11 @@ func (h *Host) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(in.CheckoutID) == "" {
-		in.CheckoutID = randomHexOrTime()
+		in.CheckoutID = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	}
+	if strings.TrimSpace(in.CheckoutID) == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("checkout_id or Idempotency-Key required"))
+		return
 	}
 	out, err := execa.InvokeCommand(r.Context(), h.Exec, h.Bundle.StripeCheckoutOp,
 		sess.Tenant, sess.Principal, in)

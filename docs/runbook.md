@@ -1,6 +1,9 @@
 # CHASE runbook (coding-agent operations)
 
-This runbook is for the **coding agent**. The Owner is browser/chat-only and must never run CLI commands or paste credentials. Owner actions are listed in `docs/owner-setup-checklist.md` and `docs/owner-action-checklist.md`.
+This runbook is for the **coding agent**. The Owner is browser/chat-only and
+must never run CLI commands, edit `.env` files, or paste credentials. Owner
+actions are listed in `docs/owner-action-checklist.md` and
+`docs/owner-setup-checklist.md`.
 
 ## Local deterministic path (coding agent)
 
@@ -13,75 +16,82 @@ task test:race:db
 task acceptance
 task security:test
 task rls:test
+task config:test
 task corpus:verify
 ```
 
-`task test:db` and `task test:race:db` start a disposable PostgreSQL 18 container
-with the canonical Miniapp Studio digest and remove it via trap. `task test`
-and `task test:race` are hermetic; PostgreSQL-backed tests skip with an explicit
-`TEST_CHASE_DATABASE_URL unset` reason. Flow sweep/restart recovery tests and
-their local-only limits are recorded in `docs/recovery.md`.
+`task test:db` and `task test:race:db` start a disposable PostgreSQL 18
+container with the canonical Miniapp Studio digest and remove it via trap.
+`task test` and `task test:race` are hermetic. Flow sweep/restart and
+reconciliation recovery tests are documented in `docs/recovery.md`.
 
-## Coding-agent live preparation
+## Unified configuration (coding agent only)
 
-The coding agent runs the preflight and reports only setting names with
-`CONFIGURED`, `MISSING`, or `INVALID`; values are never printed:
+Configuration is an agent-managed external bundle under `~/.chase/`:
+
+- `~/.chase/live.env` and `~/.chase/local.env` (mode `0600`; directory `0700`);
+- generated Ed25519 key files under `~/.chase/keys/` (mode `0600`), outside the
+  general env file;
+- versioned non-secret manifest `config/chase-config.json` in the repository,
+  defining each key once with profile, required/optional status, secret
+  classification, format validation, destinations, and acquisition source.
+
+The parser never `source`/`eval`s shell code, rejects duplicate/unknown keys,
+format errors, and conflicting inherited environment variables, and never
+prints values. Per-service rendering keeps credential scopes isolated: Core,
+Personal Agent, Provider Worker, Notification Worker, Inference Worker, and
+Taskfile-only control-plane settings each receive only their manifest-allowed
+keys.
+
+Tasks:
 
 ```sh
-task live:preflight
+task owner:config:init        # agent-managed init/population from authorized sources
+task owner:config:validate    # names + CONFIGURED/MISSING/INVALID only
+task owner:config:status
+task owner:local:configure    # local profile only; no live secrets
+task owner:local:verify
+task owner:live:plan          # read-only plan (names/targets; no mutations)
+task owner:live:provision     # requires CHASE_OWNER_AUTHORIZATION=approved
+task owner:live:migrate       # migration-owner DSN only; requires authorization
+task owner:live:secrets       # per-service stdin delivery; requires authorization
+task owner:live:deploy        # Core Machine + four isolated Sprites; requires authorization
+task owner:live:seed          # Box-verified / Pinecone seed; requires authorization
+task owner:live:verify
+task owner:live:status
+task owner:full-setup         # validate + read-only plan, then STOPS for Owner authorization
 ```
 
-Identity setup is agent-run and zero-Owner-CLI:
+Provisioning credentials (`FLY_API_TOKEN`, `NEON_API_KEY`) are taskfile-only
+and never deploy to runtime services. If browser authorization is unavoidable,
+use the supported browser flow; if automation cannot obtain a credential,
+report `BLOCKED` rather than asking the Owner to copy values. The coding agent
+may initialize configuration and discover existing credentials in parallel
+with implementation; Owner does not manually populate files.
 
-- `task keys:provision` generates Core/Agent Ed25519 identities into a private
-  temp directory and installs them through the authenticated Fly CLI/API.
-  Values are never printed or logged.
-- If the coding agent lacks Fly authentication, it may launch the
-  browser-mediated `task owner:fly-auth` flow. If the coding agent has no
-  display for browser login, the Owner supplies `FLY_API_TOKEN` through the
-  platform-provided secret channel (Fly dashboard + agent-runner environment or
-  secret input); the coding agent reads the env var only and never prints it.
-- Workers hold only Core public verification keys. They do not need private
-  identity keys; they consume Core-issued tokens with durable JTI replay checks.
+## Option A Gmail transport
 
-Owner setup uses the browser/dashboard steps in
-`docs/owner-setup-checklist.md`; no Owner terminal step exists.
+`CHASE_GMAIL_SEND_MODE=disabled` is the default and refuses approval.
+Option A is the implementation target and uses the bounded Core-owned Gmail
+OAuth transport: Core decrypts the vaulted refresh token in memory, exchanges
+it for a short-lived access token, injects `Authorization: Bearer` only
+through the isolated Gmail send/reconcile adapter (pinned origin, no redirects,
+bounded time/body), and preserves Flow + `TxApprovalAs` + receipt evidence.
+Live send stays disabled until Option A passes local tests, live environment
+and Gmail credentials are verified, deployment is authorized, and the Owner
+approves the exact customer-facing message in CHASE UI. Option B remains the
+explicit fallback decision.
 
-## Deployment/process notes
-
-- Provision the Core Machine and four separate Sprites through the approved
-  deployment process; do not merge Provider and Notification Workers.
-- Personal Agent Sprite must be always-on (sleep/autostop/suspension disabled
-  for the demonstration) and receives no provider or database credentials.
-- Provider Worker runs Box, Pinecone, and Stripe integrations only.
-- Notification Worker runs Resend only.
-- Inference Worker runs the configured model only and has no database or
-  provider credentials.
-- Gmail authorization is separate from Google OIDC login. Gmail tokens stay in
-  Core, encrypted by `internal/security.GmailVault` (AES-256-GCM, key version
-  stored with ciphertext). Never place tokens in agent context, logs, banners,
-  or worker environments.
-- Core runtime uses `CHASE_DATABASE_URL` with a NOBYPASSRLS, non-table-owner
-  role; migrations use separate `CHASE_MIGRATION_DATABASE_URL` owner role.
-
-## Gmail live proof decision deadline
-
-The review's hard deadline is December 28, 2026, end of day Asia/Manila.
-Gmail Option A/B is an Owner chat decision. Live Gmail send stays disabled
-(`CHASE_GMAIL_SEND_MODE=disabled`) until the Owner explicitly chooses between:
-
-- **A. Temporary bounded Core-owned Gmail transport exception** (retain
-  `sdk.Flow` + `sdk.TxApproval`; no raw HTTP in handlers, no Role 2a send, no
-  approval bypass; requires the bounded transport implementation before live
-  send), or
-- **B. Reduced no-send demonstration** (Gmail retrieval, evidence-backed
-  draft, exact-payload approval, no claimed real Gmail send).
-
-Do not silently choose A or B.
-
-## Evidence honesty
+## Live gates and evidence honesty
 
 Use `LOCAL PASS`, `LIVE PASS`, `BLOCKED`, or `NOT RUN` per gate. Local fixtures
-and local worker backends never count as live provider success. The coding
-agent records evidence; the Owner only reviews browser states and makes
-explicit product decisions.
+and local worker backends never count as live provider success. Never equate
+configured/staged secrets with a working provider connection. No live
+deployment, migration, secret push, seeding, OAuth mutation, Gmail send, Stripe
+checkout, Resend send, corpus delivery, or external mutation occurs before
+explicit Owner authorization after reviewing the read-only plan.
+
+If implementation verification has not reached satisfactory completion within
+24 hours of implementation start, stop and report remaining blockers and
+realistic paths to the Owner; do not silently defer defects or weaken critical
+security/evidence/send-safety gates.

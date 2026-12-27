@@ -140,8 +140,8 @@ func DemoMessages() []DemoMessage {
 			Body:       "Our accounting team sent a wire for PO-2025-44. Please do not confuse it with INV-001.",
 			ReceivedAt: "2026-12-19T12:00:00Z"},
 		{ID: "msg-006", ThreadID: "thread-003", From: "billing@acme.test", To: "owner@acme-demo.test",
-			Subject: "Re: Delivery accepted", Snippet: "We accepted the December design delivery.",
-			Body:       "We accepted the December design delivery on December 16. We are still reviewing the invoice hours.",
+			Subject: "Re: Delivery accepted", Snippet: "Acme Studio accepted the December design delivery.",
+			Body:       "Acme Studio accepted the December design delivery on December 16. We are still reviewing the invoice hours.",
 			ReceivedAt: "2026-12-20T08:30:00Z"},
 	}
 }

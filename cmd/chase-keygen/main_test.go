@@ -5,12 +5,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/pithomlabs/chase/internal/keygen"
 )
 
 func TestWriteKeyFilesUsesPrivatePermissionsAndSeparatesIdentities(t *testing.T) {
 	dir := t.TempDir()
-	if err := writeKeyFiles(dir, "core-v1"); err != nil {
-		t.Fatalf("writeKeyFiles: %v", err)
+	if err := keygen.WriteKeyFiles(dir, "core-v1"); err != nil {
+		t.Fatalf("WriteKeyFiles: %v", err)
 	}
 	files := map[string]string{}
 	for _, name := range []string{"core.env", "agent.env", "workers.env"} {
@@ -43,7 +45,6 @@ func TestWriteKeyFilesUsesPrivatePermissionsAndSeparatesIdentities(t *testing.T)
 	if strings.Contains(files["workers.env"], "PRIVATE_KEY") {
 		t.Fatalf("workers.env contains private key material: %s", files["workers.env"])
 	}
-	// The agent and Core must not share signing identity material.
 	var corePriv, agentPriv string
 	for _, line := range strings.Split(files["core.env"], "\n") {
 		if strings.HasPrefix(line, "CHASE_CORE_SIGNING_KEY=") {

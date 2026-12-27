@@ -367,7 +367,10 @@ func (h *Host) handleGmailCallback(w http.ResponseWriter, r *http.Request) {
 		if m.Principal != id.Email {
 			return fmt.Errorf("connected Gmail mailbox does not match the authorized Owner")
 		}
-		if m.GoogleSub != "" && m.GoogleSub != id.Subject {
+		if m.GoogleSub == "" {
+			return fmt.Errorf("Owner Google subject is not bound; sign in with Google OIDC before connecting Gmail")
+		}
+		if m.GoogleSub != id.Subject {
 			return fmt.Errorf("connected Google subject does not match the authorized Owner")
 		}
 		return nil
@@ -419,6 +422,33 @@ func (h *Host) handleGmailDisconnect(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, fmt.Errorf("CSRF/origin validation failed"))
 		return
 	}
+	revocation := "not_attempted"
+	var encrypted, keyVersion string
+	if err := store.InTenantReadTx(r.Context(), h.Pool, sess.Tenant, func(db store.DB) error {
+		var gerr error
+		encrypted, keyVersion, gerr = store.GetGmailRefreshCiphertext(r.Context(), db, sess.Tenant)
+		return gerr
+	}); err == nil && encrypted != "" && h.Vault != nil {
+		if ct, derr := security.DecodeCiphertext(encrypted); derr == nil {
+			if plain, terr := h.Vault.Decrypt(ct, keyVersion); terr == nil {
+				revokeCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+				revokeErr := h.revokeGoogleToken(revokeCtx, string(plain))
+				cancel()
+				for i := range plain {
+					plain[i] = 0
+				}
+				if revokeErr == nil {
+					revocation = "succeeded"
+				} else {
+					revocation = "failed"
+				}
+			} else {
+				revocation = "decrypt_failed"
+			}
+		} else {
+			revocation = "decode_failed"
+		}
+	}
 	if err := store.InTenantTx(r.Context(), h.Pool, sess.Tenant, func(db store.DB) error {
 		_, err := db.Exec(r.Context(), `UPDATE chase_gmail_connections
 SET encrypted_refresh_token = '', status = 'revoked', revoked_at = now(),
@@ -427,12 +457,36 @@ WHERE tenant_id = $1`, sess.Tenant)
 		if err != nil {
 			return err
 		}
-		return store.AddAudit(r.Context(), db, sess.Tenant, sess.Principal, "gmail.revoked", sess.Tenant, map[string]any{})
+		return store.AddAudit(r.Context(), db, sess.Tenant, sess.Principal, "gmail.revoked", sess.Tenant,
+			map[string]any{"google_revocation": revocation})
 	}); err != nil {
 		writeErr(w, statusForError(err), err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "revoked"})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "revoked", "google_revocation": revocation})
+}
+
+func (h *Host) revokeGoogleToken(ctx context.Context, refreshToken string) error {
+	endpoint := strings.TrimSpace(h.Cfg.GoogleRevokeURL)
+	if endpoint == "" {
+		endpoint = "https://oauth2.googleapis.com/revoke"
+	}
+	form := url.Values{"token": {refreshToken}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		return fmt.Errorf("Google token revocation failed")
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("Google token revocation returned HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 // CreateSession is a test/composition helper for pre-provisioned demo sessions.

@@ -14,7 +14,8 @@ approval/send Flow. All tests are coding-agent operations run through
 | UNKNOWN send persists and blocks automatic retry | `TestGmailUnknownOutcomePersistsAndBlocksUI`, `TestGmailMissingThreadIDIsAmbiguousUnknown` | Malformed/missing-thread Gmail response records `unknown`, blocks UI, and does not issue a second send |
 | Reconcile transitions `unknown → applied` with complete receipt | `TestGmailUnknownReconcilesToAppliedWithCompleteReceipt` | Authoritative reconcile response carries `effect_id` and thread ID; receipt stores the reconciled result and audit |
 | Restart mid-reconcile resumes without blind resend | `TestGmailRestartMidReconcileResumesWithoutBlindResend` | Process restart while action is `unknown`; the resumed Flow reconciles to `applied` with exactly one provider send |
-| Definite 4xx is not applied | `TestGmail4xxIsNotAppliedFailsWithoutUnknownOrAutomaticRetry` | 4xx records `failed` (not `unknown`), blocks UI with a truthful message, and never resends automatically |
+| Definite 4xx is not applied | `TestGmail4xxIsNotAppliedFailsWithoutUnknownOrAutomaticRetry` | 4xx records `failed` (not `unknown`), preserves EffectID, blocks UI with a truthful message, and never resends automatically |
+| Framework post-call pending attempt guard | `TestGmailSweepPromotesStalePendingAttemptToUnknown` | Existing ops River client runs the Core Gmail-attempt sweep; a provider-applied attempt whose Flow receipt never completed is promoted to UNKNOWN with EffectID/audit and blocks blind resend |
 
 Limitations: these are local deterministic tests with local provider doubles;
 live Fly/Neon restart and worker topology remain `BLOCKED/NOT RUN` until
