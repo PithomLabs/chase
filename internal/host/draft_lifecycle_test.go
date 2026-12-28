@@ -10,10 +10,12 @@ import (
 	"time"
 
 	"github.com/PithomLabs/miniapp-studio/runtime/fx"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/pithomlabs/chase/internal/domain"
 	"github.com/pithomlabs/chase/internal/providers"
 	"github.com/pithomlabs/chase/internal/security"
+	"github.com/pithomlabs/chase/internal/store"
 )
 
 type stubInferenceOps struct {
@@ -23,6 +25,19 @@ type stubInferenceOps struct {
 
 func (s *stubInferenceOps) Infer(context.Context, providers.InferenceRequest) (providers.InferenceResponse, error) {
 	return s.resp, s.err
+}
+
+// terminatingInferenceOps terminates the run under a different code
+// during the inference call (concurrent-termination race), then returns
+// a permanent upstream error, so Core's guarded persistence must fail.
+type terminatingInferenceOps struct {
+	pool  *pgxpool.Pool
+	runID string
+}
+
+func (o *terminatingInferenceOps) Infer(ctx context.Context, _ providers.InferenceRequest) (providers.InferenceResponse, error) {
+	_, _ = o.pool.Exec(ctx, `UPDATE chase_agent_runs SET status = 'failed', error_code = 'box_unverifiable', updated_at = now() WHERE id = $1`, o.runID)
+	return providers.InferenceResponse{}, &providers.ProviderHTTPError{Op: "inference.chat", Status: 400, Body: "SENTINEL-DETAIL"}
 }
 
 func swapInferenceToServer(t *testing.T, gw *goldenWorld, handler http.Handler) {
@@ -152,6 +167,72 @@ func TestDraftPermanent4xxTerminates(t *testing.T) {
 	again, err := ag.Poll(ctx)
 	if err != nil || again != nil {
 		t.Fatalf("poll after permanent draft failure = %+v, %v; want nil,nil", again, err)
+	}
+}
+
+// Regression (prompt13.2): when guarded terminal persistence fails, the
+// draft handler must NOT return the permanent-failure result as handled.
+// Setup terminates the run under a different code first, so persistence
+// of the draft terminal state necessarily fails (run not active).
+func TestDraftPermanentPersistenceFailureNotReportedTerminal(t *testing.T) {
+	gw := newGoldenWorld(t)
+	h := gw.host
+	ctx := context.Background()
+	corrSeedReceiver(t, gw)
+	runID := corrRequestRun(t, gw, "req-draft-persistfail")
+	swapInferenceOps(t, gw, &terminatingInferenceOps{pool: h.Pool, runID: runID})
+	ag := corrAgent(t, gw)
+	assign, err := ag.Poll(ctx)
+	if err != nil || assign == nil || assign.Run == nil || assign.Run.ID != runID {
+		t.Fatalf("poll assign = %+v, %v; want run %s", assign, err, runID)
+	}
+	var evidenceIDs []string
+	if err := store.InTenantTx(ctx, h.Pool, DemoTenantID, func(db store.DB) error {
+		refs, serr := h.Service.SearchEvidence(ctx, db, DemoTenantID, runID, "invoice payment terms disputed hours")
+		if serr != nil {
+			return serr
+		}
+		for _, ref := range refs {
+			evidenceIDs = append(evidenceIDs, ref.ID)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(evidenceIDs) == 0 {
+		t.Fatal("no evidence ids for draft call")
+	}
+	rawReq, _ := json.Marshal(map[string]any{"query": "invoice dispute", "evidence_ids": evidenceIDs})
+	req, err := http.NewRequest(http.MethodPost, gw.core.URL+"/internal/agent/draft", strings.NewReader(string(rawReq)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+assign.Token)
+	resp, err := gw.core.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var doc struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&doc)
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("draft HTTP status = %d (code %q), want 500 persistence-failure (not the 422 permanent result)", resp.StatusCode, doc.Code)
+	}
+	if doc.Code != "persistence_failed" {
+		t.Fatalf("error code = %q err=%q, want persistence_failed", doc.Code, doc.Error)
+	}
+	if strings.Contains(doc.Error, "SENTINEL-DETAIL") {
+		t.Fatalf("error leaks provider body: %q", doc.Error)
+	}
+	if status, code := runStatusCode(t, gw, runID); status != domain.RunFailed || code != domain.BlockedBoxUnverifiable {
+		t.Fatalf("run = %s/%s, want unchanged failed/%s (no false terminal overwrite)", status, code, domain.BlockedBoxUnverifiable)
+	}
+	if n := draftEventCount(t, gw, runID, "blocked"); n != 0 {
+		t.Fatalf("drafting blocked events = %d, want 0 (nothing falsely recorded)", n)
 	}
 }
 

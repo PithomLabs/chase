@@ -805,7 +805,14 @@ func (h *Host) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
 			if blocked != domain.BlockedAgentEmptyDraft {
 				detail = fmt.Sprintf("%s [%s]", domain.BlockedMessage(blocked), class.Code)
 			}
-			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, blocked, detail)
+			if err := h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, blocked, detail); err != nil {
+				// Terminal state was NOT persisted: never report the
+				// permanent-failure result as handled. The run remains
+				// whatever its durable state says (active/reclaimable
+				// or previously terminal under its original code).
+				writeErrCode(w, http.StatusInternalServerError, fmt.Errorf("inference draft failed (%s); terminal state not persisted", class.Code), "persistence_failed")
+				return
+			}
 			writeErrCode(w, http.StatusUnprocessableEntity, fmt.Errorf("inference draft failed (%s)", class.Code), class.Code)
 		} else {
 			h.recordDraftTransientFailure(r.Context(), claims.Tenant, claims.RunID, class)
