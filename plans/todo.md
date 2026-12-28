@@ -1,14 +1,21 @@
-APPROVED — P0 ONLY
+GO — COMMIT 1 APPROVED
 
-No structural blockers. The revised Prompt12 plan incorporates the required architectural clarifications:
+The revised Prompt13 plan is approved. No structural blockers.
 
-- Core derives and replaces submitted dispute facts using messages from the verified client-role sender.
-- Core handles empty inference drafts as terminal failures.
-- Terminal run transitions are guarded and atomic with their blocked events.
-- Deployment requires a fresh digest and Owner signature before live mutation.
+Proceed with **Commit 1 only**, covering:
 
-**Implementation conditions:** Ensure every terminal failure path uses guarded persistence, and never report a run as successfully blocked when its failure state could not be persisted. Preserve commit history and keep P1 work out of scope.
+1. Draft transaction split: inference must execute after the database read transaction has closed.
+2. Explicit permanent classification for `upstream_http_4xx`.
+3. Safe `inference_invalid_response` worker envelope.
+4. Typed Core inference-error classification.
 
-Proceed with Commit A, then Commit B, full PG18 tests and race checks. Generate a fresh deployment digest only after both commits are complete.&#x20;
+Two verification requirements:
 
-prompt12_plan.md
+- Add regression tests proving an upstream 4xx is non-retryable despite the worker returning HTTP 502.
+- Verify the inference worker's invalid-response envelope contains only safe, fixed diagnostic information.
+
+Keep the diagnosis honest: transaction splitting is a corrective improvement, not yet a proven explanation for the live failure.
+
+**Do not perform live mutations or rotate credentials during Commit 1.** Preserve the agreed two-commit sequence. Rotation remains the first live mutation under the fresh, signed round-7 digest. Do not require the Owner to use a terminal or expose secrets in chat or logs.
+
+After Commit 1, inspect its implementation before proceeding to Commit 2. Our target remains the same: get CHASE to the actual Owner approval screen.
