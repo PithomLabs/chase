@@ -261,6 +261,13 @@ function render(d) {
     banner.appendChild(a);
   }
   root.appendChild(banner);
+  if (reason !== 'paused' && reason !== 'gmail_outcome_unknown') {
+    const actions = el('div', 'actions');
+    const btn = el('button', 'primary', 'Start review');
+    btn.onclick = async () => { btn.disabled = true; try { await post('/api/run-agent', {invoice_id: d.invoice.id}); await refresh(); } catch (e) { showError(e); btn.disabled = false; } };
+    actions.appendChild(btn);
+    root.appendChild(actions);
+  }
   if (d.events && d.events.length) root.appendChild(eventsCard(d));
   return;
 }

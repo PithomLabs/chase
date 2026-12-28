@@ -34,6 +34,9 @@ func TestEmbeddedUIHasFourStatesAndSixBlockedReasons(t *testing.T) {
 	if !strings.Contains(all, "X-Chase-CSRF") {
 		t.Error("UI does not send CSRF token on mutations")
 	}
+	if !strings.Contains(all, "reason !== 'paused' && reason !== 'gmail_outcome_unknown'") {
+		t.Error("UI blocked state lacks guarded Start review retry")
+	}
 	for _, forbidden := range []string{"gmail.googleapis.com", "api.box.com", "api.stripe.com", "api.resend.com", "pinecone.io"} {
 		if strings.Contains(all, forbidden) {
 			t.Errorf("UI contains direct provider endpoint %q", forbidden)

@@ -113,4 +113,42 @@ func TestBrowserSmokeSignInPermissionAndCaseStates(t *testing.T) {
 	if !strings.Contains(dom, "&lt;script&gt;window.__pwned=1&lt;/script&gt;") {
 		t.Fatalf("escaped thread subject not rendered:\n%s", dom)
 	}
+
+	blockedBase := domain.DashboardState{
+		Tenant:          domain.Tenant{ID: DemoTenantID, Name: "Acme Demo Tenant"},
+		Client:          domain.Client{ID: DemoClientID, Name: "Acme Studio", ContactEmail: "billing@acme.test"},
+		Invoice:         domain.Invoice{ID: DemoInvoiceID, Number: "INV-001", AmountMinor: 600000, Currency: "USD", DueDate: time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC), PaymentState: "unpaid", CollectionState: "disputed"},
+		GmailConnection: domain.GmailConnection{Status: "connected"},
+		UIState:         "blocked", CSRFToken: "csrf-test",
+	}
+	blocked := blockedBase
+	blocked.BlockedReason = domain.BlockedBoxUnverifiable
+	blocked.BlockedMessage = domain.BlockedMessage(domain.BlockedBoxUnverifiable)
+	setMode("200", blocked)
+	dom = dumpChromeDOM(t, chrome, srv.URL+"/")
+	if !strings.Contains(dom, "Needs attention") || !strings.Contains(dom, "Box document unverifiable") {
+		t.Fatalf("blocked DOM missing attention banner:\n%s", dom)
+	}
+	if !strings.Contains(dom, "Start review") {
+		t.Fatalf("blocked DOM missing retry Start review button:\n%s", dom)
+	}
+
+	paused := blockedBase
+	paused.Invoice.CollectionState = "paused"
+	paused.BlockedReason = "paused"
+	paused.BlockedMessage = "Case paused."
+	setMode("200", paused)
+	dom = dumpChromeDOM(t, chrome, srv.URL+"/")
+	if strings.Contains(dom, "Start review") {
+		t.Fatalf("paused DOM must not offer Start review:\n%s", dom)
+	}
+
+	unknown := blockedBase
+	unknown.BlockedReason = domain.BlockedGmailOutcomeUnknown
+	unknown.BlockedMessage = domain.BlockedMessage(domain.BlockedGmailOutcomeUnknown)
+	setMode("200", unknown)
+	dom = dumpChromeDOM(t, chrome, srv.URL+"/")
+	if strings.Contains(dom, "Start review") {
+		t.Fatalf("outcome-unknown DOM must not offer Start review:\n%s", dom)
+	}
 }
