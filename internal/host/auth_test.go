@@ -361,3 +361,60 @@ func TestCSRFOriginAndLogoutPOST(t *testing.T) {
 		t.Fatal("session survived logout")
 	}
 }
+
+// Behind a TLS-terminating proxy (Fly) the app sees plain HTTP while
+// the browser Origin is https. The allowed origin must come from the
+// configured public redirect origin (or the forwarded proto), never
+// from r.TLS alone — otherwise every authenticated POST fails live.
+func TestCSRFOriginBehindTLSProxy(t *testing.T) {
+	post := func(t *testing.T, gw *goldenWorld, sess, csrf, origin string, headers map[string]string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, gw.core.URL+"/api/run-agent", strings.NewReader(`{"invoice_id":"`+DemoInvoiceID+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Cookie", webauth.CookieName+"="+sess)
+		req.Header.Set("X-Chase-CSRF", csrf)
+		req.Header.Set("Origin", origin)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Configured public origin (live shape: https redirect URLs,
+	// plain-HTTP app behind the proxy).
+	gw := newGoldenWorldWithConfig(t, func(c *Config) {
+		c.OIDCRedirectURL = "https://chase-core.fly.dev/auth/google/callback"
+		c.GmailRedirectURL = "https://chase-core.fly.dev/gmail/callback"
+	})
+	sess, err := gw.host.CreateSession(context.Background(), DemoTenantID, gw.host.Cfg.OwnerEmail, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrf := csrfForToken(t, gw, sess)
+	if code := post(t, gw, sess, csrf, "https://chase-core.fly.dev", nil); code != http.StatusOK {
+		t.Fatalf("proxy-shaped request with configured origin status = %d, want 200", code)
+	}
+	if code := post(t, gw, sess, csrf, "https://evil.example", nil); code != http.StatusForbidden {
+		t.Fatalf("wrong https origin status = %d, want 403", code)
+	}
+
+	// No configured redirect origin: forwarded proto decides scheme.
+	gw2 := newGoldenWorld(t)
+	sess2, err := gw2.host.CreateSession(context.Background(), DemoTenantID, gw2.host.Cfg.OwnerEmail, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrf2 := csrfForToken(t, gw2, sess2)
+	httpsOrigin := "https://" + strings.TrimPrefix(gw2.core.URL, "http://")
+	if code := post(t, gw2, sess2, csrf2, httpsOrigin, map[string]string{"Fly-Forwarded-Proto": "https"}); code != http.StatusOK {
+		t.Fatalf("forwarded-proto https origin status = %d, want 200", code)
+	}
+	if code := post(t, gw2, sess2, csrf2, httpsOrigin, nil); code != http.StatusForbidden {
+		t.Fatalf("https origin without proxy signal status = %d, want 403", code)
+	}
+}

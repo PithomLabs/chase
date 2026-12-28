@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -111,6 +112,40 @@ func (h *Host) session(r *http.Request) (webauth.Session, error) {
 	return h.Sessions.Validate(r.Context(), token)
 }
 
+// configuredPublicOrigin derives the browser-facing origin from the
+// configured OAuth redirect URLs (scheme://host). Behind a
+// TLS-terminating proxy (Fly) the app sees plain HTTP, so r.TLS alone
+// cannot identify the public scheme; the configured redirect origin
+// is authoritative when present.
+func (h *Host) configuredPublicOrigin() string {
+	for _, raw := range []string{h.Cfg.OIDCRedirectURL, h.Cfg.GmailRedirectURL} {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err == nil && u.Scheme != "" && u.Host != "" {
+			return u.Scheme + "://" + u.Host
+		}
+	}
+	return ""
+}
+
+// forwardedProtoIsHTTPS reports whether the serving proxy marked the
+// browser-facing scheme as https (Fly-Forwarded-Proto takes
+// precedence over X-Forwarded-Proto).
+func forwardedProtoIsHTTPS(r *http.Request) bool {
+	for _, hdr := range []string{"Fly-Forwarded-Proto", "X-Forwarded-Proto"} {
+		v := strings.ToLower(strings.TrimSpace(r.Header.Get(hdr)))
+		if i := strings.Index(v, ","); i >= 0 {
+			v = strings.TrimSpace(v[:i])
+		}
+		if v == "https" {
+			return true
+		}
+		if v != "" {
+			return false
+		}
+	}
+	return false
+}
+
 func (h *Host) checkCSRF(r *http.Request, sess webauth.Session) bool {
 	expected := sess.Values["csrf"]
 	if expected == "" {
@@ -123,8 +158,11 @@ func (h *Host) checkCSRF(r *http.Request, sess webauth.Session) bool {
 	if origin := r.Header.Get("Origin"); origin != "" {
 		allowed := strings.TrimRight(r.Header.Get("X-Chase-Origin"), "/")
 		if allowed == "" {
+			allowed = h.configuredPublicOrigin()
+		}
+		if allowed == "" {
 			scheme := "http"
-			if r.TLS != nil {
+			if r.TLS != nil || forwardedProtoIsHTTPS(r) {
 				scheme = "https"
 			}
 			allowed = scheme + "://" + r.Host
