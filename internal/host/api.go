@@ -77,6 +77,21 @@ func writeErr(w http.ResponseWriter, status int, err error) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
+// writeErrCode additionally carries a safe typed classification code so
+// authenticated machine callers (the agent) can log the class without
+// logging raw error text.
+func writeErrCode(w http.ResponseWriter, status int, err error, code string) {
+	msg := "request failed"
+	if err != nil {
+		msg = err.Error()
+	}
+	doc := map[string]string{"error": msg}
+	if code != "" {
+		doc["code"] = code
+	}
+	writeJSON(w, status, doc)
+}
+
 func (h *Host) registerRoutes() {
 	mux := h.HTTP.Mux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -631,6 +646,21 @@ func (h *Host) persistRunFailure(ctx context.Context, tenant, runID, step, code,
 	return nil
 }
 
+// recordDraftTransientFailure persists a visible, typed transient
+// drafting failure outside any failed transaction, with a bounded
+// detached context. The run is NOT failed: it stays active and
+// reclaimable, and this event is never a terminal blocked state.
+func (h *Host) recordDraftTransientFailure(ctx context.Context, tenant, runID string, class app.DraftFailureClass) {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	detail := fmt.Sprintf("inference temporarily unavailable (%s); will retry", class.Code)
+	if err := store.InTenantTx(dctx, h.Pool, tenant, func(db store.DB) error {
+		return store.AddRunEvent(dctx, db, tenant, runID, domain.StepProposalDrafting, "failed", detail)
+	}); err != nil {
+		slog.Error("record transient draft failure failed", "run_id", runID, "code", class.Code, "error", err)
+	}
+}
+
 // handleAgentRunFail records an agent-reported permanent failure as a
 // terminal blocked run. Only allowlisted codes are accepted; the
 // transition is guarded (409 when the run is no longer active) and
@@ -700,7 +730,7 @@ func (h *Host) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
 	var promptText string
 	var passages []string
 	var invoiceNumber string
-	err = store.InTenantReadTx(r.Context(), h.Pool, claims.Tenant, func(db store.DB) error {
+	err = store.InTenantTx(r.Context(), h.Pool, claims.Tenant, func(db store.DB) error {
 		run, err := store.GetRun(r.Context(), db, claims.Tenant, claims.RunID)
 		if err != nil {
 			return err
@@ -742,6 +772,9 @@ func (h *Host) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
 		}
 		promptText = prompt.String()
 		invoiceNumber = inv.Number
+		if err := store.AddRunEvent(r.Context(), db, claims.Tenant, claims.RunID, domain.StepProposalDrafting, "running", "preparing evidence-backed response"); err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
@@ -762,14 +795,28 @@ func (h *Host) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
 		err = providers.ValidateInferenceResponse(out)
 	}
 	if err != nil {
-		if !errors.Is(err, app.ErrAgentEmptyDraft) &&
-			app.ClassifyDraftErr(err).BlockedCode == domain.BlockedAgentEmptyDraft {
-			err = app.ErrAgentEmptyDraft
+		class := app.ClassifyDraftErr(err)
+		if class.Permanent {
+			blocked := class.BlockedCode
+			if blocked == "" {
+				blocked = domain.BlockedAgentInferenceFailed
+			}
+			detail := ""
+			if blocked != domain.BlockedAgentEmptyDraft {
+				detail = fmt.Sprintf("%s [%s]", domain.BlockedMessage(blocked), class.Code)
+			}
+			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, blocked, detail)
+			writeErrCode(w, http.StatusUnprocessableEntity, fmt.Errorf("inference draft failed (%s)", class.Code), class.Code)
+		} else {
+			h.recordDraftTransientFailure(r.Context(), claims.Tenant, claims.RunID, class)
+			writeErrCode(w, http.StatusBadGateway, fmt.Errorf("inference draft failed (%s)", class.Code), class.Code)
 		}
-		if errors.Is(err, app.ErrAgentEmptyDraft) {
-			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedAgentEmptyDraft, "")
-		}
-		writeErr(w, statusForError(err), err)
+		return
+	}
+	if err := store.InTenantTx(r.Context(), h.Pool, claims.Tenant, func(db store.DB) error {
+		return store.AddRunEvent(r.Context(), db, claims.Tenant, claims.RunID, domain.StepProposalDrafting, "completed", "draft ready")
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)

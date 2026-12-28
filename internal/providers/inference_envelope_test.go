@@ -22,6 +22,24 @@ func (f *fakeInferenceOps) Infer(context.Context, InferenceRequest) (InferenceRe
 	return f.resp, f.err
 }
 
+// Local validation failures (other than empty) must carry the typed
+// invalid-response sentinel so Core classifies them permanent even when
+// a worker returns HTTP 200 with a structurally invalid response.
+func TestValidateInferenceResponseInvalidSentinel(t *testing.T) {
+	oversize := InferenceResponse{Subject: "s", Body: strings.Repeat("x", MaxInferenceBodyBytes+1)}
+	if err := ValidateInferenceResponse(oversize); !errors.Is(err, ErrInferenceInvalidResponse) {
+		t.Fatalf("oversize err = %v, want ErrInferenceInvalidResponse", err)
+	}
+	nul := InferenceResponse{Subject: "s\x00", Body: "b"}
+	if err := ValidateInferenceResponse(nul); !errors.Is(err, ErrInferenceInvalidResponse) {
+		t.Fatalf("NUL err = %v, want ErrInferenceInvalidResponse", err)
+	}
+	empty := ValidateInferenceResponse(InferenceResponse{})
+	if !errors.Is(empty, ErrInferenceEmptyResponse) || errors.Is(empty, ErrInferenceInvalidResponse) {
+		t.Fatalf("empty err = %v, want only ErrInferenceEmptyResponse", empty)
+	}
+}
+
 // Regression (prompt13): upstream 4xx arrives as outer HTTP 502 but must
 // classify non-retryable by its typed code, never by outer status.
 func TestRetryableProviderCodeInferenceClasses(t *testing.T) {

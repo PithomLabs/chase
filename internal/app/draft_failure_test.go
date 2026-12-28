@@ -25,8 +25,18 @@ func TestClassifyDraftErr(t *testing.T) {
 		{"timeout", &providers.ProviderCallError{Op: "inference", Code: "timeout", Status: 504}, "timeout", false, ""},
 		{"replay unavailable", &providers.ProviderCallError{Op: "inference", Code: "replay_unavailable", Status: 502}, "replay_unavailable", false, ""},
 		{"wrapped code", errors.Join(errors.New("wrap"), &providers.ProviderCallError{Code: "upstream_http_4xx", Status: 502}), "upstream_http_4xx", true, domain.BlockedAgentInferenceFailed},
+		{"http 400", &providers.ProviderHTTPError{Op: "inference", Status: 400}, "http_400", true, domain.BlockedAgentInferenceFailed},
+		{"http 401", &providers.ProviderHTTPError{Op: "inference", Status: 401}, "http_401", true, domain.BlockedAgentInferenceFailed},
+		{"http 403", &providers.ProviderHTTPError{Op: "inference", Status: 403}, "http_403", true, domain.BlockedAgentInferenceFailed},
+		{"http 404", &providers.ProviderHTTPError{Op: "inference", Status: 404}, "http_404", true, domain.BlockedAgentInferenceFailed},
+		{"http 408 transient", &providers.ProviderHTTPError{Op: "inference", Status: 408}, "http_408", false, ""},
 		{"http 422", &providers.ProviderHTTPError{Op: "inference", Status: 422}, "http_422", true, domain.BlockedAgentInferenceFailed},
+		{"http 429 transient", &providers.ProviderHTTPError{Op: "inference", Status: 429}, "http_429", false, ""},
+		{"http 499", &providers.ProviderHTTPError{Op: "inference", Status: 499}, "http_499", true, domain.BlockedAgentInferenceFailed},
+		{"http 500 transient", &providers.ProviderHTTPError{Op: "inference", Status: 500}, "http_500", false, ""},
 		{"http 502", &providers.ProviderHTTPError{Op: "inference", Status: 502}, "http_502", false, ""},
+		{"local invalid sentinel", providers.ValidateInferenceResponse(providers.InferenceResponse{Subject: "s", Body: "b\x00"}), "inference_invalid_response", true, domain.BlockedAgentInferenceFailed},
+		{"local empty sentinel", providers.ValidateInferenceResponse(providers.InferenceResponse{}), "inference_empty_response", true, domain.BlockedAgentEmptyDraft},
 		{"transport", context.DeadlineExceeded, "transport_error", false, ""},
 	}
 	for _, tc := range cases {

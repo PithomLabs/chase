@@ -50,6 +50,50 @@ func TestRunReconnectsImmediatelyAfterNoWork(t *testing.T) {
 	}
 }
 
+// execFailureFields must yield only safe structured fields (stage,
+// typed code, HTTP status) — never raw error text.
+func TestExecFailureFields(t *testing.T) {
+	cases := []struct {
+		name   string
+		err    error
+		stage  string
+		code   string
+		status int
+	}{
+		{"draft transient", errWrapDraft(), "draft", "upstream_http_5xx", 502},
+		{"context unmatched", errWrapContext(), "context", "client_correspondence_unmatched", 422},
+		{"empty draft sentinel", errEmptyDraft, "draft", "unclassified", 0},
+		{"no facts sentinel", errNoClientFacts, "proposal", "unclassified", 0},
+		{"generic", errors.New("boom"), "unknown", "unclassified", 0},
+	}
+	for _, tc := range cases {
+		stage, code, status := execFailureFields(tc.err)
+		if stage != tc.stage || code != tc.code || status != tc.status {
+			t.Errorf("%s: fields = %q/%q/%d, want %q/%q/%d", tc.name, stage, code, status, tc.stage, tc.code, tc.status)
+		}
+	}
+}
+
+func errWrapDraft() error {
+	return errWrap("draft", &coreHTTPError{path: "/internal/agent/draft", status: 502, code: "upstream_http_5xx"})
+}
+
+func errWrapContext() error {
+	return errWrap("context", &coreHTTPError{path: "/internal/agent/context", status: 422, code: "client_correspondence_unmatched"})
+}
+
+func errWrap(stage string, err error) error {
+	return &wrappedStageError{stage: stage, err: err}
+}
+
+type wrappedStageError struct {
+	stage string
+	err   error
+}
+
+func (e *wrappedStageError) Error() string { return e.stage + ": " + e.err.Error() }
+func (e *wrappedStageError) Unwrap() error { return e.err }
+
 // buildProposal must classify permanent assembly failures with the
 // sentinels ExecuteRun reports to Core as terminal.
 func TestBuildProposalPermanents(t *testing.T) {

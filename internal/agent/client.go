@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand"
 	"net/http"
 	"strings"
@@ -51,6 +52,22 @@ type PollResponse struct {
 	Token string           `json:"token"`
 }
 
+// coreHTTPError is the typed form of a non-2xx Core response. It
+// carries only the endpoint path, HTTP status, and safe typed code —
+// never the response body — so failures can be logged structurally.
+type coreHTTPError struct {
+	path   string
+	status int
+	code   string
+}
+
+func (e *coreHTTPError) Error() string {
+	if e.code != "" {
+		return fmt.Sprintf("chase core %s: HTTP %d (%s)", e.path, e.status, e.code)
+	}
+	return fmt.Sprintf("chase core %s: HTTP %d", e.path, e.status)
+}
+
 func (c *Client) post(ctx context.Context, path, token string, in, out any) error {
 	var body io.Reader
 	if in != nil {
@@ -78,12 +95,10 @@ func (c *Client) post(ctx context.Context, path, token string, in, out any) erro
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var doc struct {
 			Error string `json:"error"`
+			Code  string `json:"code"`
 		}
 		_ = json.Unmarshal(raw, &doc)
-		if doc.Error != "" {
-			return fmt.Errorf("chase core %s: HTTP %d: %s", path, resp.StatusCode, doc.Error)
-		}
-		return fmt.Errorf("chase core %s: HTTP %d", path, resp.StatusCode)
+		return &coreHTTPError{path: path, status: resp.StatusCode, code: doc.Code}
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
@@ -253,6 +268,36 @@ func backoff(attempt int, max time.Duration) time.Duration {
 // Run is the always-on long-poll loop. It immediately reconnects after a
 // no-work poll, and uses bounded exponential backoff with jitter on failure.
 // It never updates Core run state directly.
+// execFailureFields extracts safe structured log fields from an
+// ExecuteRun failure: the pipeline stage (from ExecuteRun's wrap
+// prefixes), the typed Core error code, and the HTTP status. It never
+// returns raw error text, provider bodies, prompts, or tokens.
+func execFailureFields(err error) (stage, code string, status int) {
+	stage = "unknown"
+	msg := err.Error()
+	for _, prefix := range []string{"context", "evidence search", "draft", "proposal"} {
+		if strings.HasPrefix(msg, prefix+":") {
+			stage = prefix
+			break
+		}
+	}
+	switch {
+	case errors.Is(err, errNoClientFacts):
+		stage = "proposal"
+	case errors.Is(err, errEmptyDraft):
+		stage = "draft"
+	}
+	var ce *coreHTTPError
+	if errors.As(err, &ce) {
+		code = ce.code
+		status = ce.status
+	}
+	if code == "" {
+		code = "unclassified"
+	}
+	return stage, code, status
+}
+
 func (c *Client) Run(ctx context.Context) error {
 	attempt := 0
 	for {
@@ -283,6 +328,12 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 		_, execErr := c.ExecuteRun(ctx, assignment)
 		if execErr != nil {
+			stage, code, status := execFailureFields(execErr)
+			runID := ""
+			if assignment.Run != nil {
+				runID = assignment.Run.ID
+			}
+			slog.Warn("agent run execution failed", "run_id", runID, "stage", stage, "code", code, "http_status", status)
 			attempt++
 			timer := time.NewTimer(backoff(attempt, c.cfg.MaxBackoff))
 			select {

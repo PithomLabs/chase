@@ -25,6 +25,12 @@ type DraftFailureClass struct {
 // terminate the run; timeouts, transport errors, 429/5xx, and replay
 // unavailability stay transient and reclaimable.
 func ClassifyDraftErr(err error) DraftFailureClass {
+	if errors.Is(err, ErrAgentEmptyDraft) || errors.Is(err, providers.ErrInferenceEmptyResponse) {
+		return DraftFailureClass{Code: "inference_empty_response", Permanent: true, BlockedCode: domain.BlockedAgentEmptyDraft}
+	}
+	if errors.Is(err, providers.ErrInferenceInvalidResponse) {
+		return DraftFailureClass{Code: "inference_invalid_response", Permanent: true, BlockedCode: domain.BlockedAgentInferenceFailed}
+	}
 	var ce *providers.ProviderCallError
 	if errors.As(err, &ce) {
 		switch ce.Code {
@@ -41,7 +47,10 @@ func ClassifyDraftErr(err error) DraftFailureClass {
 	var he *providers.ProviderHTTPError
 	if errors.As(err, &he) {
 		code := fmt.Sprintf("http_%d", he.Status)
-		permanent := he.Status == http.StatusUnprocessableEntity || he.Status == http.StatusBadRequest
+		// Un-enveloped fallback mirrors the typed policy: client-side
+		// 4xx is permanent, except explicitly transient 408/429.
+		permanent := he.Status >= 400 && he.Status < 500 &&
+			he.Status != http.StatusRequestTimeout && he.Status != http.StatusTooManyRequests
 		class := DraftFailureClass{Code: code, Permanent: permanent}
 		if permanent {
 			class.BlockedCode = domain.BlockedAgentInferenceFailed

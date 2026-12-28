@@ -25,7 +25,8 @@
   .steps li { padding:9px 0; border-bottom:1px solid #eef2f6; display:flex; justify-content:space-between; gap:10px; }
   .steps li:last-child { border-bottom:0; }
   .pill { font-size:12px; font-weight:600; }
-  .pill.running { color:var(--accent); } .pill.completed { color:var(--ok); } .pill.blocked { color:var(--danger); }
+  .pill.running { color:var(--accent); } .pill.completed { color:var(--ok); } .pill.blocked { color:var(--danger); } .pill.failed { color:#b45309; }
+  .steps .step-detail { display:block; font-size:12px; margin-top:2px; }
   pre.msg { margin:10px 0 0; padding:14px; bgcolor:#fbfdff; background:#fbfdff; border:1px solid var(--line); border-radius:8px; white-space:pre-wrap; font: inherit; }
   .approval-warning { background:#fff8e6; border:1px solid #f7d48b; border-radius:8px; padding:12px 14px; font-weight:600; margin:12px 0; }
   .digest { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background:#f2f5f8; border-radius:6px; padding:2px 7px; }

@@ -44,21 +44,27 @@ func ValidateInferenceRequest(req InferenceRequest) error {
 // envelope code so Core can terminate the run deterministically.
 var ErrInferenceEmptyResponse = fmt.Errorf("inference: subject and body required")
 
+// ErrInferenceInvalidResponse marks any other structurally invalid
+// inference response (oversize fields, NUL bytes). Core classifies it
+// permanent (agent_inference_failed) wherever the response is rejected,
+// including local validation after a worker returns HTTP 200.
+var ErrInferenceInvalidResponse = fmt.Errorf("inference: invalid response")
+
 func ValidateInferenceResponse(resp InferenceResponse) error {
 	if strings.TrimSpace(resp.Subject) == "" || strings.TrimSpace(resp.Body) == "" {
 		return fmt.Errorf("%w", ErrInferenceEmptyResponse)
 	}
 	if len(resp.Subject) > MaxInferenceSubjectBytes {
-		return fmt.Errorf("inference: subject exceeds %d bytes", MaxInferenceSubjectBytes)
+		return fmt.Errorf("inference: subject exceeds %d bytes: %w", MaxInferenceSubjectBytes, ErrInferenceInvalidResponse)
 	}
 	if len(resp.Body) > MaxInferenceBodyBytes {
-		return fmt.Errorf("inference: body exceeds %d bytes", MaxInferenceBodyBytes)
+		return fmt.Errorf("inference: body exceeds %d bytes: %w", MaxInferenceBodyBytes, ErrInferenceInvalidResponse)
 	}
 	if len(resp.Explanation) > MaxInferenceResponseBytes || len(resp.Limitations) > MaxInferenceResponseBytes {
-		return fmt.Errorf("inference: explanation/limitations exceeds bound")
+		return fmt.Errorf("inference: explanation/limitations exceeds bound: %w", ErrInferenceInvalidResponse)
 	}
 	if strings.ContainsRune(resp.Subject, 0) || strings.ContainsRune(resp.Body, 0) {
-		return fmt.Errorf("inference: output contains NUL")
+		return fmt.Errorf("inference: output contains NUL: %w", ErrInferenceInvalidResponse)
 	}
 	return nil
 }

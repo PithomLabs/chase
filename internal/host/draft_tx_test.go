@@ -96,6 +96,12 @@ func TestDraftInferenceRunsOutsideTx(t *testing.T) {
 	if _, err := ag.ExecuteRun(ctx, assign); err != nil {
 		t.Fatalf("ExecuteRun with 1-connection pool: %v (inference must run outside the read tx)", err)
 	}
+	if n := draftEventCount(t, gw, runID, "running"); n < 1 {
+		t.Fatalf("drafting running events = %d, want >=1", n)
+	}
+	if n := draftEventCount(t, gw, runID, "completed"); n < 1 {
+		t.Fatalf("drafting completed events = %d, want >=1 (draft-ready; proposal submit completes the step again)", n)
+	}
 	select {
 	case acquired := <-probe.acquired:
 		if !acquired {

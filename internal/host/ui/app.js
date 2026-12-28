@@ -14,7 +14,8 @@ const blockedFallbacks = {
   gmail_not_applied: 'Gmail did not accept the message — nothing was sent. Start a new review to prepare a fresh approval.',
   evidence_check_unavailable: 'Supporting document check could not complete — try again.',
   client_correspondence_unmatched: 'No correspondence from the authorized client sender — owner review required.',
-  agent_empty_draft: 'Generated response was empty — start a new review.'
+  agent_empty_draft: 'Generated response was empty — start a new review.',
+  agent_inference_failed: 'Generated response could not be prepared — owner review required.'
 };
 const stepLabels = {
   'gmail.retrieving': 'Reading client email',
@@ -27,6 +28,7 @@ const stepLabels = {
 const statusLabels = {
   'running': 'in progress',
   'completed': 'done',
+  'failed': 'will retry',
   'blocked': 'needs attention'
 };
 function setHeaderForSession(signedIn) {
@@ -122,7 +124,10 @@ function eventsCard(d) {
     if (ev.status === 'running' && seen.has(ev.step)) return;
     seen.add(ev.step);
     const li = el('li');
-    li.appendChild(el('span', '', stepLabels[ev.step] || 'Updating case'));
+    const left = el('div');
+    left.appendChild(el('span', '', stepLabels[ev.step] || 'Updating case'));
+    if (ev.detail) left.appendChild(el('div', 'muted step-detail', ev.detail));
+    li.appendChild(left);
     li.appendChild(el('span', 'pill ' + ev.status, statusLabels[ev.status] || ev.status));
     ul.appendChild(li);
   });
