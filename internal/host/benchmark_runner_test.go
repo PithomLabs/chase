@@ -383,3 +383,35 @@ func TestBenchmarkDeterminismDoubleRun(t *testing.T) {
 		t.Logf("determinism %s jitter detected: %s != %s", scenarioID, dj, d2)
 	}
 }
+
+// Two genuinely indistinguishable governing candidates (both active,
+// verified, effective windows covering the invoice due date) must
+// still block as governing_sow_ambiguous — the missing-evidence
+// reason must not swallow the ambiguity direction.
+func TestBenchmarkAmbiguousGoverningSOWStillAmbiguous(t *testing.T) {
+	gw := newGoldenWorld(t)
+	h := gw.host
+	ctx := context.Background()
+	seedBenchmarkGmailConn(t, h, DemoTenantID)
+	// SeedDemo already inserted sow-acme-001 (doc-sow). Add a second
+	// candidate backed by the verified delivery-acceptance document,
+	// with the same client and an effective window covering INV-001's
+	// due date (2026-12-20): indistinguishable to the resolver.
+	var boxFileID, boxVersionID string
+	if err := h.Pool.QueryRow(ctx, `SELECT box_file_id, box_version_id FROM chase_documents WHERE tenant_id=$1 AND id='doc-delivery'`, DemoTenantID).Scan(&boxFileID, &boxVersionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Pool.Exec(ctx, `
+INSERT INTO chase_governing_sows
+(id, tenant_id, client_id, document_id, box_file_id, box_version_id, effective_from, effective_to, active, verified)
+VALUES ('sow-acme-002', $1, $2, 'doc-delivery', $3, $4, '2026-01-01', '2026-12-31', TRUE, TRUE)`,
+		DemoTenantID, DemoClientID, boxFileID, boxVersionID); err != nil {
+		t.Fatal(err)
+	}
+	sess := benchmarkSession(t, gw)
+	state := runBenchmarkPipeline(t, gw, sess, DemoInvoiceID)
+	if state.UIState != "blocked" || state.BlockedReason != domain.BlockedGoverningSOWAmbiguous {
+		t.Fatalf("two-candidate run = ui_state=%q blocked=%q, want blocked/governing_sow_ambiguous", state.UIState, state.BlockedReason)
+	}
+	t.Log("ambiguous governing SOW regression PASS")
+}

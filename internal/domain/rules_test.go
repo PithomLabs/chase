@@ -169,12 +169,13 @@ func TestValidateProposalRejectsStaleAndCrossTenant(t *testing.T) {
 
 func TestBlockedMessagesAreSpecific(t *testing.T) {
 	want := map[string]string{
-		BlockedGmailExpired:           "Gmail authorization expired",
-		BlockedBoxUnverifiable:        "Box document unverifiable",
-		BlockedPineconeNoCandidate:    "No matching evidence found",
-		BlockedGoverningSOWAmbiguous:  "Governing SOW ambiguous",
-		BlockedApprovalPayloadChanged: "Approved message changed",
-		BlockedGmailOutcomeUnknown:    "Gmail send outcome UNKNOWN",
+		BlockedGmailExpired:             "Gmail authorization expired",
+		BlockedBoxUnverifiable:          "Box document unverifiable",
+		BlockedPineconeNoCandidate:      "No matching evidence found",
+		BlockedGoverningSOWAmbiguous:    "Governing SOW ambiguous",
+		BlockedGoverningEvidenceMissing: "No governing agreement found",
+		BlockedApprovalPayloadChanged:   "Approved message changed",
+		BlockedGmailOutcomeUnknown:      "Gmail send outcome UNKNOWN",
 	}
 	for reason, fragment := range want {
 		if got := BlockedMessage(reason); !strings.Contains(got, fragment) {

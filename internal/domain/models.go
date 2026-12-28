@@ -55,15 +55,16 @@ const (
 
 // Blocked reasons (the UI's six explicit reasons).
 const (
-	BlockedGmailExpired           = "gmail_expired"
-	BlockedBoxUnverifiable        = "box_unverifiable"
-	BlockedPineconeNoCandidate    = "pinecone_no_candidate"
-	BlockedGoverningSOWAmbiguous  = "governing_sow_ambiguous"
-	BlockedApprovalPayloadChanged = "approval_payload_changed"
-	BlockedGmailOutcomeUnknown    = "gmail_outcome_unknown"
-	BlockedGmailNoCorrespondence  = "gmail_no_correspondence"
-	BlockedGmailDecisionPending   = "gmail_decision_pending"
-	BlockedGmailNotApplied        = "gmail_not_applied"
+	BlockedGmailExpired             = "gmail_expired"
+	BlockedBoxUnverifiable          = "box_unverifiable"
+	BlockedPineconeNoCandidate      = "pinecone_no_candidate"
+	BlockedGoverningSOWAmbiguous    = "governing_sow_ambiguous"
+	BlockedGoverningEvidenceMissing = "governing_evidence_missing"
+	BlockedApprovalPayloadChanged   = "approval_payload_changed"
+	BlockedGmailOutcomeUnknown      = "gmail_outcome_unknown"
+	BlockedGmailNoCorrespondence    = "gmail_no_correspondence"
+	BlockedGmailDecisionPending     = "gmail_decision_pending"
+	BlockedGmailNotApplied          = "gmail_not_applied"
 )
 
 // BlockedMessage returns the required user-facing message for a blocked reason.
@@ -77,6 +78,8 @@ func BlockedMessage(reason string) string {
 		return "No matching evidence found — Owner review required."
 	case BlockedGoverningSOWAmbiguous:
 		return "Governing SOW ambiguous — no response can be authorized."
+	case BlockedGoverningEvidenceMissing:
+		return "No governing agreement found — no response can be authorized."
 	case BlockedApprovalPayloadChanged:
 		return "Approved message changed — previous approval is invalid."
 	case BlockedGmailOutcomeUnknown:

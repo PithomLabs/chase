@@ -6,6 +6,7 @@ const blockedFallbacks = {
   box_unverifiable: 'Box document unverifiable — source/version cross-check failed.',
   pinecone_no_candidate: 'No matching evidence found — Owner review required.',
   governing_sow_ambiguous: 'Governing SOW ambiguous — no response can be authorized.',
+  governing_evidence_missing: 'No governing agreement found — no response can be authorized.',
   approval_payload_changed: 'Approved message changed — previous approval is invalid.',
   gmail_outcome_unknown: 'Gmail send outcome UNKNOWN — do not retry automatically.',
   gmail_no_correspondence: 'No Gmail correspondence found for this case — connect Gmail or sync the mailbox.',

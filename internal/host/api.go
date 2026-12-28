@@ -650,7 +650,9 @@ func (h *Host) handleAgentProposal(w http.ResponseWriter, r *http.Request) {
 		claims.Tenant, claims.Subject, app.ProposalSubmitInput{RunID: claims.RunID, Proposal: p})
 	if err != nil {
 		switch {
-		case errors.Is(err, domain.ErrNoGoverningSOW), errors.Is(err, domain.ErrAmbiguousGoverningSOW):
+		case errors.Is(err, domain.ErrNoGoverningSOW):
+			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedGoverningEvidenceMissing)
+		case errors.Is(err, domain.ErrAmbiguousGoverningSOW):
 			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedGoverningSOWAmbiguous)
 		case errors.Is(err, domain.ErrUnverifiedEvidence), errors.Is(err, app.ErrEvidenceUnverifiable):
 			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedBoxUnverifiable)

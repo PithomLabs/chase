@@ -232,6 +232,7 @@ func TestDashboardBlockedReasons(t *testing.T) {
 		{domain.BlockedBoxUnverifiable, "Box document unverifiable"},
 		{domain.BlockedPineconeNoCandidate, "No matching evidence found"},
 		{domain.BlockedGoverningSOWAmbiguous, "Governing SOW ambiguous"},
+		{domain.BlockedGoverningEvidenceMissing, "No governing agreement found"},
 	} {
 		if err := store.InTenantTx(ctx, h.Pool, DemoTenantID, func(db store.DB) error {
 			_, err := db.Exec(ctx, `UPDATE chase_agent_runs SET status='failed', error_code=$1 WHERE id='run-block'`, tc.code)

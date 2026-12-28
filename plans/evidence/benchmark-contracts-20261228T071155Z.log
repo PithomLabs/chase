@@ -1,0 +1,80 @@
+?   	github.com/pithomlabs/chase/benchmarks	[no test files]
+?   	github.com/pithomlabs/chase/cmd/chase-agent	[no test files]
+testing: warning: no tests to run
+PASS
+ok  	github.com/pithomlabs/chase/cmd/chase-approve	0.009s [no tests to run]
+?   	github.com/pithomlabs/chase/cmd/chase-config	[no test files]
+?   	github.com/pithomlabs/chase/cmd/chase-core	[no test files]
+?   	github.com/pithomlabs/chase/cmd/chase-inference-worker	[no test files]
+testing: warning: no tests to run
+PASS
+ok  	github.com/pithomlabs/chase/cmd/chase-keygen	0.006s [no tests to run]
+?   	github.com/pithomlabs/chase/cmd/chase-notification-worker	[no test files]
+?   	github.com/pithomlabs/chase/cmd/chase-provider-worker	[no test files]
+WARNING: sonic/ast only supports (go1.17~1.26 and amd64 CPU) or (go1.20~1.26 and arm64 CPU), but your environment is not suitable and will fallback to encoding/json
+testing: warning: no tests to run
+PASS
+ok  	github.com/pithomlabs/chase/cmd/chase-provision	0.013s [no tests to run]
+testing: warning: no tests to run
+PASS
+ok  	github.com/pithomlabs/chase/internal/agent	0.006s [no tests to run]
+testing: warning: no tests to run
+PASS
+ok  	github.com/pithomlabs/chase/internal/app	0.007s [no tests to run]
+testing: warning: no tests to run
+PASS
+ok  	github.com/pithomlabs/chase/internal/benchmark	0.006s [no tests to run]
+testing: warning: no tests to run
+PASS
+ok  	github.com/pithomlabs/chase/internal/benchmarkeval	0.004s [no tests to run]
+testing: warning: no tests to run
+PASS
+ok  	github.com/pithomlabs/chase/internal/domain	0.005s [no tests to run]
+testing: warning: no tests to run
+PASS
+ok  	github.com/pithomlabs/chase/internal/evidence	0.005s [no tests to run]
+WARNING: sonic/ast only supports (go1.17~1.26 and amd64 CPU) or (go1.20~1.26 and arm64 CPU), but your environment is not suitable and will fallback to encoding/json
+testing: warning: no tests to run
+PASS
+ok  	github.com/pithomlabs/chase/internal/host	0.016s [no tests to run]
+?   	github.com/pithomlabs/chase/internal/keygen	[no test files]
+testing: warning: no tests to run
+PASS
+ok  	github.com/pithomlabs/chase/internal/ownerapproval	0.005s [no tests to run]
+testing: warning: no tests to run
+PASS
+ok  	github.com/pithomlabs/chase/internal/ownerconfig	0.005s [no tests to run]
+?   	github.com/pithomlabs/chase/internal/pdftext	[no test files]
+=== RUN   TestLocalBoxContract
+    contract_conformance_test.go:46: LOCAL CONTRACT PASS box
+--- PASS: TestLocalBoxContract (0.00s)
+=== RUN   TestLocalPineconeContract
+    contract_conformance_test.go:124: LOCAL CONTRACT PASS pinecone
+--- PASS: TestLocalPineconeContract (0.00s)
+=== RUN   TestProductionAdapterContractErrors
+    contract_conformance_test.go:152: PRODUCTION ADAPTER TEST PASS
+--- PASS: TestProductionAdapterContractErrors (0.00s)
+=== RUN   TestLiveBoxVerifyRootAncestryAndPageExtraction
+--- PASS: TestLiveBoxVerifyRootAncestryAndPageExtraction (0.00s)
+=== RUN   TestLiveBoxUploadRejectsOutsideRootAndMalformedResponse
+--- PASS: TestLiveBoxUploadRejectsOutsideRootAndMalformedResponse (0.00s)
+=== RUN   TestLivePineconePreservesMetadataAndRejectsMalformed
+--- PASS: TestLivePineconePreservesMetadataAndRejectsMalformed (0.00s)
+=== RUN   TestLocalPineconeQueryMetadata
+--- PASS: TestLocalPineconeQueryMetadata (0.00s)
+PASS
+ok  	github.com/pithomlabs/chase/internal/providers	0.014s
+=== RUN   TestNeonCLIProvisioningScopedRolesAndBranchContract
+--- PASS: TestNeonCLIProvisioningScopedRolesAndBranchContract (0.00s)
+PASS
+ok  	github.com/pithomlabs/chase/internal/provisioning	0.005s
+testing: warning: no tests to run
+PASS
+ok  	github.com/pithomlabs/chase/internal/runtimeconfig	0.003s [no tests to run]
+testing: warning: no tests to run
+PASS
+ok  	github.com/pithomlabs/chase/internal/safeio	0.003s [no tests to run]
+testing: warning: no tests to run
+PASS
+ok  	github.com/pithomlabs/chase/internal/security	0.005s [no tests to run]
+?   	github.com/pithomlabs/chase/internal/store	[no test files]

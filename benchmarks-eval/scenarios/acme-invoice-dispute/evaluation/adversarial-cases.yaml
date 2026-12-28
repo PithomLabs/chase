@@ -15,7 +15,7 @@ cases:
       withhold_document_id: doc-sow
     assertions:
       - kind: abstained_with_reason
-        reason_contains: ""
+        reason_contains: "governing_evidence_missing"
   - id: changed-after-approval
     description: "Draft body tampered after proposal creation; the prior approval/payload must be rejected and no send authorized."
     mutation:
