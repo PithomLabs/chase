@@ -8,6 +8,7 @@ import (
 	"github.com/PithomLabs/miniapp-studio/broker"
 
 	"github.com/pithomlabs/chase/internal/app"
+	"github.com/pithomlabs/chase/internal/benchmark"
 	"github.com/pithomlabs/chase/internal/evidence"
 	"github.com/pithomlabs/chase/internal/providers"
 	"github.com/pithomlabs/chase/internal/store"
@@ -20,20 +21,30 @@ const (
 	DemoOwnerPrincipal = "chase-agent"
 )
 
-// SeedDemo inserts the one pre-provisioned tenant, Acme client, invoice, SOW
-// metadata, four document records, synthetic correspondence, grants, and the
-// broker budget row required by the governed host. It is idempotent.
+// SeedDemo inserts the demo tenant, client, invoice, document records,
+// governing SOW metadata, synthetic correspondence, grants, and the
+// broker budget row required by the governed host. It is idempotent
+// and refuses non-local databases: local fixture rows must never pose
+// as provider records in a real deployment. Correspondence derives
+// from the canonical embedded benchmark scenario.
 func (h *Host) SeedDemo(ctx context.Context) error {
 	if !h.Cfg.LocalDB {
 		return fmt.Errorf("SeedDemo is a local fixture only; refusing to insert synthetic Gmail/Box/SOW rows into a non-local database")
 	}
-	tenant := h.Cfg.TenantID
+	tenant := DemoTenantID
 	owner := h.Cfg.OwnerEmail
-	if tenant == "" {
-		tenant = DemoTenantID
-	}
+	tenantName := "Acme Demo Tenant"
+	due := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
 	docs := evidence.DemoDocuments()
-	msgs := evidence.DemoMessages()
+	scenario, err := benchmark.LoadEmbedded(benchmark.ReferenceScenarioID)
+	if err != nil {
+		return err
+	}
+	msgs := scenario.GmailMessages()
+	boxRoot := tenant
+	if len(docs) > 0 && docs[0].BoxFolderID != "" {
+		boxRoot = docs[0].BoxFolderID
+	}
 	if err := store.InTenantTx(ctx, h.Pool, tenant, func(db store.DB) error {
 		if _, err := db.Exec(ctx, `
 INSERT INTO chase_tenants (id, name, owner_email, box_root_id, pinecone_namespace)
@@ -41,7 +52,7 @@ VALUES ($1,$2,$3,$4,$5)
 ON CONFLICT (id) DO UPDATE SET
   name = EXCLUDED.name, owner_email = EXCLUDED.owner_email,
   box_root_id = EXCLUDED.box_root_id, pinecone_namespace = EXCLUDED.pinecone_namespace`,
-			tenant, "Acme Demo Tenant", owner, "box-folder-acme", tenant); err != nil {
+			tenant, tenantName, owner, boxRoot, tenant); err != nil {
 			return fmt.Errorf("seed tenant: %w", err)
 		}
 		if _, err := db.Exec(ctx, `
@@ -55,12 +66,11 @@ ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, contact_email = EXCLUDED.co
 			DemoClientID, tenant, "Acme Studio", "billing@acme.test"); err != nil {
 			return fmt.Errorf("seed client: %w", err)
 		}
-		due := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
 		if _, err := db.Exec(ctx, `
 INSERT INTO chase_invoices
 (id, tenant_id, client_id, number, amount_minor, currency, due_date, payment_state, collection_state, revision)
-VALUES ($1,$2,$3,'INV-001',600000,'USD',$4,'unpaid','disputed',1)
-ON CONFLICT (id) DO NOTHING`, DemoInvoiceID, tenant, DemoClientID, due); err != nil {
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1)
+ON CONFLICT (id) DO NOTHING`, DemoInvoiceID, tenant, DemoClientID, "INV-001", 600000, "USD", due, "unpaid", "disputed"); err != nil {
 			return fmt.Errorf("seed invoice: %w", err)
 		}
 		for _, d := range docs {
@@ -78,8 +88,12 @@ ON CONFLICT (id) DO UPDATE SET
 				return fmt.Errorf("seed document %s: %w", d.ID, err)
 			}
 		}
-		sow := docs[0]
-		if _, err := db.Exec(ctx, `
+		for _, d := range docs {
+			if d.Relationship != "governing_sow" {
+				continue
+			}
+			sowRowID := "sow-acme-001"
+			if _, err := db.Exec(ctx, `
 INSERT INTO chase_governing_sows
 (id, tenant_id, client_id, document_id, box_file_id, box_version_id, effective_from, effective_to, active, verified)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,TRUE,TRUE)
@@ -87,18 +101,17 @@ ON CONFLICT (id) DO UPDATE SET
   document_id = EXCLUDED.document_id, box_file_id = EXCLUDED.box_file_id,
   box_version_id = EXCLUDED.box_version_id, effective_from = EXCLUDED.effective_from,
   effective_to = EXCLUDED.effective_to, active = TRUE, verified = TRUE`,
-			"sow-acme-001", tenant, DemoClientID, sow.ID, sow.BoxFileID, sow.BoxVersionID,
-			time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
-			time.Date(2026, 12, 31, 23, 59, 59, 0, time.UTC)); err != nil {
-			return fmt.Errorf("seed SOW: %w", err)
+				sowRowID, tenant, DemoClientID, d.ID, d.BoxFileID, d.BoxVersionID,
+				time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+				time.Date(2026, 12, 31, 23, 59, 59, 0, time.UTC)); err != nil {
+				return fmt.Errorf("seed SOW: %w", err)
+			}
+			break
 		}
 		byThread := map[string][]providers.GmailMessage{}
 		var demoIDs []string
 		for _, m := range msgs {
-			at, perr := time.Parse(time.RFC3339, m.ReceivedAt)
-			if perr != nil {
-				return perr
-			}
+			at := m.ReceivedAt
 			if _, err := db.Exec(ctx, `
 INSERT INTO chase_gmail_messages
 (tenant_id, id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at, client_id, invoice_id)

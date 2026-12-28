@@ -1,0 +1,10 @@
+recipient_role: receiver
+conversations:
+  - id: billing-thread
+    subject: "Question about invoice INV-900"
+    sender_role: client
+    message_ids: [msg-001]
+  - id: social-thread
+    subject: "Summer party"
+    sender_role: other
+    message_ids: [msg-002]

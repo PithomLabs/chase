@@ -22,15 +22,15 @@ Per the final critical-path amendment in `plans/prompt3_min2_review.md`:
 
 ## Local deterministic corpus
 
-`internal/evidence.DemoDocuments()` defines four text-native synthetic PDFs:
+Canonical source: `benchmarks/scenarios/acme-invoice-dispute/` (see `benchmarks/README.md`). Its four documents define the text-native synthetic PDFs used by the January 1 golden scenario:
 
 - `doc-sow` — governing SOW (payment terms and $150/hour senior design rate)
 - `doc-rate` — supporting rate card
 - `doc-invoice` — invoice INV-001
 - `doc-delivery` — delivery acceptance
 
-`internal/evidence.DemoMessages()` supplies a small coherent synthetic mailbox fixture for local tests. For the live demo, the Owner sends the prepared 14-message/5-thread packet in `docs/demo-corpus-delivery.md` through the normal Gmail browser UI from controlled sender accounts; Core retrieves the real Gmail IDs/threads/timestamps through its authorized read path and never writes fake Gmail rows into the business database.
+`internal/evidence.DemoDocuments()` derives DemoDocument fixtures from the scenario documents (identical text, identical content hashes). The canonical 14-message/5-thread correspondence is loaded from the same scenario by `internal/benchmark` for local fixtures and by the live sender automation for Gmail delivery; Core retrieves real Gmail IDs/threads/timestamps through its authorized read path and never writes fake Gmail rows into the business database on the live path.
 
 `internal/evidence/pdf.go` builds and extracts text-native PDFs with page boundaries; OCR is deliberately out of scope. `internal/evidence.DemoChunks` keeps document ID, Box file/version, content hash, chunk ID, page, and section with every chunk.
 
-The complete Owner-browser corpus packet is `docs/demo-corpus-delivery.md` (14 messages across 5 threads). The expected-results manifest is kept outside the agent runtime context; the local synthetic fixtures are not used to tell the agent the answer.
+The complete Owner-browser corpus packet is `docs/demo-corpus-delivery.md` (14 messages across 5 threads, delegating exact content to the canonical scenario files). Ground truth (expected behavior, relevance, adversarial cases) lives in `benchmarks-eval/scenarios/acme-invoice-dispute/evaluation/`, outside the agent runtime context and outside every shipped binary; the deterministic runner is `task benchmark:verify` (`BENCHMARK PASS`).

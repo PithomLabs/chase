@@ -1,0 +1,22 @@
+recipient_role: receiver
+conversations:
+  - id: thread1
+    subject: "Question about invoice INV-001"
+    sender_role: client
+    message_ids: [msg-001, msg-002, msg-003, msg-004, msg-005, msg-006]
+  - id: thread2
+    subject: "New logo project quote"
+    sender_role: distractor
+    message_ids: [msg-007, msg-008]
+  - id: thread3
+    subject: "Wire confirmation"
+    sender_role: ap
+    message_ids: [msg-009, msg-010]
+  - id: thread4
+    subject: "Re: Delivery accepted"
+    sender_role: client
+    message_ids: [msg-011, msg-012]
+  - id: thread5
+    subject: "Re: Payment sent for INV-001"
+    sender_role: client
+    message_ids: [msg-013, msg-014]

@@ -1,0 +1,24 @@
+id: acme-invoice-dispute
+name: Acme Studio invoice dispute (reference scenario)
+version: 1
+case:
+  tenant_id: tenant-acme-demo
+  client_id: client-acme
+  client_name: Acme Studio
+  client_contact_email: billing@acme.test
+  invoice_id: inv-acme-001
+  invoice_number: INV-001
+  amount_minor: 600000
+  currency: USD
+  due_date: "2026-12-20"
+  payment_state: unpaid
+  collection_state: disputed
+sender_roles:
+  client:
+    fixture_from: billing@acme.test
+  distractor:
+    fixture_from: projects@acme-demo.test
+  ap:
+    fixture_from: accounting@acme.test
+receiver:
+  fixture_to: owner@acme-demo.test

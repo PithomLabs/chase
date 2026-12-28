@@ -212,7 +212,10 @@ func hasWord(text, word string) bool {
 
 func hasNegatedContext(text string) bool {
 	lower := strings.ToLower(text)
-	for _, marker := range []string{"unrelated", "do not confuse", "not related", "separate thread", "rather than", "different invoice", "not invoice"} {
+	// Markers must name invoice exclusion explicitly. Generic phrases
+	// like "rather than" appear in legitimate dispute correspondence
+	// (benchmark corpus thread1) and must not suppress binding.
+	for _, marker := range []string{"unrelated", "do not confuse", "not related", "different invoice", "not invoice"} {
 		if strings.Contains(lower, marker) {
 			return true
 		}

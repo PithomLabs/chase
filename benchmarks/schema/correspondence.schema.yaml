@@ -1,0 +1,20 @@
+# Contract for scenarios/<id>/correspondence/*.md front matter.
+# Body after the closing fence is the exact message text.
+front_matter:
+  id: {type: string, required: true, pattern: "^msg-[0-9]+$"}
+  seq: {type: integer, required: true, minimum: 1, note: "Global packet order; contiguous across the scenario."}
+  conversation: {type: string, required: true, note: "Must match a manifest conversation id."}
+  sender_role: {type: string, required: true, note: "Must match the conversation sender_role and a scenario sender_roles key."}
+  direction: {type: string, required: true, enum: [inbound, outbound]}
+  subject: {type: string, required: true}
+  received_at: {type: timestamp, required: true, format: RFC3339}
+# Contract for scenarios/<id>/documents/*.md front matter.
+document_front_matter:
+  id: {type: string, required: true}
+  title: {type: string, required: true}
+  relationship: {type: string, required: true, note: "e.g. governing_sow, rate_card, invoice, delivery_acceptance; scenario-defined vocabulary."}
+  box_folder_id: {type: string, required: true}
+  box_file_id: {type: string, required: true}
+  box_version_id: {type: string, required: true}
+body_note: "Pages are separated by a line containing exactly [[page-break]]."
+  note_outbound: "Outbound requires sender_role equal to manifest recipient_role; From is the receiver fixture, To is the case client contact."

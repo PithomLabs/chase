@@ -71,6 +71,12 @@ tasks:
     cmds:
       - go run ./cmd/chase-core -verify-corpus
 
+  benchmark:verify:
+    desc: Deterministic benchmark harness (loader, structural separation, golden-pipeline runners)
+    cmds:
+      - ./scripts/test-db.sh -run 'TestBenchmarkScenarioAcmeInvoiceDispute|TestStructuralSeparation|TestLoad|TestWriteScenarioLocks' -count=1 -v
+
+
   core:seed:
     desc: Apply CHASE demo seed through Core (requires local/Neon PostgreSQL config)
     cmds:

@@ -1,0 +1,22 @@
+id: minimal-scenario
+name: Minimal generality-proof scenario (test-only)
+version: 1
+case:
+  tenant_id: tenant-beta
+  client_id: client-beta
+  client_name: Beta Consulting
+  client_contact_email: ap@beta.example
+  invoice_id: inv-beta-900
+  invoice_number: INV-900
+  amount_minor: 250000
+  currency: EUR
+  due_date: "2026-03-01"
+  payment_state: unpaid
+  collection_state: disputed
+sender_roles:
+  client:
+    fixture_from: ap@beta.example
+  other:
+    fixture_from: hello@beta.example
+receiver:
+  fixture_to: owner@beta.example

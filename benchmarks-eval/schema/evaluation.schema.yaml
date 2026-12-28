@@ -1,0 +1,25 @@
+# Contract for benchmarks-eval/scenarios/<id>/evaluation/*.yaml.
+# Ground truth only; never embedded in shipped binaries and never
+# readable by runtime code paths.
+expected_behavior:
+  assertions:
+    type: list
+    required: true
+    items:
+      kind: {type: string, required: true, note: "Typed assertion kind from the internal/benchmarkeval registry (versioned)."}
+      params: {type: "map<string, any>", required: false, note: "Scenario-specific values validated per kind by the evaluator."}
+adversarial_cases:
+  cases:
+    type: list
+    required: true
+    items:
+      id: {type: string, required: true}
+      description: {type: string, required: true}
+      mutation:
+        type: object
+        required: false
+        fields:
+          withhold_document_id: {type: string}
+          tamper_draft_after_approval: {type: boolean}
+          cross_tenant_probe: {type: boolean}
+      assertions: {type: list, required: true, note: "Same typed assertion shape as expected_behavior.assertions."}

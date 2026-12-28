@@ -202,7 +202,7 @@ func TestGmailSyncAssociatesCaseAndNonceFetchesNewMessages(t *testing.T) {
 				foundLive = true
 			case "live-distractor-1":
 				foundDistractor = true
-			case "msg-005":
+			case "msg-009": // canonical wire message (thread3)
 				foundSeedDistractor = true
 			}
 		}
@@ -221,10 +221,10 @@ func TestGmailSyncAssociatesCaseAndNonceFetchesNewMessages(t *testing.T) {
 		for _, u := range unbound {
 			unboundSet[u.ThreadID] = true
 		}
-		if !unboundSet["live-thread-distractor"] || !unboundSet["thread-002"] {
+		if !unboundSet["live-thread-distractor"] || !unboundSet["thread3"] || !unboundSet["thread2"] {
 			t.Fatalf("unbound threads = %+v, want distractor threads excluded", unbound)
 		}
-		if unboundSet["thread-001"] || unboundSet["thread-003"] {
+		if unboundSet["thread1"] || unboundSet["thread4"] || unboundSet["thread5"] {
 			t.Fatalf("relevant seeded threads unexpectedly unbound: %+v", unbound)
 		}
 		return nil
@@ -247,7 +247,7 @@ func TestGmailSyncAssociatesCaseAndNonceFetchesNewMessages(t *testing.T) {
 		if m.ID == "live-client-1" {
 			seenLive = true
 		}
-		if m.ID == "live-distractor-1" || m.ID == "msg-005" {
+		if m.ID == "live-distractor-1" || m.ID == "msg-009" {
 			seenDistractor = true
 		}
 	}
@@ -599,7 +599,7 @@ func TestProposalUsesServerEvidenceAndRejectsSOWHashMismatch(t *testing.T) {
 	forged.Verified = true
 	proposal := domain.AgentProposal{
 		BaseRevision: 1,
-		DisputeFacts: []domain.DisputeFact{{Fact: "Client disputes hours", SourceMessage: "msg-001", SourceThread: "thread-001"}},
+		DisputeFacts: []domain.DisputeFact{{Fact: "Client disputes hours", SourceMessage: "msg-001", SourceThread: "thread1"}},
 		EvidenceRefs: []domain.EvidenceRef{forged},
 		Subject:      "Re: Invoice INV-001", Body: "Grounded response body", Action: "respond_to_dispute",
 	}

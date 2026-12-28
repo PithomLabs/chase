@@ -184,7 +184,7 @@ func ensureTestRun(t *testing.T, h *Host, tenant, hash string, generation int) {
 	seeds := make([]store.CorpusSendSeed, 0, 14)
 	for _, m := range CorpusManifest() {
 		seeds = append(seeds, store.CorpusSendSeed{
-			Seq: m.Seq, SenderRole: m.SenderRole, SenderEmail: corpusTestSenderEmails[m.SenderRole],
+				Seq: m.Seq, SenderRole: m.SenderRole, SenderEmail: corpusTestSenderEmails[m.SenderRole],
 			Recipient: "ask@pithomlabs.com", Subject: m.Subject, ThreadGroup: m.ThreadGroup,
 			EffectID:        corpusEffectID(hash, generation, m.Seq),
 			MessageIDHeader: corpusMessageIDHeader(hash, generation, m.Seq),

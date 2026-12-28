@@ -1,0 +1,16 @@
+# Contract for scenarios/<id>/manifest.yaml: delivery metadata and
+# structural relationships only. No expected answers, relevance labels,
+# or scoring data belong here (those live in benchmarks-eval/).
+fields:
+  conversations:
+    type: list
+    required: true
+    items:
+      id: {type: string, required: true, pattern: "^[a-z0-9][a-z0-9-]*$"}
+      subject: {type: string, required: true}
+      sender_role: {type: string, required: true}
+      message_ids:
+        type: list
+        required: true
+        note: "Ordered; must partition the correspondence files exactly once."
+  recipient_role: {type: string, required: true, note: "Scenario role whose configured address receives live delivery (e.g. receiver)."}

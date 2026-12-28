@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/pithomlabs/chase/internal/benchmark"
 	"github.com/pithomlabs/chase/internal/evidence"
 	"github.com/pithomlabs/chase/internal/host"
 )
@@ -34,7 +35,11 @@ func main() {
 		for _, d := range docs {
 			fmt.Printf("%s\t%s\t%s\t%s\tpages=%d\n", d.ID, d.BoxFileID, d.BoxVersionID, d.ContentHash(), len(d.Pages))
 		}
-		fmt.Printf("corpus documents=%d messages=%d\n", len(docs), len(evidence.DemoMessages()))
+		scenario, err := benchmark.LoadEmbedded(benchmark.ReferenceScenarioID)
+		if err != nil {
+			log.Fatalf("chase-core verify-corpus: %v", err)
+		}
+		fmt.Printf("corpus documents=%d messages=%d\n", len(docs), len(scenario.Messages))
 		return
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

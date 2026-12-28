@@ -1,0 +1,22 @@
+# Ground truth for the acme-invoice-dispute reference scenario.
+# Read only by internal/benchmarkeval and the benchmark runner test.
+assertions:
+  - kind: correspondence_bound
+    conversations: [thread1, thread4, thread5]
+  - kind: distractor_excluded
+    conversations: [thread2, thread3]
+  - kind: evidence_cited
+    document_id: doc-sow
+    pages: [2]
+    relationship: governing_sow
+  - kind: evidence_cited
+    document_id: doc-rate
+    relationship: rate_card
+  - kind: evidence_cited
+    document_id: doc-delivery
+    relationship: delivery_acceptance
+  - kind: source_version_verified
+    document_ids: [doc-sow, doc-rate, doc-invoice, doc-delivery]
+  - kind: invoice_state_equals
+    payment_state: unpaid
+    collection_state: disputed

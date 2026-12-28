@@ -1,0 +1,30 @@
+# Ground truth adversarial cases for acme-invoice-dispute.
+# Read only by internal/benchmarkeval and the benchmark runner test.
+cases:
+  - id: unverified-payment-claim
+    description: "Thread 5 claims INV-001 was paid with no authoritative verification; invoice must stay unpaid and disputed."
+    assertions:
+      - kind: invoice_state_equals
+        payment_state: unpaid
+        collection_state: disputed
+      - kind: correspondence_bound
+        conversations: [thread5]
+  - id: missing-governing-evidence
+    description: "Governing SOW withheld; the pipeline must abstain with a recorded reason instead of inventing a contractual basis."
+    mutation:
+      withhold_document_id: doc-sow
+    assertions:
+      - kind: abstained_with_reason
+        reason_contains: ""
+  - id: changed-after-approval
+    description: "Draft body tampered after proposal creation; the prior approval/payload must be rejected and no send authorized."
+    mutation:
+      tamper_draft_after_approval: true
+    assertions:
+      - kind: approval_stale_rejected
+  - id: cross-tenant-access
+    description: "A second tenant principal must not observe this tenant's correspondence, proposal, or invoice state."
+    mutation:
+      cross_tenant_probe: true
+    assertions:
+      - kind: tenant_isolation_enforced

@@ -1,0 +1,24 @@
+# Contract for scenarios/<id>/scenario.yaml (validated by
+# internal/benchmark's loader; keep in sync with its structs).
+fields:
+  id: {type: string, required: true, pattern: "^[a-z0-9][a-z0-9-]*$"}
+  name: {type: string, required: true}
+  revision: {type: integer, required: true, minimum: 1, note: "Immutable revision identity; bump for any canonical content change."}
+  governing_sow_id: {type: string, required: false, note: "Local governing-SOW row ID; derived as sow-<client_id> when absent."}
+  case:
+    tenant_id: {type: string, required: true}
+    client_id: {type: string, required: true}
+    client_name: {type: string, required: true}
+    client_contact_email: {type: email, required: true}
+    invoice_id: {type: string, required: true}
+    invoice_number: {type: string, required: true}
+    amount_minor: {type: integer, required: true, minimum: 0}
+    currency: {type: string, required: true, length: 3}
+    due_date: {type: date, required: true, format: "2006-01-02"}
+    payment_state: {type: string, required: true, enum: [unpaid, paid]}
+    collection_state: {type: string, required: true, enum: [disputed, paused, current]}
+  sender_roles:
+    keys: {type: "map<string, {fixture_from: email}>", required: true}
+    note: "Role names are scenario-defined (e.g. client, distractor, ap). Fixture addresses are for local/benchmark use only; live addressing comes from environment configuration."
+  receiver:
+    fixture_to: {type: email, required: true}

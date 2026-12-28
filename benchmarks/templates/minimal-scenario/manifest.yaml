@@ -1,0 +1,6 @@
+recipient_role: receiver
+conversations:
+  - id: thread1
+    subject: "Question about invoice INV-001"
+    sender_role: client
+    message_ids: [msg-001]

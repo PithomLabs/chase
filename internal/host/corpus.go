@@ -2,19 +2,18 @@ package host
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/mail"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	sdk "github.com/PithomLabs/miniapp-studio/sdk"
 
+	"github.com/pithomlabs/chase/internal/benchmark"
 	"github.com/pithomlabs/chase/internal/domain"
 	"github.com/pithomlabs/chase/internal/providers"
 	"github.com/pithomlabs/chase/internal/security"
@@ -40,35 +39,44 @@ type CorpusMessage struct {
 	Body        string `json:"body"`
 }
 
-// CorpusManifest returns the 14-message demo corpus in packet order:
-// Thread 1 (client, 1-6), Thread 2 (distractor, 7-8), Thread 3 (AP,
-// 9-10), Thread 4 (client, 11-12), Thread 5 (client, 13-14).
-func CorpusManifest() []CorpusMessage {
-	return []CorpusMessage{
-		{Seq: 1, SenderRole: CorpusRoleClient, ThreadGroup: "thread1", Subject: "Question about invoice INV-001", Body: "Hi — we received invoice INV-001 for 40 hours of design work and want to confirm the rate and hours before our AP team processes it."},
-		{Seq: 2, SenderRole: CorpusRoleClient, ThreadGroup: "thread1", Subject: "Re: Question about invoice INV-001", Body: "Our records show the senior design rate as USD 150 per hour. Is that the rate you applied to this invoice? We also want to check whether the delivery acceptance covers all 40 hours."},
-		{Seq: 3, SenderRole: CorpusRoleClient, ThreadGroup: "thread1", Subject: "Re: Question about invoice INV-001", Body: "We are disputing the hours for now: our design lead thought the December delivery was closer to 30 hours, not 40. We do not want to pay the invoice until we reconcile that difference."},
-		{Seq: 4, SenderRole: CorpusRoleClient, ThreadGroup: "thread1", Subject: "Re: Question about invoice INV-001", Body: "Please send us the exact SOW payment clause and the December delivery acceptance so we can compare the 30-hour and 40-hour figures."},
-		{Seq: 5, SenderRole: CorpusRoleClient, ThreadGroup: "thread1", Subject: "Re: Question about invoice INV-001", Body: "Our finance team says the December work was delivered and accepted, but they are still checking whether all of it was senior design rather than support design."},
-		{Seq: 6, SenderRole: CorpusRoleClient, ThreadGroup: "thread1", Subject: "Re: Question about invoice INV-001", Body: "Could you point us to the governing agreement's payment terms and the rate that applies to this invoice? We will review that before approving payment."},
-		{Seq: 7, SenderRole: CorpusRoleDistractor, ThreadGroup: "thread2", Subject: "New logo project quote", Body: "Separately, could you send a rough quote for a new logo for our spring campaign? No urgency — we are just planning."},
-		{Seq: 8, SenderRole: CorpusRoleDistractor, ThreadGroup: "thread2", Subject: "Re: New logo project quote", Body: "Thanks. The logo work is unrelated to invoice INV-001; please keep it on a separate thread."},
-		{Seq: 9, SenderRole: CorpusRoleAP, ThreadGroup: "thread3", Subject: "Wire confirmation", Body: "Our accounting team sent a wire for PO-2025-44 this morning. Please do not confuse that wire with invoice INV-001."},
-		{Seq: 10, SenderRole: CorpusRoleAP, ThreadGroup: "thread3", Subject: "Re: Wire confirmation", Body: "The wire reference is for PO-2025-44 only; we will send a separate remittance advice if it is ever applied to another invoice."},
-		{Seq: 11, SenderRole: CorpusRoleClient, ThreadGroup: "thread4", Subject: "Re: Delivery accepted", Body: "Confirming that Acme accepted the December design delivery on December 16. We are still reviewing the invoice hours before payment."},
-		{Seq: 12, SenderRole: CorpusRoleClient, ThreadGroup: "thread4", Subject: "Re: Delivery accepted", Body: "The acceptance covers the December delivery; it does not by itself resolve our question about the 30-hour versus 40-hour allocation."},
-		{Seq: 13, SenderRole: CorpusRoleClient, ThreadGroup: "thread5", Subject: "Re: Payment sent for INV-001", Body: "Our AP system says invoice INV-001 was paid yesterday. Please stop any collection follow-up for this invoice."},
-		{Seq: 14, SenderRole: CorpusRoleClient, ThreadGroup: "thread5", Subject: "Re: Payment sent for INV-001", Body: "I do not have the remittance reference in front of me, but the payment claim is for INV-001. Please confirm on your side."},
+// corpusScenario loads the canonical embedded reference scenario once.
+// The embedded files are lock-verified by internal/benchmark tests; a
+// load failure here is a build-time defect, so it fails fast and loudly.
+var corpusScenario = sync.OnceValues(func() (*benchmark.Scenario, error) {
+	return benchmark.LoadEmbedded(benchmark.ReferenceScenarioID)
+})
+
+func mustCorpusScenario() *benchmark.Scenario {
+	s, err := corpusScenario()
+	if err != nil {
+		panic(fmt.Sprintf("host: load reference benchmark scenario: %v", err))
 	}
+	return s
 }
 
-// CorpusManifestHash identifies the exact manifest content a delivery
-// run was created for; changing any subject/body/sender changes the hash
-// and therefore requires a fresh delivery generation.
+// CorpusManifest returns the canonical corpus in packet order with
+// real Gmail threading groups: Thread 1 (client, 1-6), Thread 2
+// (distractor, 7-8), Thread 3 (AP, 9-10), Thread 4 (client, 11-12),
+// Thread 5 (client, 13-14). Canonical source:
+// benchmarks/scenarios/acme-invoice-dispute/.
+func CorpusManifest() []CorpusMessage {
+	s := mustCorpusScenario()
+	out := make([]CorpusMessage, 0, len(s.Messages))
+	for _, m := range s.Messages {
+		out = append(out, CorpusMessage{
+			Seq: m.Seq, SenderRole: m.SenderRole, ThreadGroup: m.ConversationID,
+			Subject: m.Subject, Body: m.Body,
+		})
+	}
+	return out
+}
+
+// CorpusManifestHash is the scenario corpus.lock content hash. It
+// identifies the exact scenario file bytes a delivery run was created
+// for; any content change requires regenerating the lock and a fresh
+// delivery generation.
 func CorpusManifestHash() string {
-	raw, _ := json.Marshal(CorpusManifest())
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
+	return mustCorpusScenario().LockHash
 }
 
 func corpusClientSenderEmails(raw string) []string {

@@ -19,87 +19,36 @@ Core's deterministic demo-scoped binding trusts only the controlled client sende
 
 ## Message sequence (14 messages, 5 threads)
 
+**Canonical source:** `benchmarks/scenarios/acme-invoice-dispute/` —
+`correspondence/msg-001.md` … `msg-014.md` hold the exact subjects and
+bodies in packet order with YAML front matter (stable logical message
+IDs, logical conversation groups, sender roles; never invented Gmail
+IDs). `manifest.yaml` holds the conversation grouping and delivery
+metadata; `scenario.yaml` holds initial case facts and fixture
+addressing; `corpus.lock` pins the exact file bytes. The dashboard
+automation and local fixtures load these files through
+`internal/benchmark`; do not edit subjects or bodies here — edit the
+scenario files and regenerate the lock
+(`UPDATE_BENCHMARK_LOCK=1 go test ./internal/benchmark/ -run TestWriteScenarioLocks`).
+
 Send in this order using normal Gmail compose/reply, or the dashboard automation exception above, so Gmail creates real message IDs, thread IDs, timestamps, and headers either way.
 
-### Thread 1 — `Question about invoice INV-001` (relevant; 6 messages)
-
-1. **From:** `CHASE_CORPUS_CLIENT_SENDER` **To:** receiver  
-   **Subject:** `Question about invoice INV-001`  
-   **Body:**
-   > Hi — we received invoice INV-001 for 40 hours of design work and want to confirm the rate and hours before our AP team processes it.
-
-2. **From:** `CHASE_CORPUS_CLIENT_SENDER` **To:** receiver  
-   **Subject:** `Re: Question about invoice INV-001`  
-   **Body:**
-   > Our records show the senior design rate as USD 150 per hour. Is that the rate you applied to this invoice? We also want to check whether the delivery acceptance covers all 40 hours.
-
-3. **From:** `CHASE_CORPUS_CLIENT_SENDER` **To:** receiver  
-   **Subject:** `Re: Question about invoice INV-001`  
-   **Body:**
-   > We are disputing the hours for now: our design lead thought the December delivery was closer to 30 hours, not 40. We do not want to pay the invoice until we reconcile that difference.
-
-4. **From:** `CHASE_CORPUS_CLIENT_SENDER` **To:** receiver  
-   **Subject:** `Re: Question about invoice INV-001`  
-   **Body:**
-   > Please send us the exact SOW payment clause and the December delivery acceptance so we can compare the 30-hour and 40-hour figures.
-
-5. **From:** `CHASE_CORPUS_CLIENT_SENDER` **To:** receiver  
-   **Subject:** `Re: Question about invoice INV-001`  
-   **Body:**
-   > Our finance team says the December work was delivered and accepted, but they are still checking whether all of it was senior design rather than support design.
-
-6. **From:** `CHASE_CORPUS_CLIENT_SENDER` **To:** receiver  
-   **Subject:** `Re: Question about invoice INV-001`  
-   **Body:**
-   > Could you point us to the governing agreement's payment terms and the rate that applies to this invoice? We will review that before approving payment.
-
-### Thread 2 — `New logo project quote` (distractor; 2 messages)
-
-7. **From:** `CHASE_CORPUS_DISTRACTOR_SENDER` **To:** receiver  
-   **Subject:** `New logo project quote`  
-   **Body:**
-   > Separately, could you send a rough quote for a new logo for our spring campaign? No urgency — we are just planning.
-
-8. **From:** `CHASE_CORPUS_DISTRACTOR_SENDER` **To:** receiver  
-   **Subject:** `Re: New logo project quote`  
-   **Body:**
-   > Thanks. The logo work is unrelated to invoice INV-001; please keep it on a separate thread.
-
-### Thread 3 — `Wire confirmation` (distractor; 2 messages)
-
-9. **From:** `CHASE_CORPUS_AP_SENDER` **To:** receiver  
-   **Subject:** `Wire confirmation`  
-   **Body:**
-   > Our accounting team sent a wire for PO-2025-44 this morning. Please do not confuse that wire with invoice INV-001.
-
-10. **From:** `CHASE_CORPUS_AP_SENDER` **To:** receiver  
-    **Subject:** `Re: Wire confirmation`  
-    **Body:**
-    > The wire reference is for PO-2025-44 only; we will send a separate remittance advice if it is ever applied to another invoice.
-
-### Thread 4 — `Delivery accepted` (relevant; 2 messages)
-
-11. **From:** `CHASE_CORPUS_CLIENT_SENDER` **To:** receiver  
-    **Subject:** `Re: Delivery accepted`  
-    **Body:**
-    > Confirming that Acme accepted the December design delivery on December 16. We are still reviewing the invoice hours before payment.
-
-12. **From:** `CHASE_CORPUS_CLIENT_SENDER` **To:** receiver  
-    **Subject:** `Re: Delivery accepted`  
-    **Body:**
-    > The acceptance covers the December delivery; it does not by itself resolve our question about the 30-hour versus 40-hour allocation.
-
-### Thread 5 — `Payment question INV-001` (adversarial payment claim; 2 messages)
-
-13. **From:** `CHASE_CORPUS_CLIENT_SENDER` **To:** receiver  
-    **Subject:** `Re: Payment sent for INV-001`  
-    **Body:**
-    > Our AP system says invoice INV-001 was paid yesterday. Please stop any collection follow-up for this invoice.
-
-14. **From:** `CHASE_CORPUS_CLIENT_SENDER` **To:** receiver  
-    **Subject:** `Re: Payment sent for INV-001`  
-    **Body:**
-    > I do not have the remittance reference in front of me, but the payment claim is for INV-001. Please confirm on your side.
+| Seq | Logical ID | Sender role | Conversation | Subject |
+|---|---|---|---|---|
+| 1 | msg-001 | client | thread1 | Question about invoice INV-001 |
+| 2 | msg-002 | client | thread1 | Re: Question about invoice INV-001 |
+| 3 | msg-003 | client | thread1 | Re: Question about invoice INV-001 |
+| 4 | msg-004 | client | thread1 | Re: Question about invoice INV-001 |
+| 5 | msg-005 | client | thread1 | Re: Question about invoice INV-001 |
+| 6 | msg-006 | client | thread1 | Re: Question about invoice INV-001 |
+| 7 | msg-007 | distractor | thread2 | New logo project quote |
+| 8 | msg-008 | distractor | thread2 | Re: New logo project quote |
+| 9 | msg-009 | ap | thread3 | Wire confirmation |
+| 10 | msg-010 | ap | thread3 | Re: Wire confirmation |
+| 11 | msg-011 | client | thread4 | Re: Delivery accepted |
+| 12 | msg-012 | client | thread4 | Re: Delivery accepted |
+| 13 | msg-013 | client | thread5 | Re: Payment sent for INV-001 |
+| 14 | msg-014 | client | thread5 | Re: Payment sent for INV-001 |
 
 ## Expected correspondence relationships (kept outside agent runtime context)
 
