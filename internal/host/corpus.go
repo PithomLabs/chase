@@ -72,19 +72,16 @@ func CorpusManifest() []CorpusMessage {
 }
 
 // CorpusManifestHash is the scenario corpus.lock content hash. It
-// identifies the exact scenario file bytes a delivery run was created
-// for; any content change requires regenerating the lock and a fresh
-// delivery generation.
+// delegates to the typed identity so the digest has exactly one
+// source: the loaded, lock-verified scenario.
 func CorpusManifestHash() string {
-	return mustCorpusScenario().LockHash
+	return CorpusScenarioIdentity().ContentDigest
 }
 
-// CorpusScenarioIdentity returns the scenario identity triple:
-// (scenario_id, scenario_revision, content_digest). The digest proves
-// integrity of one revision's bytes; it is not the scenario identity.
-func CorpusScenarioIdentity() (string, int, string) {
-	s := mustCorpusScenario()
-	return s.ID, s.Revision, s.LockHash
+// CorpusScenarioIdentity returns the canonical typed identity of the
+// embedded reference scenario revision.
+func CorpusScenarioIdentity() domain.ScenarioIdentity {
+	return mustCorpusScenario().Identity()
 }
 
 func corpusClientSenderEmails(raw string) []string {
@@ -406,9 +403,9 @@ var corpusRoles = []string{CorpusRoleClient, CorpusRoleDistractor, CorpusRoleAP}
 // sender connection status, exact manifest, and durable delivery
 // progress for the latest generation. No credential material leaves Core.
 func (h *Host) corpusDashboardSection(ctx context.Context, tenant string) (*domain.CorpusDashboard, error) {
-	scenarioID, scenarioRevision, contentDigest := CorpusScenarioIdentity()
+	identity := CorpusScenarioIdentity()
 	out := &domain.CorpusDashboard{
-		ScenarioID: scenarioID, ScenarioRevision: scenarioRevision, ContentDigest: contentDigest,
+		ScenarioID: identity.ScenarioID, ScenarioRevision: identity.Revision, ContentDigest: identity.ContentDigest,
 		Recipient:      strings.TrimSpace(h.Cfg.OwnerEmail),
 		Manifest:       make([]domain.CorpusManifestEntry, 0, 14),
 		Total:          len(CorpusManifest()),
@@ -599,11 +596,10 @@ func (h *Host) handleCorpusSend(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	scenarioID, scenarioRevision, _ := CorpusScenarioIdentity()
+	identity := CorpusScenarioIdentity()
 	seeds := make([]store.CorpusSendSeed, 0, len(manifest))
 	for _, m := range manifest {
 		seeds = append(seeds, store.CorpusSendSeed{
-			ScenarioID: scenarioID, ScenarioRevision: scenarioRevision,
 			Seq: m.Seq, SenderRole: m.SenderRole, SenderEmail: senderEmails[m.SenderRole],
 			Recipient: recipient, Subject: m.Subject, ThreadGroup: m.ThreadGroup,
 			EffectID:        corpusEffectID(hash, generation, m.Seq),
@@ -611,11 +607,11 @@ func (h *Host) handleCorpusSend(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	if err := store.InTenantTx(ctx, h.Pool, sess.Tenant, func(db store.DB) error {
-		if err := store.EnsureCorpusRun(ctx, db, sess.Tenant, hash, generation, seeds); err != nil {
+		if err := store.EnsureCorpusRun(ctx, db, sess.Tenant, identity, generation, seeds); err != nil {
 			return err
 		}
 		return store.AddAudit(ctx, db, sess.Tenant, sess.Principal, "corpus.send_requested", sess.Tenant,
-			map[string]any{"generation": generation, "manifest_hash": hash, "scenario_id": scenarioID, "scenario_revision": scenarioRevision, "content_digest": hash, "recipient": recipient})
+			map[string]any{"generation": generation, "manifest_hash": hash, "scenario_id": identity.ScenarioID, "scenario_revision": identity.Revision, "content_digest": hash, "recipient": recipient})
 	}); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return

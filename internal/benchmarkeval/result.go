@@ -83,6 +83,9 @@ func BuildSnapshot(scenarioID string, revision int, contentDigest string, result
 	for _, r := range results {
 		assertions = append(assertions, map[string]any{"kind": r.Kind, "passed": r.Passed})
 	}
+	// bound_conversations is a set: membership is meaningful, order
+	// is not. Go sort here is the canonicalization authority;
+	// NormalizeSnapshot rejects duplicates fail-closed.
 	bound := append([]string(nil), obs.BoundConversations...)
 	sort.Strings(bound)
 	evidence := make([]any, 0, len(obs.ProposalEvidence))
@@ -136,6 +139,26 @@ func NormalizeSnapshot(snapshot map[string]any) (string, error) {
 	if len(unclassified) > 0 {
 		sort.Strings(unclassified)
 		return "", fmt.Errorf("benchmarkeval: unclassified snapshot fields %v must be explicitly classified stable or volatile", unclassified)
+	}
+	if rawBound, ok := filtered["bound_conversations"]; ok {
+		if bound, ok := rawBound.([]string); ok {
+			seen := make(map[string]bool, len(bound))
+			for _, id := range bound {
+				if seen[id] {
+					return "", fmt.Errorf("benchmarkeval: duplicate bound conversation %q; bound_conversations is a set and duplicates are not canonical", id)
+				}
+				seen[id] = true
+			}
+		} else if boundAny, ok := rawBound.([]any); ok {
+			seen := make(map[string]bool, len(boundAny))
+			for _, v := range boundAny {
+				id, _ := v.(string)
+				if seen[id] {
+					return "", fmt.Errorf("benchmarkeval: duplicate bound conversation %q; bound_conversations is a set and duplicates are not canonical", id)
+				}
+				seen[id] = true
+			}
+		}
 	}
 	raw, err := json.Marshal(filtered)
 	if err != nil {

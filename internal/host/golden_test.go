@@ -54,6 +54,14 @@ type goldenWorld struct {
 	inferHits          atomic.Int32
 	gmailSendStatus    int
 	gmailSendBody      string
+	// Optional test-controlled reconcile synchronization (nil by
+	// default): reconcileStarted fires when a reconcile list request
+	// arrives, reconcileGate blocks its response until closed, and
+	// reconcileDone fires just before the response is written. Lets
+	// tests assert state at deterministic points without sleeps.
+	reconcileStarted chan struct{}
+	reconcileGate    chan struct{}
+	reconcileDone    chan struct{}
 }
 
 func resetAllSchemas(t *testing.T, dsn string) {
@@ -210,6 +218,21 @@ func newGoldenWorldWithScenario(t *testing.T, scenario *benchmark.Scenario, muta
 		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/gmail/v1/users/me/messages") {
 			if strings.HasPrefix(r.URL.Query().Get("q"), "rfc822msgid:") {
 				gw.gmailReconcileHits.Add(1)
+				if gw.reconcileStarted != nil {
+					select {
+					case gw.reconcileStarted <- struct{}{}:
+					default:
+					}
+				}
+				if gw.reconcileGate != nil {
+					<-gw.reconcileGate
+				}
+				if gw.reconcileDone != nil {
+					select {
+					case gw.reconcileDone <- struct{}{}:
+					default:
+					}
+				}
 			}
 			gw.gmailMu.Lock()
 			gw.gmailAuth = append(gw.gmailAuth, r.Header.Get("Authorization"))

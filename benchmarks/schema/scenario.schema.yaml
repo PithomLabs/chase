@@ -4,7 +4,7 @@ fields:
   id: {type: string, required: true, pattern: "^[a-z0-9][a-z0-9-]*$"}
   name: {type: string, required: true}
   revision: {type: integer, required: true, minimum: 1, note: "Immutable revision identity; bump for any canonical content change."}
-  governing_sow_id: {type: string, required: false, note: "Local governing-SOW row ID; derived as sow-<client_id> when absent."}
+  governing_sow_id: {type: string, required: false, note: "Local governing-SOW row ID seeded from the single governing_sow document. Required when a governing document exists; omit only when the scenario explicitly has no governing agreement."}
   case:
     tenant_id: {type: string, required: true}
     client_id: {type: string, required: true}

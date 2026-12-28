@@ -196,3 +196,141 @@ func TestScenarioRevisionIntegrity(t *testing.T) {
 		t.Fatal("missing lock must fail closed")
 	}
 }
+
+// F-04 helpers: mutate a copied minimal scenario and refresh its
+// lock so load errors attribute to governing-reference integrity,
+// not lock mismatch (governing validation runs before lock verify,
+// but refresh keeps success cases honest).
+func mutateFile(t *testing.T, dst, rel string, fn func(string) string) {
+	t.Helper()
+	p := filepath.Join(dst, rel)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(fn(string(raw))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func refreshLockForTest(t *testing.T, dst string) {
+	t.Helper()
+	hash, err := ComputeLock(os.DirFS(filepath.Dir(dst)), filepath.Base(dst))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta struct {
+		ID       string `yaml:"id"`
+		Revision int    `yaml:"revision"`
+	}
+	rawMeta, err := os.ReadFile(filepath.Join(dst, "scenario.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := yaml.Unmarshal(rawMeta, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "corpus.lock"), []byte(FormatLock(meta.ID, meta.Revision, hash)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func loadMutatedMinimal(t *testing.T, mutate func(dst string)) error {
+	t.Helper()
+	dst := copyMinimalScenario(t)
+	mutate(dst)
+	refreshLockForTest(t, dst)
+	_, err := Load(os.DirFS(filepath.Dir(dst)), filepath.Base(dst))
+	return err
+}
+
+func TestLoaderGoverningReferenceIntegrity(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(dst string)
+		wantErr string // substring; empty means load must succeed
+	}{
+		{
+			name:   "valid exact reference loads",
+			mutate: func(dst string) {},
+		},
+		{
+			name: "dangling governing_sow_id rejected",
+			mutate: func(dst string) {
+				mutateFile(t, dst, "scenario.yaml", func(s string) string {
+					return strings.Replace(s, "governing_sow_id: doc-agreement", "governing_sow_id: doc-nonexistent", 1)
+				})
+				mutateFile(t, dst, "documents/agreement.md", func(s string) string {
+					return strings.Replace(s, "relationship: governing_sow", "relationship: other", 1)
+				})
+			},
+			wantErr: "dangling reference",
+		},
+		{
+			name: "declared ID with wrong relationship rejected",
+			mutate: func(dst string) {
+				mutateFile(t, dst, "documents/agreement.md", func(s string) string {
+					return strings.Replace(s, "relationship: governing_sow", "relationship: other", 1)
+				})
+			},
+			wantErr: "wrong",
+		},
+		{
+			name: "governing document without declaration rejected",
+			mutate: func(dst string) {
+				mutateFile(t, dst, "scenario.yaml", func(s string) string {
+					return strings.Replace(s, "governing_sow_id: doc-agreement\n", "", 1)
+				})
+			},
+			wantErr: "not declared",
+		},
+		{
+			name: "explicit absence loads (no governing doc, no ID)",
+			mutate: func(dst string) {
+				mutateFile(t, dst, "scenario.yaml", func(s string) string {
+					return strings.Replace(s, "governing_sow_id: doc-agreement\n", "", 1)
+				})
+				mutateFile(t, dst, "documents/agreement.md", func(s string) string {
+					return strings.Replace(s, "relationship: governing_sow", "relationship: other", 1)
+				})
+			},
+		},
+		{
+			name: "multiple governing documents rejected",
+			mutate: func(dst string) {
+				second := "---\nid: doc-second\ntitle: \"Second\"\nrelationship: governing_sow\nbox_folder_id: box-folder-beta\nbox_file_id: box-file-second\nbox_version_id: box-ver-second-1\n---\nSECOND AGREEMENT\n"
+				if err := os.WriteFile(filepath.Join(dst, "documents", "second.md"), []byte(second), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "multiple governing_sow documents",
+		},
+		{
+			name: "duplicate document IDs rejected",
+			mutate: func(dst string) {
+				raw, err := os.ReadFile(filepath.Join(dst, "documents", "agreement.md"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dst, "documents", "agreement2.md"), raw, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "duplicate document id",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := loadMutatedMinimal(t, tc.mutate)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("load: %v, want success", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("load err = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}

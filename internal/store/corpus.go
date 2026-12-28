@@ -77,18 +77,25 @@ func GetGmailRefreshCiphertextForRole(ctx context.Context, q Queryer, tenantID, 
 // never rewritten.
 var ErrScenarioRevisionConflict = errors.New("store: scenario revision content conflict")
 
+// ErrCorpusDeliveryConflict is returned when an existing delivery row
+// for the same effect_id carries different delivery semantics than
+// the seed being ensured (scenario identity, generation, or seq).
+// Resume is refused rather than silently reusing the row.
+var ErrCorpusDeliveryConflict = errors.New("store: corpus delivery conflict")
+
 // CorpusSendSeed is one manifest row to persist for a delivery run.
+// Scenario identity is deliberately absent: it is supplied once per
+// run as a domain.ScenarioIdentity and stamped from that single
+// source, so per-message seeds cannot disagree about it.
 type CorpusSendSeed struct {
-	ScenarioID       string
-	ScenarioRevision int
-	Seq              int
-	SenderRole       string
-	SenderEmail      string
-	Recipient        string
-	Subject          string
-	ThreadGroup      string
-	EffectID         string
-	MessageIDHeader  string
+	Seq             int
+	SenderRole      string
+	SenderEmail     string
+	Recipient       string
+	Subject         string
+	ThreadGroup     string
+	EffectID        string
+	MessageIDHeader string
 }
 
 // CorpusSend is one durable per-message delivery attempt row.
@@ -115,40 +122,96 @@ type CorpusSend struct {
 	UpdatedAt         time.Time
 }
 
-// EnsureCorpusRun inserts pending rows for a delivery generation
-// without disturbing rows that already exist (resume-safe).
-func EnsureCorpusRun(ctx context.Context, e DB, tenantID, manifestHash string, generation int, seeds []CorpusSendSeed) error {
-	for _, s := range seeds {
-		if s.ScenarioID == "" || s.ScenarioRevision < 1 {
-			return errors.New("store: corpus send seed must carry complete scenario identity (scenario_id + revision)")
-		}
+// EnsureCorpusRun registers the scenario revision (if new) and
+// inserts pending rows for a delivery generation without disturbing
+// rows that already exist (resume-safe). The registry primary key is
+// the serialization point: concurrent callers with the same identity
+// converge on one registration, and a caller whose digest or
+// algorithm differs from the registered revision is rejected with
+// ErrScenarioRevisionConflict. Each seed insert is compared against
+// any existing row for its effect_id; mismatched delivery semantics
+// yield ErrCorpusDeliveryConflict.
+func EnsureCorpusRun(ctx context.Context, e DB, tenantID string, identity domain.ScenarioIdentity, generation int, seeds []CorpusSendSeed) error {
+	if err := identity.Validate(); err != nil {
+		return err
 	}
-	if len(seeds) > 0 {
-		first := seeds[0]
-		var existing string
-		err := e.QueryRow(ctx, `SELECT manifest_hash FROM chase_corpus_sends
-WHERE tenant_id = $1 AND scenario_id = $2 AND scenario_revision = $3 LIMIT 1`,
-			tenantID, first.ScenarioID, first.ScenarioRevision).Scan(&existing)
-		if err == nil && existing != manifestHash {
-			return fmt.Errorf("%w: %s revision %d already recorded with digest %s, refusing digest %s; create a new scenario revision",
-				ErrScenarioRevisionConflict, first.ScenarioID, first.ScenarioRevision, existing, manifestHash)
-		}
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	var registeredDigest, registeredAlgorithm string
+	err := e.QueryRow(ctx, `
+INSERT INTO chase_scenario_revisions
+(tenant_id, scenario_id, scenario_revision, content_digest, digest_algorithm)
+VALUES ($1,$2,$3,$4,$5)
+ON CONFLICT (tenant_id, scenario_id, scenario_revision) DO NOTHING
+RETURNING content_digest, digest_algorithm`,
+		tenantID, identity.ScenarioID, identity.Revision, identity.ContentDigest, identity.DigestAlgorithm).
+		Scan(&registeredDigest, &registeredAlgorithm)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err == nil {
+		// This call won registration; the returned row is our own.
+		registeredDigest, registeredAlgorithm = identity.ContentDigest, identity.DigestAlgorithm
+	} else {
+		err = e.QueryRow(ctx, `SELECT content_digest, digest_algorithm FROM chase_scenario_revisions
+WHERE tenant_id = $1 AND scenario_id = $2 AND scenario_revision = $3`,
+			tenantID, identity.ScenarioID, identity.Revision).Scan(&registeredDigest, &registeredAlgorithm)
+		if err != nil {
 			return err
 		}
 	}
-	for _, s := range seeds {
-		if _, err := e.Exec(ctx, `
+	if registeredDigest != identity.ContentDigest || registeredAlgorithm != identity.DigestAlgorithm {
+		return fmt.Errorf("%w: %s revision %d registered with digest %s/%s, refusing %s/%s; create a new scenario revision",
+			ErrScenarioRevisionConflict, identity.ScenarioID, identity.Revision,
+			registeredDigest, registeredAlgorithm, identity.ContentDigest, identity.DigestAlgorithm)
+	}
+	for _, sd := range seeds {
+		var effectID string
+		err := e.QueryRow(ctx, `
 INSERT INTO chase_corpus_sends
 (tenant_id, manifest_hash, scenario_id, scenario_revision, generation, seq, sender_role, sender_email, recipient, subject, thread_group, effect_id, message_id_header, status)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'pending')
-ON CONFLICT (tenant_id, effect_id) DO NOTHING`,
-			tenantID, manifestHash, s.ScenarioID, s.ScenarioRevision, generation, s.Seq, s.SenderRole, s.SenderEmail,
-			s.Recipient, s.Subject, s.ThreadGroup, s.EffectID, s.MessageIDHeader); err != nil {
+ON CONFLICT (tenant_id, effect_id) DO NOTHING
+RETURNING effect_id`,
+			tenantID, identity.ContentDigest, identity.ScenarioID, identity.Revision, generation, sd.Seq, sd.SenderRole, sd.SenderEmail,
+			sd.Recipient, sd.Subject, sd.ThreadGroup, sd.EffectID, sd.MessageIDHeader).Scan(&effectID)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
+		}
+		var gotDigest string
+		var gotScenarioID, gotThreadGroup *string
+		var gotRevision, gotGeneration *int
+		var gotSeqVal int
+		if err := e.QueryRow(ctx, `SELECT manifest_hash, scenario_id, scenario_revision, generation, seq, thread_group
+FROM chase_corpus_sends WHERE tenant_id = $1 AND effect_id = $2`,
+			tenantID, sd.EffectID).Scan(&gotDigest, &gotScenarioID, &gotRevision, &gotGeneration, &gotSeqVal, &gotThreadGroup); err != nil {
+			return err
+		}
+		if gin(gotRevision) != identity.Revision || gn(gotScenarioID) != identity.ScenarioID ||
+			gotDigest != identity.ContentDigest || gotGeneration == nil || *gotGeneration != generation ||
+			gotSeqVal != sd.Seq || gn(gotThreadGroup) != sd.ThreadGroup {
+			return fmt.Errorf("%w: effect %s already recorded (scenario %s/%v digest %s generation %v seq %d thread %s), refusing (scenario %s/%d digest %s generation %d seq %d thread %s)",
+				ErrCorpusDeliveryConflict, sd.EffectID,
+				gn(gotScenarioID), gotRevision, gotDigest, gotGeneration, gotSeqVal, gn(gotThreadGroup),
+				identity.ScenarioID, identity.Revision, identity.ContentDigest, generation, sd.Seq, sd.ThreadGroup)
 		}
 	}
 	return nil
+}
+
+func gin(v *int) int {
+	if v == nil {
+		return -1
+	}
+	return *v
+}
+
+func gn(v *string) string {
+	if v == nil {
+		return ""
+	}
+	return *v
 }
 
 // LatestCorpusGeneration returns the highest delivery generation stored
@@ -172,7 +235,7 @@ SELECT tenant_id, manifest_hash, scenario_id, scenario_revision, generation, seq
        provider_message_id, provider_thread_id, detail, attempt_count, created_at, updated_at
 FROM chase_corpus_sends
 WHERE tenant_id = $1 AND manifest_hash = $2 AND generation = $3
-ORDER BY seq`, tenantID, manifestHash, generation)
+ORDER BY seq, effect_id`, tenantID, manifestHash, generation)
 	if err != nil {
 		return nil, err
 	}

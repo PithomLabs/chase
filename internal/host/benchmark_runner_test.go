@@ -84,7 +84,7 @@ func benchmarkObserved(t *testing.T, gw *goldenWorld, state domain.DashboardStat
 		CollectionState: state.Invoice.CollectionState,
 		BlockedReason:   state.BlockedReason,
 	}
-	rows, err := h.Pool.Query(ctx, `SELECT thread_id FROM chase_gmail_thread_bindings WHERE tenant_id=$1 AND invoice_id=$2`, tenantID, invoiceID)
+	rows, err := h.Pool.Query(ctx, `SELECT thread_id FROM chase_gmail_thread_bindings WHERE tenant_id=$1 AND invoice_id=$2 ORDER BY thread_id`, tenantID, invoiceID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,6 +382,74 @@ func TestBenchmarkDeterminismDoubleRun(t *testing.T) {
 		}
 		t.Logf("determinism %s jitter detected: %s != %s", scenarioID, dj, d2)
 	}
+}
+
+// F-02: bound_conversations is a set. Deleting and reinserting the
+// bindings in reverse physical order must yield the identical
+// snapshot digest (Go sort is the authority, SQL ORDER BY agrees),
+// while removing a member must change the digest.
+func TestBenchmarkBoundConversationsCanonicalOrder(t *testing.T) {
+	t.Chdir(filepath.Join("..", ".."))
+	gw := newGoldenWorld(t)
+	ctx := context.Background()
+	seedBenchmarkGmailConn(t, gw.host, DemoTenantID)
+	sess := benchmarkSession(t, gw)
+	state := runBenchmarkPipeline(t, gw, sess, DemoInvoiceID)
+	scenario := gw.scenario
+	volatile := map[string]any{"run_id": "", "duration_ms": 7, "executed_at": "2026-01-01T00:00:00Z"}
+	if state.Run != nil {
+		volatile["run_id"] = state.Run.ID
+	}
+	digest := func(obs benchmarkeval.Observed) string {
+		snap := benchmarkeval.BuildSnapshot(scenario.ID, scenario.Revision, scenario.LockHash, nil, obs, volatile)
+		d, err := benchmarkeval.NormalizeSnapshot(snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	obs1 := benchmarkObserved(t, gw, state)
+	if len(obs1.BoundConversations) < 2 {
+		t.Fatalf("need >=2 bound conversations for order test, got %v", obs1.BoundConversations)
+	}
+	d1 := digest(obs1)
+	// Snapshot full binding rows, delete all, reinsert reversed.
+	type binding struct{ threadID, clientID string }
+	var rows []binding
+	q := `SELECT thread_id, client_id FROM chase_gmail_thread_bindings WHERE tenant_id=$1 AND invoice_id=$2`
+	rawRows, err := gw.host.Pool.Query(ctx, q, DemoTenantID, DemoInvoiceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rawRows.Next() {
+		var b binding
+		if err := rawRows.Scan(&b.threadID, &b.clientID); err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, b)
+	}
+	rawRows.Close()
+	if _, err := gw.host.Pool.Exec(ctx, `DELETE FROM chase_gmail_thread_bindings WHERE tenant_id=$1 AND invoice_id=$2`, DemoTenantID, DemoInvoiceID); err != nil {
+		t.Fatal(err)
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		if _, err := gw.host.Pool.Exec(ctx, `INSERT INTO chase_gmail_thread_bindings (tenant_id, thread_id, client_id, invoice_id) VALUES ($1,$2,$3,$4)`, DemoTenantID, rows[i].threadID, rows[i].clientID, DemoInvoiceID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	obs2 := benchmarkObserved(t, gw, state)
+	if d2 := digest(obs2); d2 != d1 {
+		t.Fatalf("reversed insertion order changed digest: %s != %s (bound=%v vs %v)", d2, d1, obs2.BoundConversations, obs1.BoundConversations)
+	}
+	// Membership change flips the digest.
+	if _, err := gw.host.Pool.Exec(ctx, `DELETE FROM chase_gmail_thread_bindings WHERE tenant_id=$1 AND invoice_id=$2 AND thread_id=$3`, DemoTenantID, DemoInvoiceID, rows[len(rows)-1].threadID); err != nil {
+		t.Fatal(err)
+	}
+	obs3 := benchmarkObserved(t, gw, state)
+	if d3 := digest(obs3); d3 == d1 {
+		t.Fatalf("removing a binding did not change digest %s", d3)
+	}
+	t.Logf("canonical order PASS digest=%s", d1)
 }
 
 // Two genuinely indistinguishable governing candidates (both active,

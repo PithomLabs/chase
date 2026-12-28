@@ -1,6 +1,7 @@
 id: minimal-scenario
 name: Minimal scenario template
 revision: 1
+governing_sow_id: doc-example
 case:
   tenant_id: tenant-example
   client_id: client-example

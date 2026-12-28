@@ -22,6 +22,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/pithomlabs/chase/benchmarks"
+	"github.com/pithomlabs/chase/internal/domain"
 	"github.com/pithomlabs/chase/internal/providers"
 )
 
@@ -108,16 +109,17 @@ func (d RuntimeDocument) ContentHash() string {
 
 // Scenario is a fully validated runtime view of one benchmark scenario.
 type Scenario struct {
-	ID             string
-	Name           string
-	Revision       int
-	GoverningSOWID string
-	Case           CaseFacts
-	Recipient      string // fixture receiver address
-	Conversations  []Conversation
-	Messages       []RuntimeMessage // seq order
-	Documents      []RuntimeDocument
-	LockHash       string
+	ID              string
+	Name            string
+	Revision        int
+	GoverningSOWID  string
+	Case            CaseFacts
+	Recipient       string // fixture receiver address
+	Conversations   []Conversation
+	Messages        []RuntimeMessage // seq order
+	Documents       []RuntimeDocument
+	LockHash        string
+	DigestAlgorithm string
 }
 
 var (
@@ -166,6 +168,9 @@ func Load(fsys fs.FS, root string) (*Scenario, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := validateGoverningReference(&sf, documents); err != nil {
+		return nil, err
+	}
 	lockHash, err := VerifiedLock(fsys, root, sf.ID, sf.Revision)
 	if err != nil {
 		return nil, err
@@ -173,8 +178,17 @@ func Load(fsys fs.FS, root string) (*Scenario, error) {
 	return &Scenario{
 		ID: sf.ID, Name: sf.Name, Revision: sf.Revision, GoverningSOWID: sf.GoverningSOWID, Case: sf.Case,
 		Recipient: sf.Receiver.FixtureTo, Conversations: mf.Conversations,
-		Messages: messages, Documents: documents, LockHash: lockHash,
+		Messages: messages, Documents: documents, LockHash: lockHash, DigestAlgorithm: DigestAlgorithm,
 	}, nil
+}
+
+// Identity returns the canonical typed identity of this loaded,
+// lock-verified scenario revision.
+func (s *Scenario) Identity() domain.ScenarioIdentity {
+	return domain.ScenarioIdentity{
+		ScenarioID: s.ID, Revision: s.Revision,
+		DigestAlgorithm: s.DigestAlgorithm, ContentDigest: s.LockHash,
+	}
 }
 
 // GmailMessages adapts the runtime view to provider message refs with
@@ -334,6 +348,48 @@ func validateScenarioFile(sf *scenarioFile) error {
 	}
 	if !validEmail(sf.Receiver.FixtureTo) {
 		return fmt.Errorf("benchmark: receiver.fixture_to %q is not a plain mailbox", sf.Receiver.FixtureTo)
+	}
+	return nil
+}
+
+// validateGoverningReference enforces referential integrity between
+// the declared governing_sow_id and the loaded documents. The
+// governing_sow_id names the local governing-SOW row seeded from the
+// scenario's single governing document; it may equal that document's
+// ID (template/testdata style) or be a distinct row ID (embedded
+// scenarios). Absence must be explicit: a governing document without
+// a declared governing_sow_id, or a declared ID with no governing
+// document, is a load error rather than a synthesized fallback.
+func validateGoverningReference(sf *scenarioFile, docs []RuntimeDocument) error {
+	var governing []RuntimeDocument
+	for _, d := range docs {
+		if d.Relationship == "governing_sow" {
+			governing = append(governing, d)
+		}
+	}
+	if len(governing) > 1 {
+		ids := make([]string, 0, len(governing))
+		for _, d := range governing {
+			ids = append(ids, d.ID)
+		}
+		return fmt.Errorf("benchmark: multiple governing_sow documents %v; at most one governing document is loadable", ids)
+	}
+	declared := strings.TrimSpace(sf.GoverningSOWID)
+	if declared == "" {
+		if len(governing) == 1 {
+			return fmt.Errorf("benchmark: governing document %q present but governing_sow_id is not declared; declare it or remove the governing document (absence must be explicit)", governing[0].ID)
+		}
+		return nil
+	}
+	// Declared ID naming an existing non-governing document is a
+	// wrong-relationship reference.
+	for _, d := range docs {
+		if d.ID == declared && d.Relationship != "governing_sow" {
+			return fmt.Errorf("benchmark: governing_sow_id %q references document %q with wrong relationship %q, want governing_sow", declared, d.ID, d.Relationship)
+		}
+	}
+	if len(governing) == 0 {
+		return fmt.Errorf("benchmark: governing_sow_id %q declared but no governing_sow document exists (dangling reference)", declared)
 	}
 	return nil
 }

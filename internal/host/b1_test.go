@@ -115,6 +115,12 @@ func TestGmailMissingThreadIDIsAmbiguousUnknown(t *testing.T) {
 	gw := newGoldenWorld(t)
 	gw.gmailSendStatus = http.StatusOK
 	gw.gmailSendBody = `{"id":"gmail-only-id"}`
+	// Deterministic synchronization: the reconcile list call signals
+	// its start, blocks on the gate, then signals completion. No
+	// sleeps are used as proof; deadlines are failsafes only.
+	gw.reconcileStarted = make(chan struct{}, 1)
+	gw.reconcileGate = make(chan struct{})
+	gw.reconcileDone = make(chan struct{}, 1)
 	sess, approval := gw.driveRole2AToApproval(t)
 	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
 		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
@@ -123,17 +129,28 @@ func TestGmailMissingThreadIDIsAmbiguousUnknown(t *testing.T) {
 	}
 	waitActionStatus(t, gw, approval.ID, domain.ActionUnknown)
 	waitDashboardState(t, gw, sess, "blocked", domain.BlockedGmailOutcomeUnknown)
-	deadline := time.Now().Add(5 * time.Second)
-	for gw.gmailReconcileHits.Load() == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("ambiguous response never attempted reconciliation")
-		}
-		time.Sleep(25 * time.Millisecond)
+	// Reconciliation must be attempted; wait for its deterministic
+	// start signal rather than polling a hit counter over time.
+	select {
+	case <-gw.reconcileStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ambiguous response never attempted reconciliation")
 	}
+	// At this deterministic point the send already happened exactly
+	// once and reconciliation is in flight (blocked on the gate).
 	if gw.gmailHits.Load() != 1 {
-		t.Fatalf("Gmail hits = %d, want 1", gw.gmailHits.Load())
+		t.Fatalf("Gmail hits at reconcile start = %d, want 1", gw.gmailHits.Load())
 	}
-	time.Sleep(400 * time.Millisecond)
+	close(gw.reconcileGate)
+	select {
+	case <-gw.reconcileDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("reconcile list response never completed")
+	}
+	// The fake's list response contains no matching message, so the
+	// terminal state stays UNKNOWN and no resend occurs. Assert the
+	// persisted state directly.
+	waitActionStatus(t, gw, approval.ID, domain.ActionUnknown)
 	if gw.gmailHits.Load() != 1 {
 		t.Fatalf("Gmail was resent after ambiguous response: hits=%d", gw.gmailHits.Load())
 	}

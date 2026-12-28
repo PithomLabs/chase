@@ -5,3 +5,7 @@
 /chase-inference-worker
 *.test
 .plans-tmp/
+
+# Raw generated evidence transcripts (durable summaries live in
+# plans/evidence/summaries/; see scripts/benchmark-evidence.sh)
+plans/evidence/raw/

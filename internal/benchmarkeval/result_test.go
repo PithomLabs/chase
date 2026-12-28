@@ -53,3 +53,15 @@ func TestNormalizeSnapshotClassification(t *testing.T) {
 		t.Fatal("registry version unstable")
 	}
 }
+
+func TestNormalizeSnapshotRejectsDuplicateBoundConversations(t *testing.T) {
+	snap := sampleSnapshot()
+	snap["bound_conversations"] = []string{"thread1", "thread1"}
+	if _, err := NormalizeSnapshot(snap); err == nil {
+		t.Fatal("duplicate bound_conversations accepted, want fail-closed rejection")
+	}
+	snap["bound_conversations"] = []string{"thread1", "thread2"}
+	if _, err := NormalizeSnapshot(snap); err != nil {
+		t.Fatalf("distinct bound_conversations rejected: %v", err)
+	}
+}

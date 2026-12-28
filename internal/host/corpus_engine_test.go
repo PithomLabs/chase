@@ -184,7 +184,6 @@ func ensureTestRun(t *testing.T, h *Host, tenant, hash string, generation int) {
 	seeds := make([]store.CorpusSendSeed, 0, 14)
 	for _, m := range CorpusManifest() {
 		seeds = append(seeds, store.CorpusSendSeed{
-			ScenarioID: "acme-invoice-dispute", ScenarioRevision: 1,
 			Seq: m.Seq, SenderRole: m.SenderRole, SenderEmail: corpusTestSenderEmails[m.SenderRole],
 			Recipient: "ask@pithomlabs.com", Subject: m.Subject, ThreadGroup: m.ThreadGroup,
 			EffectID:        corpusEffectID(hash, generation, m.Seq),
@@ -192,7 +191,7 @@ func ensureTestRun(t *testing.T, h *Host, tenant, hash string, generation int) {
 		})
 	}
 	if err := store.InTenantTx(context.Background(), h.Pool, tenant, func(db store.DB) error {
-		return store.EnsureCorpusRun(context.Background(), db, tenant, hash, generation, seeds)
+		return store.EnsureCorpusRun(context.Background(), db, tenant, CorpusScenarioIdentity(), generation, seeds)
 	}); err != nil {
 		t.Fatal(err)
 	}

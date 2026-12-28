@@ -2,4 +2,4 @@ lock_version: 2
 scenario_id: minimal-scenario
 scenario_revision: 1
 digest_algorithm: sha256-sorted-paths-v1
-content_digest: 17b2ae7f9f85376b8c631baa2e153619e57427b6833b03dfe3c9c23d27366604
+content_digest: bf75521c99bc33e97cebbb197c1c219c1fcff783855db83315c59900a459f1de

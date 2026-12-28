@@ -4,12 +4,23 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/pithomlabs/chase/internal/domain"
 	"github.com/pithomlabs/chase/internal/store"
 )
+
+// testIdentity builds a valid typed scenario identity with a
+// repeated-hex digest for store conflict tests.
+func testIdentity(hexDigit string) domain.ScenarioIdentity {
+	return domain.ScenarioIdentity{
+		ScenarioID: "acme-invoice-dispute", Revision: 1,
+		DigestAlgorithm: "sha256-corpus-v1", ContentDigest: strings.Repeat(hexDigit, 64),
+	}
+}
 
 // Sender connections are role-scoped rows beside the receiver mailbox,
 // and corpus delivery rows persist per generation with effect-keyed
@@ -54,14 +65,13 @@ func TestCorpusStoreSenderConnectionsAndRun(t *testing.T) {
 		for _, m := range CorpusManifest() {
 			seq := m.Seq
 			seeds = append(seeds, store.CorpusSendSeed{
-				ScenarioID: "acme-invoice-dispute", ScenarioRevision: 1,
 				Seq: seq, SenderRole: m.SenderRole, SenderEmail: senderByRole[m.SenderRole],
 				Recipient: "ask@pithomlabs.com", Subject: m.Subject, ThreadGroup: m.ThreadGroup,
 				EffectID:        fmt.Sprintf("corpus-%s-g1-%d", hash[:12], seq),
 				MessageIDHeader: fmt.Sprintf("chase-corpus-%s-g1-%d@chase.local", hash[:12], seq),
 			})
 		}
-		return store.EnsureCorpusRun(ctx, db, tenant, hash, 1, seeds)
+		return store.EnsureCorpusRun(ctx, db, tenant, CorpusScenarioIdentity(), 1, seeds)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -100,6 +110,13 @@ func TestCorpusStoreSenderConnectionsAndRun(t *testing.T) {
 		}
 		if len(rows) != 14 || rows[0].Seq != 1 || rows[13].Seq != 14 || rows[0].Status != "pending" {
 			t.Fatalf("corpus rows = %+v", rows)
+		}
+		// F-05: persisted rows carry exactly the typed identity.
+		ident := CorpusScenarioIdentity()
+		if rows[0].ScenarioID == nil || *rows[0].ScenarioID != ident.ScenarioID ||
+			rows[0].ScenarioRevision == nil || *rows[0].ScenarioRevision != ident.Revision ||
+			rows[0].ManifestHash != ident.ContentDigest {
+			t.Fatalf("persisted identity mismatch: %+v vs %+v", rows[0], ident)
 		}
 		return nil
 	})
@@ -146,31 +163,30 @@ func TestCorpusRunRevisionConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	seed := store.CorpusSendSeed{
-		ScenarioID: "acme-invoice-dispute", ScenarioRevision: 1,
 		Seq: 1, SenderRole: CorpusRoleClient, SenderEmail: "client@example.test",
 		Recipient: "ask@pithomlabs.com", Subject: "S", ThreadGroup: "thread1",
 		EffectID: "eff-conflict-1", MessageIDHeader: "m1@chase.local",
 	}
 	err = store.InTenantTx(ctx, pool, tenant, func(db store.DB) error {
-		return store.EnsureCorpusRun(ctx, db, tenant, "digest-aaa", 1, []store.CorpusSendSeed{seed})
+		return store.EnsureCorpusRun(ctx, db, tenant, testIdentity("a"), 1, []store.CorpusSendSeed{seed})
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	err = store.InTenantTx(ctx, pool, tenant, func(db store.DB) error {
-		return store.EnsureCorpusRun(ctx, db, tenant, "digest-bbb", 1, []store.CorpusSendSeed{seed})
+		return store.EnsureCorpusRun(ctx, db, tenant, testIdentity("b"), 1, []store.CorpusSendSeed{seed})
 	})
 	if !errors.Is(err, store.ErrScenarioRevisionConflict) {
 		t.Fatalf("conflicting digest err = %v, want ErrScenarioRevisionConflict", err)
 	}
 	// Incomplete identity is rejected for new records.
-	bad := seed
-	bad.ScenarioID = ""
+	incomplete := testIdentity("a")
+	incomplete.ContentDigest = ""
 	err = store.InTenantTx(ctx, pool, tenant, func(db store.DB) error {
-		return store.EnsureCorpusRun(ctx, db, tenant, "digest-aaa", 1, []store.CorpusSendSeed{bad})
+		return store.EnsureCorpusRun(ctx, db, tenant, incomplete, 1, []store.CorpusSendSeed{seed})
 	})
 	if err == nil {
-		t.Fatal("seed without scenario identity must be rejected")
+		t.Fatal("incomplete scenario identity must be rejected")
 	}
 }
 
@@ -200,13 +216,12 @@ VALUES ($1,'digest-legacy',1,1,'client','client@example.test','ask@pithomlabs.co
 		t.Fatal(err)
 	}
 	seed := store.CorpusSendSeed{
-		ScenarioID: "acme-invoice-dispute", ScenarioRevision: 1,
 		Seq: 2, SenderRole: CorpusRoleClient, SenderEmail: "client@example.test",
 		Recipient: "ask@pithomlabs.com", Subject: "S2", ThreadGroup: "thread1",
 		EffectID: "eff-new-2", MessageIDHeader: "m2@chase.local",
 	}
 	if err := store.InTenantTx(ctx, pool, tenant, func(db store.DB) error {
-		return store.EnsureCorpusRun(ctx, db, tenant, "digest-new", 1, []store.CorpusSendSeed{seed})
+		return store.EnsureCorpusRun(ctx, db, tenant, testIdentity("c"), 1, []store.CorpusSendSeed{seed})
 	}); err != nil {
 		t.Fatal(err)
 	}

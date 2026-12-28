@@ -74,22 +74,22 @@ tasks:
   benchmark:verify:
     desc: Deterministic benchmark harness (loader, structural separation, golden-pipeline runners)
     cmds:
-      - ./scripts/test-db.sh -run 'TestBenchmarkScenario|TestStructuralSeparation|TestLoad|TestWriteScenarioLocks|TestNormalizeSnapshot' -count=1 -v
+      - 'log=plans/evidence/raw/benchmark-verify-$(date -u +%Y%m%dT%H%M%SZ).log; ./scripts/test-db.sh -run "TestBenchmarkScenario|TestStructuralSeparation|TestLoad|TestWriteScenarioLocks|TestNormalizeSnapshot" -count=1 -v > "$log" 2>&1; code=$?; cat "$log"; ./scripts/benchmark-evidence.sh verify "$log" $code; exit $code'
 
   benchmark:determinism:
     desc: Repeated-execution determinism proof with versioned evidence log
     cmds:
-      - 'log=plans/evidence/benchmark-determinism-$(date -u +%Y%m%dT%H%M%SZ).log; ./scripts/test-db.sh -run "TestBenchmarkDeterminismDoubleRun|TestNormalizeSnapshotClassification|TestStructuralSeparation" -count=1 -v > "$log" 2>&1; code=$?; cat "$log"; echo "evidence: $log"; exit $code'
+      - 'log=plans/evidence/raw/benchmark-determinism-$(date -u +%Y%m%dT%H%M%SZ).log; ./scripts/test-db.sh -run "TestBenchmarkDeterminismDoubleRun|TestNormalizeSnapshotClassification|TestStructuralSeparation" -count=1 -v > "$log" 2>&1; code=$?; cat "$log"; echo "evidence: $log"; ./scripts/benchmark-evidence.sh determinism "$log" $code; exit $code'
 
   benchmark:contracts:
     desc: Box/Pinecone provider contract suites (local adapters + production adapters, fake transports)
     cmds:
-      - 'log=plans/evidence/benchmark-contracts-$(date -u +%Y%m%dT%H%M%SZ).log; ./scripts/test-db.sh -run "Contract|TestLiveBox|TestLivePinecone|TestLocalPinecone" -count=1 -v > "$log" 2>&1; code=$?; cat "$log"; echo "evidence: $log"; exit $code'
+      - 'log=plans/evidence/raw/benchmark-contracts-$(date -u +%Y%m%dT%H%M%SZ).log; ./scripts/test-db.sh -run "Contract|TestLiveBox|TestLivePinecone|TestLocalPinecone" -count=1 -v > "$log" 2>&1; code=$?; cat "$log"; echo "evidence: $log"; ./scripts/benchmark-evidence.sh contracts "$log" $code; exit $code'
 
   benchmark:generality:
     desc: Structurally different second scenario (INV-900) through the full generic runner
     cmds:
-      - 'log=plans/evidence/benchmark-generality-$(date -u +%Y%m%dT%H%M%SZ).log; ./scripts/test-db.sh -run "TestBenchmarkScenarioInv900MissingGoverning|TestLoadMinimal|TestScenarioRevisionIntegrity" -count=1 -v > "$log" 2>&1; code=$?; cat "$log"; echo "evidence: $log"; exit $code'
+      - 'log=plans/evidence/raw/benchmark-generality-$(date -u +%Y%m%dT%H%M%SZ).log; ./scripts/test-db.sh -run "TestBenchmarkScenarioInv900MissingGoverning|TestLoadMinimal|TestScenarioRevisionIntegrity" -count=1 -v > "$log" 2>&1; code=$?; cat "$log"; echo "evidence: $log"; ./scripts/benchmark-evidence.sh generality "$log" $code; exit $code'
 
   core:seed:
     desc: Apply CHASE demo seed through Core (requires local/Neon PostgreSQL config)

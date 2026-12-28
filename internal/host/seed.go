@@ -98,9 +98,13 @@ ON CONFLICT (id) DO UPDATE SET
 			if d.Relationship != "governing_sow" {
 				continue
 			}
+			// Insert the governing row iff the loader-verified scenario
+			// declares governing_sow_id. No ID is ever synthesized:
+			// absence of a governing agreement is explicit in the
+			// scenario, and the pipeline abstains on missing evidence.
 			sowRowID := scenario.GoverningSOWID
 			if sowRowID == "" {
-				sowRowID = "sow-" + c.ClientID
+				break
 			}
 			if _, err := db.Exec(ctx, `
 INSERT INTO chase_governing_sows

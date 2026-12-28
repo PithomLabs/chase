@@ -1,6 +1,7 @@
 id: minimal-scenario
 name: Minimal generality-proof scenario (test-only)
 revision: 1
+governing_sow_id: doc-agreement
 case:
   tenant_id: tenant-beta
   client_id: client-beta

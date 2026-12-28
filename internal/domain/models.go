@@ -2,7 +2,10 @@
 // It deliberately has no database, HTTP, or provider dependencies.
 package domain
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 const (
 	// Payment states. A correspondence claim alone never changes these.
@@ -317,6 +320,40 @@ type DashboardState struct {
 	UIState         string               `json:"ui_state"`
 	CSRFToken       string               `json:"csrf_token,omitempty"`
 	Corpus          *CorpusDashboard     `json:"corpus,omitempty"`
+}
+
+// ScenarioIdentity is the canonical immutable identity of one scenario
+// revision: which scenario, which revision, under which digest
+// algorithm, with which content digest. It originates from the loaded
+// and lock-verified scenario and flows unchanged through persistence,
+// audit, dashboard projection, and benchmark results. The digest
+// proves integrity of the revision's bytes; it is not the identity.
+type ScenarioIdentity struct {
+	ScenarioID      string `json:"scenario_id"`
+	Revision        int    `json:"scenario_revision"`
+	DigestAlgorithm string `json:"digest_algorithm"`
+	ContentDigest   string `json:"content_digest"`
+}
+
+// Validate requires a complete identity: every new delivery record
+// must carry all four components.
+func (id ScenarioIdentity) Validate() error {
+	switch {
+	case id.ScenarioID == "":
+		return fmt.Errorf("scenario identity: scenario_id is required")
+	case id.Revision < 1:
+		return fmt.Errorf("scenario identity: revision must be >= 1")
+	case id.DigestAlgorithm == "":
+		return fmt.Errorf("scenario identity: digest_algorithm is required")
+	case len(id.ContentDigest) != 64:
+		return fmt.Errorf("scenario identity: content_digest must be a 64-char hex digest")
+	}
+	for _, r := range id.ContentDigest {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return fmt.Errorf("scenario identity: content_digest must be lowercase hex")
+		}
+	}
+	return nil
 }
 
 // CorpusDashboard is the Owner-session projection of the controlled
