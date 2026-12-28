@@ -402,7 +402,7 @@ func (h *Host) handleGmailCallback(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		_, err := db.Exec(r.Context(), `UPDATE chase_gmail_connections
-SET google_sub = $1, mailbox_email = $2, revoked_at = NULL WHERE tenant_id = $3`,
+SET google_sub = $1, mailbox_email = $2, revoked_at = NULL WHERE tenant_id = $3 AND mailbox_role = 'receiver'`,
 			id.Subject, id.Email, st.TenantID)
 		return err
 	}); err != nil {
@@ -453,7 +453,7 @@ func (h *Host) handleGmailDisconnect(w http.ResponseWriter, r *http.Request) {
 		_, err := db.Exec(r.Context(), `UPDATE chase_gmail_connections
 SET encrypted_refresh_token = '', status = 'revoked', revoked_at = now(),
     token_version = token_version + 1, updated_at = now()
-WHERE tenant_id = $1`, sess.Tenant)
+WHERE tenant_id = $1 AND mailbox_role = 'receiver'`, sess.Tenant)
 		if err != nil {
 			return err
 		}

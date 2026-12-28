@@ -152,6 +152,11 @@ type GmailSendRequest struct {
 	Body          string `json:"body"`
 	PayloadDigest string `json:"payload_digest"`
 	MessageID     string `json:"message_id"`
+	// ThreadID, when set, joins an existing Gmail thread; InReplyTo and
+	// References are RFC 5322 headers set alongside it for reply sends.
+	ThreadID   string `json:"thread_id,omitempty"`
+	InReplyTo  string `json:"in_reply_to,omitempty"`
+	References string `json:"references,omitempty"`
 }
 
 type GmailSendResponse struct {

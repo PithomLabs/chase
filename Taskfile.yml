@@ -163,7 +163,7 @@ tasks:
   owner:live:approve:
     desc: Start the OIDC + Owner-held-key browser approval page for the saved plan digest
     cmds:
-      - go run ./cmd/chase-approve --profile live
+      - go run ./cmd/chase-approve --profile live --redirect-url http://localhost:8099/auth/callback
   owner:live:provision:
     desc: Authorized provisioning of Neon roles and Fly apps/Sprites (requires genuine plan-bound Owner approval)
     cmds:

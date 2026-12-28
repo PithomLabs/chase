@@ -17,9 +17,16 @@ import (
 	"github.com/pithomlabs/chase/internal/store"
 )
 
-// gmailAccessToken decrypts the Core-held refresh token and exchanges it for a
-// short-lived access token. The token never leaves Core or enters a prompt.
+// gmailAccessToken decrypts the Core-held receiver refresh token and
+// exchanges it for a short-lived access token.
 func (h *Host) gmailAccessToken(ctx context.Context, tenantID string) (string, error) {
+	return h.gmailAccessTokenForRole(ctx, tenantID, store.GmailRoleReceiver)
+}
+
+// gmailAccessTokenForRole mints a short-lived access token for one
+// mailbox role (receiver or a corpus sender). The token never leaves
+// Core or enters a prompt.
+func (h *Host) gmailAccessTokenForRole(ctx context.Context, tenantID, role string) (string, error) {
 	if h.Vault == nil {
 		return "", fmt.Errorf("Gmail vault not configured (set CHASE_GMAIL_KEY and version)")
 	}
@@ -32,7 +39,7 @@ func (h *Host) gmailAccessToken(ctx context.Context, tenantID string) (string, e
 	var encrypted, keyVersion string
 	if err := store.InTenantReadTx(ctx, h.Pool, tenantID, func(db store.DB) error {
 		var err error
-		encrypted, keyVersion, err = store.GetGmailRefreshCiphertext(ctx, db, tenantID)
+		encrypted, keyVersion, err = store.GetGmailRefreshCiphertextForRole(ctx, db, tenantID, role)
 		return err
 	}); err != nil {
 		return "", err
@@ -69,7 +76,7 @@ func (h *Host) gmailAccessToken(ctx context.Context, tenantID string) (string, e
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_ = store.InTenantTx(ctx, h.Pool, tenantID, func(db store.DB) error {
-			_, err := db.Exec(ctx, `UPDATE chase_gmail_connections SET status='expired', updated_at=now() WHERE tenant_id=$1`, tenantID)
+			_, err := db.Exec(ctx, `UPDATE chase_gmail_connections SET status='expired', updated_at=now() WHERE tenant_id=$1 AND mailbox_role=$2`, tenantID, role)
 			if err == nil {
 				err = store.AddAudit(ctx, db, tenantID, "chase-core", "gmail.token_refresh_failed", tenantID, map[string]any{"status": resp.StatusCode})
 			}

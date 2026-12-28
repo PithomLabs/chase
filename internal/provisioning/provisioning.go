@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -158,16 +159,90 @@ func (f *FlyClient) PushSpriteEnv(ctx context.Context, sprite, stream string) er
 	return nil
 }
 
+// spriteUploadChunkBytes stays well under the 16 MiB per-write limit
+// flyctl enforces on --file uploads to a Sprite.
+const spriteUploadChunkBytes = 8 << 20
+
+func spriteUploadErr(sprite, stderr string, err error) error {
+	if msg := strings.TrimSpace(stderr); msg != "" {
+		return fmt.Errorf("Sprite binary upload failed for %s: %s", sprite, msg)
+	}
+	return fmt.Errorf("Sprite binary upload failed for %s", sprite)
+}
+
 // UploadFile uploads a local binary/file into a Sprite using flyctl's
 // documented --file source:dest mechanism and marks it executable.
+// Files larger than one chunk are uploaded in parts and reassembled on
+// the Sprite, since a single --file write accepts at most 16 MiB.
 func (f *FlyClient) UploadFile(ctx context.Context, sprite, localPath, destPath string) error {
 	if sprite == "" || localPath == "" || destPath == "" {
 		return fmt.Errorf("Sprite, local file and destination required")
 	}
-	args := append(f.execPrefix(sprite), "--no-port-forward", "--file", localPath+":"+destPath, "--", "chmod", "0755", destPath)
-	_, _, err := f.Run.Run(ctx, f.Bin, args, "", f.Extra)
+	if info, err := os.Stat(localPath); err == nil && info.Size() > spriteUploadChunkBytes {
+		return f.uploadFileInParts(ctx, sprite, localPath, destPath, info.Size())
+	}
+	// Uploaded files are root-owned in the Sprite while exec runs as the
+	// unprivileged sprite user, so chmod needs the passwordless sudo the
+	// sprite image grants; a plain chmod fails with EPERM.
+	args := append(f.execPrefix(sprite), "--no-port-forward", "--file", localPath+":"+destPath, "--", "sudo", "chmod", "0755", destPath)
+	_, stderr, err := f.Run.Run(ctx, f.Bin, args, "", f.Extra)
 	if err != nil {
-		return fmt.Errorf("Sprite binary upload failed for %s", sprite)
+		return spriteUploadErr(sprite, stderr, err)
+	}
+	return nil
+}
+
+func (f *FlyClient) uploadFileInParts(ctx context.Context, sprite, localPath, destPath string, size int64) error {
+	if strings.ContainsAny(destPath, " \t'\"`$;|&<>\\") {
+		return fmt.Errorf("Sprite upload destination %q is not a plain path", destPath)
+	}
+	src, err := os.Open(localPath)
+	if err != nil {
+		return fmt.Errorf("Sprite binary upload failed for %s: %w", sprite, err)
+	}
+	defer src.Close()
+	dir, err := os.MkdirTemp("", "chase-sprite-upload-*")
+	if err != nil {
+		return fmt.Errorf("Sprite binary upload failed for %s: %w", sprite, err)
+	}
+	defer os.RemoveAll(dir)
+	var remoteParts []string
+	for offset := int64(0); offset < size; offset += spriteUploadChunkBytes {
+		chunk := int64(spriteUploadChunkBytes)
+		if rem := size - offset; rem < chunk {
+			chunk = rem
+		}
+		partPath := filepath.Join(dir, fmt.Sprintf("part%d", len(remoteParts)))
+		pf, err := os.Create(partPath)
+		if err != nil {
+			return fmt.Errorf("Sprite binary upload failed for %s: %w", sprite, err)
+		}
+		_, copyErr := io.CopyN(pf, src, chunk)
+		closeErr := pf.Close()
+		if copyErr != nil {
+			return fmt.Errorf("Sprite binary upload failed for %s: %w", sprite, copyErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("Sprite binary upload failed for %s: %w", sprite, closeErr)
+		}
+		remotePart := fmt.Sprintf("%s.part%d", destPath, len(remoteParts))
+		args := append(f.execPrefix(sprite), "--no-port-forward", "--file", partPath+":"+remotePart, "--", "true")
+		if _, stderr, err := f.Run.Run(ctx, f.Bin, args, "", f.Extra); err != nil {
+			return spriteUploadErr(sprite, stderr, err)
+		}
+		remoteParts = append(remoteParts, remotePart)
+	}
+	// Assemble into a sibling temp file and rename over the destination:
+	// truncating the destination in place fails with ETXTBSY while the
+	// previously deployed binary is still running, but rename replaces
+	// it atomically.
+	tmpDest := destPath + ".new"
+	script := "cat " + strings.Join(remoteParts, " ") + " > " + tmpDest +
+		" && chmod 0755 " + tmpDest + " && mv " + tmpDest + " " + destPath +
+		" && rm -f " + strings.Join(remoteParts, " ")
+	args := append(f.execPrefix(sprite), "--no-port-forward", "--", "sudo", "sh", "-c", script)
+	if _, stderr, err := f.Run.Run(ctx, f.Bin, args, "", f.Extra); err != nil {
+		return spriteUploadErr(sprite, stderr, err)
 	}
 	return nil
 }
@@ -274,8 +349,18 @@ func (f *FlyClient) SpriteCurlRaw(ctx context.Context, sprite, method, endpoint 
 		args = append(args, "--data-binary", "@-")
 	}
 	args = append(args, endpoint)
-	stdout, _, err := f.Run.Run(ctx, f.Bin, args, body, f.Extra)
+	stdout, stderr, err := f.Run.Run(ctx, f.Bin, args, body, f.Extra)
 	if err != nil {
+		detail := strings.TrimSpace(stdout)
+		if detail == "" {
+			detail = strings.TrimSpace(stderr)
+		}
+		if runes := []rune(detail); len(runes) > 300 {
+			detail = string(runes[:300])
+		}
+		if detail != "" {
+			return "", fmt.Errorf("Sprite HTTP request failed for %s: %s", sprite, detail)
+		}
 		return "", fmt.Errorf("Sprite HTTP request failed for %s", sprite)
 	}
 	return stdout, nil
@@ -303,8 +388,14 @@ func (f *FlyClient) SpriteMultipartUpload(ctx context.Context, sprite, endpoint,
 	args := append(f.execPrefix(sprite), "--no-port-forward", "--file", localPath+":"+remotePath, "--",
 		"curl", "-sS", "--fail-with-body", "--max-time", "60", "-X", "POST",
 		"-F", "attributes="+attributes, "-F", "file=@"+remotePath+";type=application/pdf", endpoint)
-	stdout, _, err := f.Run.Run(ctx, f.Bin, args, "", f.Extra)
+	stdout, stderr, err := f.Run.Run(ctx, f.Bin, args, "", f.Extra)
 	if err != nil {
+		if msg := strings.TrimSpace(stderr); msg != "" {
+			return "", fmt.Errorf("Sprite multipart upload failed for %s: %s", sprite, msg)
+		}
+		if msg := strings.TrimSpace(stdout); msg != "" {
+			return "", fmt.Errorf("Sprite multipart upload failed for %s: %s", sprite, msg)
+		}
 		return "", fmt.Errorf("Sprite multipart upload failed for %s", sprite)
 	}
 	return stdout, nil

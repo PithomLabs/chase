@@ -224,17 +224,8 @@ func (h *Host) migrate(ctx context.Context, endpointPolicy dbenv.EndpointPolicy,
 	if _, err := t1river.MigrateUp(ctx, migrationPool); err != nil {
 		return fmt.Errorf("river migrate: %w", err)
 	}
-	if h.Cfg.LocalDB {
-		moduleDir, err := dbenv.FrameworkModuleDir(ctx, ".")
-		if err != nil {
-			return fmt.Errorf("framework module dir: %w", err)
-		}
-		if err := dbenv.ApplyFrameworkBaseline(ctx, migrationURL, moduleDir, endpointPolicy); err != nil {
-			return fmt.Errorf("framework baseline: %w", err)
-		}
-		if err := dbenv.EnsureLiveRole(ctx, migrationPool); err != nil {
-			return fmt.Errorf("local studio_app role: %w", err)
-		}
+	if err := h.ensureMigratePrerequisites(ctx, migrationPool, migrationURL, endpointPolicy); err != nil {
+		return err
 	}
 	if err := broker.Migrate(ctx, migrationURL, endpointPolicy); err != nil {
 		return fmt.Errorf("broker migrate: %w", err)

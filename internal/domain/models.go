@@ -163,7 +163,10 @@ type EvidenceRef struct {
 
 type GmailConnection struct {
 	TenantID     string    `json:"tenant_id"`
+	MailboxRole  string    `json:"mailbox_role"`
 	OwnerEmail   string    `json:"owner_email"`
+	MailboxEmail string    `json:"mailbox_email"`
+	GoogleSub    string    `json:"google_sub"`
 	Status       string    `json:"status"`
 	KeyVersion   string    `json:"key_version"`
 	TokenVersion int       `json:"token_version"`
@@ -310,4 +313,34 @@ type DashboardState struct {
 	BlockedMessage  string               `json:"blocked_message,omitempty"`
 	UIState         string               `json:"ui_state"`
 	CSRFToken       string               `json:"csrf_token,omitempty"`
+	Corpus          *CorpusDashboard     `json:"corpus,omitempty"`
+}
+
+// CorpusDashboard is the Owner-session projection of the controlled
+// demo corpus workflow: sender connection status, the exact delivery
+// manifest, and durable per-message delivery progress. It never
+// carries credential material.
+type CorpusDashboard struct {
+	Recipient      string                `json:"recipient"`
+	Ready          bool                  `json:"ready"`
+	Senders        []CorpusSenderStatus  `json:"senders"`
+	Manifest       []CorpusManifestEntry `json:"manifest"`
+	Generation     int                   `json:"generation,omitempty"`
+	Applied        int                   `json:"applied"`
+	Total          int                   `json:"total"`
+	DeliveryStatus string                `json:"delivery_status"`
+}
+
+type CorpusSenderStatus struct {
+	Role   string `json:"role"`
+	Email  string `json:"email,omitempty"`
+	Status string `json:"status"`
+}
+
+type CorpusManifestEntry struct {
+	Seq         int    `json:"seq"`
+	SenderRole  string `json:"sender_role"`
+	ThreadGroup string `json:"thread_group"`
+	Subject     string `json:"subject"`
+	Body        string `json:"body"`
 }

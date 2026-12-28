@@ -100,6 +100,7 @@ func (h *Host) registerRoutes() {
 	mux.HandleFunc("POST /webhooks/stripe", h.handleStripeWebhook)
 	mux.HandleFunc("POST /webhooks/resend", h.handleResendWebhook)
 	h.registerAuthRoutes(mux)
+	h.registerCorpusRoutes(mux)
 }
 
 func (h *Host) session(r *http.Request) (webauth.Session, error) {
@@ -176,6 +177,12 @@ func (h *Host) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state.CSRFToken = sess.Values["csrf"]
+	corpusSection, cerr := h.corpusDashboardSection(r.Context(), sess.Tenant)
+	if cerr != nil {
+		writeErr(w, http.StatusInternalServerError, cerr)
+		return
+	}
+	state.Corpus = corpusSection
 	writeJSON(w, http.StatusOK, state)
 }
 

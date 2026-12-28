@@ -1,3 +1,12 @@
+## Context
+
+1. Restart the approval server with:
+- --redirect-url http://localhost:8099/auth/callback
+2. Make sure http://localhost:8099/auth/callback is listed and saved in Google Cloud Console under the OAuth client ending in ...1frbervi.apps.googleusercontent.com (Authorized redirect URIs).
+3. Open http://localhost:8099/ — not 127.0.0.1 — so the OAuth cookie host matches the callback.
+4. Sign in with ask@pithomlabs.com, register the key, and approve the plan.
+If Google still reports redirect_uri_mismatch for the localhost callback, check that the Google Cloud client type is Web application and that all four URIs are listed under that exact client ID; some changes can take a few minutes to propagate.
+
 # Live demo configuration TODO
 
 For the live demo, the only file under `/home/chaschel/.chase/` that you need
@@ -45,7 +54,7 @@ configured with these exact authorized redirect URIs:
 
 - `https://chase-core.fly.dev/auth/google/callback`
 - `https://chase-core.fly.dev/gmail/callback`
-- `http://127.0.0.1:8099/auth/callback` (local Owner plan-approval server)
+- `http://localhost:8099/auth/callback` (local Owner plan-approval server — canonical browser-facing host; the server binds `127.0.0.1`, but always start the flow from `localhost`, never `127.0.0.1`, or the OAuth cookie will not match the callback)
 
 Enable the Gmail API for that Google Cloud project and add the Owner Google
 account as an authorized test user if the OAuth consent screen is in testing
@@ -92,3 +101,6 @@ After editing `live.env`, tell the coding agent so it can record the
 Owner-provided acquisition provenance in `state/provenance-live.json`, validate
 the configuration, and continue with the plan/approval/provisioning sequence.
 Do not edit files under `state/` yourself.
+
+
+

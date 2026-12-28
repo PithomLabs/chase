@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -304,5 +305,176 @@ func TestPrivateKeyJWKAndSymlinkRejected(t *testing.T) {
 	}
 	if _, err := LoadPlan(dir); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("symlink plan accepted: %v", err)
+	}
+}
+
+func newCallbackServer(t *testing.T, nowFn func() time.Time) *httptest.Server {
+	t.Helper()
+	plan := makePlan(t, time.Now().UTC())
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		if r.Form.Get("code") != "fake-code" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id_token":"fake-id-token"}`))
+	}))
+	t.Cleanup(tokenSrv.Close)
+	srv, err := NewApprovalServer(ServerConfig{
+		StateDir: t.TempDir(), Plan: plan, OwnerEmail: "owner@example.test", OwnerSubject: "owner-sub",
+		ClientID: "client", ClientSecret: "secret", AuthURL: "https://accounts.example.test/auth",
+		TokenURL: tokenSrv.URL, RedirectURL: "http://localhost:8099/auth/callback", Verifier: testOIDC{},
+		Now: nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+func loginStateAndCookie(t *testing.T, client *http.Client, base string) (string, *http.Cookie) {
+	t.Helper()
+	resp, err := client.Get(base + "/login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("login status = %d", resp.StatusCode)
+	}
+	loc, _ := url.Parse(resp.Header.Get("Location"))
+	state := loc.Query().Get("state")
+	var browserCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == "chase_approval_oauth" {
+			browserCookie = c
+		}
+	}
+	if state == "" || browserCookie == nil {
+		t.Fatal("missing login state/cookie")
+	}
+	return state, browserCookie
+}
+
+func callbackAttempt(t *testing.T, client *http.Client, base, state string, cookie *http.Cookie) (*http.Response, string) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, base+"/auth/callback?state="+url.QueryEscape(state)+"&code=fake-code", nil)
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp, string(body)
+}
+
+func assertCallbackRecovery(t *testing.T, resp *http.Response, body string) {
+	t.Helper()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("callback status = %d, body = %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, `href="/login"`) {
+		t.Fatalf("callback rejection body has no fresh-login recovery link: %s", body)
+	}
+	cleared := false
+	for _, c := range resp.Cookies() {
+		if c.Name == "chase_approval_oauth" && c.Value == "" && c.MaxAge < 0 {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatalf("stale approval OAuth cookie not cleared: %v", resp.Cookies())
+	}
+}
+
+func captureCallbackLogs(t *testing.T, fn func()) string {
+	t.Helper()
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	fn()
+	return buf.String()
+}
+
+func TestApprovalCallbackUnknownStateAfterRestartRecovers(t *testing.T) {
+	nowFn := func() time.Time { return time.Now().UTC() }
+	tsA := newCallbackServer(t, nowFn)
+	tsB := newCallbackServer(t, nowFn) // fresh instance == server restarted mid-flow
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	state, cookie := loginStateAndCookie(t, client, tsA.URL)
+	var resp *http.Response
+	var body string
+	logs := captureCallbackLogs(t, func() {
+		resp, body = callbackAttempt(t, client, tsB.URL, state, cookie)
+	})
+	assertCallbackRecovery(t, resp, body)
+	if !strings.Contains(logs, "reason=unknown_state") {
+		t.Fatalf("logs missing unknown_state reason: %q", logs)
+	}
+	if strings.Contains(logs, state) || strings.Contains(logs, cookie.Value) {
+		t.Fatalf("logs leaked state/browser values: %q", logs)
+	}
+}
+
+func TestApprovalCallbackBrowserMismatchRecovers(t *testing.T) {
+	ts := newCallbackServer(t, func() time.Time { return time.Now().UTC() })
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	state, _ := loginStateAndCookie(t, client, ts.URL)
+	wrong := &http.Cookie{Name: "chase_approval_oauth", Value: "wrong-browser-value"}
+	var resp *http.Response
+	var body string
+	logs := captureCallbackLogs(t, func() {
+		resp, body = callbackAttempt(t, client, ts.URL, state, wrong)
+	})
+	assertCallbackRecovery(t, resp, body)
+	if !strings.Contains(logs, "reason=browser_mismatch") {
+		t.Fatalf("logs missing browser_mismatch reason: %q", logs)
+	}
+}
+
+func TestApprovalCallbackExpiredRecovers(t *testing.T) {
+	now := time.Now().UTC()
+	ts := newCallbackServer(t, func() time.Time { return now })
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	state, cookie := loginStateAndCookie(t, client, ts.URL)
+	now = now.Add(11 * time.Minute) // past the 10-minute login-state TTL
+	var resp *http.Response
+	var body string
+	logs := captureCallbackLogs(t, func() {
+		resp, body = callbackAttempt(t, client, ts.URL, state, cookie)
+	})
+	assertCallbackRecovery(t, resp, body)
+	if !strings.Contains(logs, "reason=expired") {
+		t.Fatalf("logs missing expired reason: %q", logs)
+	}
+}
+
+func TestApprovalCallbackReplayRejected(t *testing.T) {
+	ts := newCallbackServer(t, func() time.Time { return time.Now().UTC() })
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	state, cookie := loginStateAndCookie(t, client, ts.URL)
+	resp, _ := callbackAttempt(t, client, ts.URL, state, cookie)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("first callback status = %d, want 302", resp.StatusCode)
+	}
+	resp, body := callbackAttempt(t, client, ts.URL, state, cookie)
+	assertCallbackRecovery(t, resp, body)
+}
+
+func TestApprovalCallbackMissingCookieRecovers(t *testing.T) {
+	ts := newCallbackServer(t, func() time.Time { return time.Now().UTC() })
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	state, _ := loginStateAndCookie(t, client, ts.URL)
+	resp, body := callbackAttempt(t, client, ts.URL, state, nil)
+	assertCallbackRecovery(t, resp, body)
+	if !strings.Contains(body, "missing approval OAuth state") {
+		t.Fatalf("body missing missing-state message: %s", body)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -43,12 +44,57 @@ func validateGoogleURL(raw, kind string) error {
 	return nil
 }
 
+// resolveApprovalRedirect picks the OIDC redirect URL with precedence
+// flag > environment > canonical localhost default, and validates it against
+// the listen port. Browsers treat localhost and 127.0.0.1 as different cookie
+// hosts even though both reach the same loopback socket, so the browser-facing
+// host must be exactly one name everywhere: localhost.
+func resolveApprovalRedirect(flagValue, envValue, listen string) (string, error) {
+	_, port, err := net.SplitHostPort(strings.TrimSpace(listen))
+	if err != nil || port == "" {
+		return "", fmt.Errorf("approval listen address %q must include a port", listen)
+	}
+	chosen := strings.TrimSpace(flagValue)
+	if chosen == "" {
+		chosen = strings.TrimSpace(envValue)
+	}
+	if chosen == "" {
+		chosen = fmt.Sprintf("http://localhost:%s/auth/callback", port)
+	}
+	u, err := url.Parse(chosen)
+	if err != nil {
+		return "", fmt.Errorf("approval redirect URL invalid: %w", err)
+	}
+	if u.Scheme != "http" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("approval redirect URL must be a plain http loopback URL")
+	}
+	if u.Path != "/auth/callback" {
+		return "", fmt.Errorf("approval redirect URL path must be /auth/callback")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+		return "", fmt.Errorf("approval redirect URL host must be loopback")
+	}
+	if u.Port() != port {
+		return "", fmt.Errorf("approval redirect URL port must match listen port %s", port)
+	}
+	return u.String(), nil
+}
+
+func approvalBrowserURL(redirect string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(redirect))
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("approval redirect URL invalid")
+	}
+	return u.Scheme + "://" + u.Host + "/", nil
+}
+
 func main() {
 	profile := flag.String("profile", "live", "config profile")
 	dir := flag.String("dir", defaultConfigDir(), "external config directory")
 	manifestPath := flag.String("manifest", "config/chase-config.json", "config manifest")
 	listen := flag.String("listen", "127.0.0.1:8099", "local address for Owner approval browser server")
-	redirect := flag.String("redirect-url", "", "OIDC redirect URL for the approval server (defaults to http://<listen>/auth/callback)")
+	redirect := flag.String("redirect-url", "", "OIDC redirect URL for the approval server (defaults to http://localhost:<listen port>/auth/callback)")
 	flag.Parse()
 	m, err := ownerconfig.LoadManifest(*manifestPath)
 	if err != nil {
@@ -94,12 +140,13 @@ func main() {
 			log.Fatal("chase-approve: ", err)
 		}
 	}
-	redir := strings.TrimSpace(*redirect)
-	if redir == "" {
-		redir = strings.TrimSpace(values["CHASE_APPROVAL_REDIRECT_URL"])
+	redir, err := resolveApprovalRedirect(*redirect, values["CHASE_APPROVAL_REDIRECT_URL"], *listen)
+	if err != nil {
+		log.Fatal("chase-approve: ", err)
 	}
-	if redir == "" {
-		redir = "http://" + *listen + "/auth/callback"
+	browserURL, err := approvalBrowserURL(redir)
+	if err != nil {
+		log.Fatal("chase-approve: ", err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -122,7 +169,8 @@ func main() {
 		defer cancel()
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
-	fmt.Printf("Owner approval URL: http://%s/\n", *listen)
+	fmt.Printf("Owner approval URL: %s\n", browserURL)
+	fmt.Printf("Approval OAuth redirect URL: %s\n", redir)
 	fmt.Printf("Approval plan digest: %s\n", plan.Digest)
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal("chase-approve: ", err)

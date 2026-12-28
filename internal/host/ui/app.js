@@ -57,6 +57,57 @@ function invoiceCard(d) {
   c.appendChild(h);
   return c;
 }
+function corpusCard(d) {
+  const card = el('div');
+  card.appendChild(el('h3', '', 'Demo corpus delivery'));
+  const c = d.corpus || {};
+  card.appendChild(el('div', '', `Recipient mailbox: ${c.recipient || ''}`));
+  const roleLabels = {client: 'Client sender', distractor: 'Distractor sender', ap: 'Accounting (AP) sender'};
+  (c.senders || []).forEach(s => {
+    const row = el('div', '', '');
+    const label = `${roleLabels[s.role] || s.role}: ${s.email ? s.email + ' (' + s.status + ')' : s.status}`;
+    row.appendChild(el('span', '', label));
+    if (s.status !== 'connected') {
+      const a = el('a', 'button-link', 'Connect');
+      a.href = '/gmail/sender/connect?role=' + encodeURIComponent(s.role);
+      row.appendChild(a);
+    } else {
+      const disc = el('button', 'secondary', 'Disconnect');
+      disc.onclick = async () => { disc.disabled = true; try { await post('/gmail/sender/disconnect', {role: s.role}); await refresh(); } catch (e) { showError(e); disc.disabled = false; } };
+      row.appendChild(disc);
+    }
+    card.appendChild(row);
+  });
+  const manifest = el('div', 'muted', '');
+  manifest.appendChild(el('div', '', 'Exact manifest (packet order):'));
+  (c.manifest || []).forEach(m => {
+    manifest.appendChild(el('div', '', `#${m.seq} ${m.sender_role} · ${m.thread_group} · ${m.subject}`));
+  });
+  card.appendChild(manifest);
+  const statusText = c.delivery_status === 'complete'
+    ? `Delivered ${c.applied}/${c.total} (generation ${c.generation})`
+    : c.generation ? `Delivery ${c.delivery_status}: ${c.applied}/${c.total} (generation ${c.generation})` : 'Not sent yet';
+  card.appendChild(el('div', '', statusText));
+  const actions = el('div', 'actions');
+  let label = 'Send 14-message demo corpus';
+  let payload = {};
+  if (c.delivery_status === 'complete') { label = 'Send corpus again (new delivery)'; payload = {new_delivery: true}; }
+  else if (c.generation) { label = `Resume corpus send (${c.applied}/${c.total})`; }
+  const btn = el('button', 'primary', label);
+  btn.disabled = !c.ready;
+  if (!c.ready) card.appendChild(el('p', 'muted', 'Connect all three sender accounts first. Each connect is a Google consent for that controlled account.'));
+  btn.onclick = async () => {
+    const warn = payload.new_delivery
+      ? `Send another full 14-message corpus delivery to ${c.recipient}? The previous delivery remains in the mailbox history.`
+      : `Send the exact 14-message demo corpus to ${c.recipient}? Each message is sent from its connected sender account.`;
+    if (!confirm(warn)) return;
+    btn.disabled = true;
+    try { await post('/api/corpus/send', payload); await refresh(); } catch (e) { showError(e); btn.disabled = false; }
+  };
+  actions.appendChild(btn);
+  card.appendChild(actions);
+  return card;
+}
 function eventsCard(d) {
   const c = el('div');
   c.appendChild(el('h3', '', 'Progress'));
@@ -108,6 +159,7 @@ function render(d) {
     if (gmail !== 'connected') {
       root.appendChild(el('p', 'warning', 'Connect the Owner mailbox to let CHASE retrieve the client correspondence automatically.'));
     }
+    root.appendChild(corpusCard(d));
     root.appendChild(el('p', 'muted', 'Start CHASE to review the dispute and prepare an evidence-backed response for your approval.'));
     const actions = el('div', 'actions');
     const btn = el('button', 'primary', 'Start review');

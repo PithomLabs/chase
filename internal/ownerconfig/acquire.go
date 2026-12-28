@@ -113,11 +113,11 @@ func ValidateProvenance(m *Manifest, profile string, values map[string]string, p
 		}
 		switch k.Acquisition {
 		case "generated":
-			if src != "generated" {
+			if src != "generated" && src != "protected_store" {
 				errs = append(errs, k.Name+":unexpected-source")
 			}
 		case "platform_api":
-			if src != "platform_api" && src != "generated" {
+			if src != "platform_api" && src != "generated" && src != "protected_store" {
 				errs = append(errs, k.Name+":unexpected-source")
 			}
 		case "connector", "oauth", "browser_authorization":
@@ -818,4 +818,65 @@ func RecordAcquisition(dir, profile string, updates, sources map[string]string) 
 		return err
 	}
 	return SaveProvenance(dir, profile, prov)
+}
+
+// AdoptProtectedValues records explicit Owner-provided values already present in
+// the protected profile env file as protected_store provenance after validating
+// their manifest format. Values are never printed or returned.
+func AdoptProtectedValues(m *Manifest, dir, profile string, keys []string) ([]string, error) {
+	if profile != "local" && profile != "live" {
+		return nil, fmt.Errorf("unknown profile %q", profile)
+	}
+	if len(keys) == 0 {
+		return nil, fmt.Errorf("at least one key name required")
+	}
+	values, err := LoadEnvFile(filepath.Join(dir, profile+".env"))
+	if err != nil {
+		return nil, err
+	}
+	prov, err := LoadProvenance(dir, profile)
+	if err != nil {
+		return nil, err
+	}
+	if prov.Sources == nil {
+		prov.Sources = map[string]string{}
+	}
+	byName := map[string]KeySpec{}
+	for _, k := range m.Keys {
+		if m.AppliesTo(k, profile) {
+			byName[k.Name] = k
+		}
+	}
+	seen := map[string]bool{}
+	var adopted []string
+	for _, raw := range keys {
+		name := strings.TrimSpace(raw)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		spec, ok := byName[name]
+		if !ok {
+			return nil, fmt.Errorf("unknown or non-applicable key %s", name)
+		}
+		v := strings.TrimSpace(values[name])
+		if v == "" {
+			return nil, fmt.Errorf("key %s is missing in protected configuration", name)
+		}
+		if err := validFormat(spec, v, profile); err != nil {
+			return nil, fmt.Errorf("key %s invalid: %v", name, err)
+		}
+		prov.Sources[name] = "protected_store"
+		delete(prov.Blocked, name)
+		adopted = append(adopted, name)
+	}
+	if len(adopted) == 0 {
+		return nil, fmt.Errorf("no keys to adopt")
+	}
+	prov.UpdatedAt = time.Now().UTC()
+	if err := SaveProvenance(dir, profile, prov); err != nil {
+		return nil, err
+	}
+	sort.Strings(adopted)
+	return adopted, nil
 }

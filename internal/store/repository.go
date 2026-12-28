@@ -164,23 +164,15 @@ FROM chase_governing_sows WHERE tenant_id = $1 AND client_id = $2 ORDER BY id`, 
 }
 
 func GetGmailConnection(ctx context.Context, q Queryer, tenantID string) (domain.GmailConnection, error) {
-	var c domain.GmailConnection
-	err := q.QueryRow(ctx, `
-SELECT tenant_id, owner_email, status, key_version, token_version, updated_at
-FROM chase_gmail_connections WHERE tenant_id = $1`, tenantID).Scan(
-		&c.TenantID, &c.OwnerEmail, &c.Status, &c.KeyVersion, &c.TokenVersion, &c.UpdatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return domain.GmailConnection{Status: "disconnected"}, ErrNotFound
-	}
-	return c, err
+	return GetGmailConnectionByRole(ctx, q, tenantID, GmailRoleReceiver)
 }
 
 func UpsertGmailConnection(ctx context.Context, e Execer, tenantID, ownerEmail, encryptedToken, keyVersion, status string) error {
 	_, err := e.Exec(ctx, `
 INSERT INTO chase_gmail_connections
-(tenant_id, owner_email, encrypted_refresh_token, key_version, status, token_version, updated_at)
-VALUES ($1, $2, $3, $4, $5, 1, now())
-ON CONFLICT (tenant_id) DO UPDATE SET
+(tenant_id, mailbox_role, owner_email, encrypted_refresh_token, key_version, status, token_version, updated_at)
+VALUES ($1, 'receiver', $2, $3, $4, $5, 1, now())
+ON CONFLICT (tenant_id, mailbox_role) DO UPDATE SET
   owner_email = EXCLUDED.owner_email,
   encrypted_refresh_token = EXCLUDED.encrypted_refresh_token,
   key_version = EXCLUDED.key_version,
@@ -192,7 +184,7 @@ ON CONFLICT (tenant_id) DO UPDATE SET
 
 func GetGmailRefreshCiphertext(ctx context.Context, q Queryer, tenantID string) (ciphertext, keyVersion string, err error) {
 	err = q.QueryRow(ctx, `
-SELECT encrypted_refresh_token, key_version FROM chase_gmail_connections WHERE tenant_id = $1`, tenantID).Scan(&ciphertext, &keyVersion)
+SELECT encrypted_refresh_token, key_version FROM chase_gmail_connections WHERE tenant_id = $1 AND mailbox_role = 'receiver'`, tenantID).Scan(&ciphertext, &keyVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", ErrNotFound
 	}

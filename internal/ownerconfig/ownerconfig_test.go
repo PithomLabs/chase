@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeRunner struct{ outputs map[string]string }
@@ -311,5 +312,65 @@ func TestGeneralEnvFileRejectsGeneratedPrivateKeys(t *testing.T) {
 	}
 	if _, err := LoadEffectiveValues(dir, "live"); err == nil || !strings.Contains(err.Error(), "protected keys directory") {
 		t.Fatalf("private key in general env accepted: %v", err)
+	}
+}
+
+func TestAdoptProtectedValuesRecordsProvenanceWithoutDisclosure(t *testing.T) {
+	m := testManifest(t)
+	dir := filepath.Join(t.TempDir(), "chase")
+	values := map[string]string{
+		"GOOGLE_CLIENT_ID":           "client-id",
+		"GOOGLE_CLIENT_SECRET":       "owner-secret-LEAKMARKER",
+		"CHASE_CLIENT_SENDER_EMAILS": "owner@example.test",
+		"CHASE_OWNER_EMAIL":          "ask@example.test",
+		"CHASE_GMAIL_SEND_MODE":      "option-a",
+		"INFERENCE_MODEL":            "muse-ember-1.1",
+		"INFERENCE_BASE_URL":         "https://inference.example.test/v1",
+		"INFERENCE_API_KEY":          "inference-secret-LEAKMARKER",
+		"RESEND_FROM":                "CHASE <ask@example.test>",
+	}
+	if err := WriteEnvFile(filepath.Join(dir, "live.env"), values); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveProvenance(dir, "live", ProvenanceRecord{
+		Version: 1, Profile: "live", UpdatedAt: time.Now().UTC(),
+		Sources: map[string]string{"CHASE_GMAIL_SEND_MODE": "generated"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	adopted, err := AdoptProtectedValues(m, dir, "live", []string{
+		"GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "CHASE_CLIENT_SENDER_EMAILS",
+		"CHASE_OWNER_EMAIL", "CHASE_GMAIL_SEND_MODE", "INFERENCE_MODEL",
+		"INFERENCE_BASE_URL", "INFERENCE_API_KEY", "RESEND_FROM",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(adopted) != 9 {
+		t.Fatalf("adopted = %v", adopted)
+	}
+	prov, err := LoadProvenance(dir, "live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range adopted {
+		if prov.Sources[k] != "protected_store" {
+			t.Fatalf("source %s = %q", k, prov.Sources[k])
+		}
+	}
+	if err := ValidateProvenance(m, "live", values, prov); err != nil {
+		t.Fatalf("adopted provenance invalid: %v", err)
+	}
+	badDir := filepath.Join(t.TempDir(), "chase")
+	if err := WriteEnvFile(filepath.Join(badDir, "live.env"), map[string]string{
+		"CHASE_GMAIL_KEY": "short-LEAKMARKER",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveProvenance(badDir, "live", ProvenanceRecord{Version: 1, Profile: "live", Sources: map[string]string{}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AdoptProtectedValues(m, badDir, "live", []string{"CHASE_GMAIL_KEY"}); err == nil || strings.Contains(err.Error(), "LEAKMARKER") {
+		t.Fatalf("invalid protected value result = %v", err)
 	}
 }

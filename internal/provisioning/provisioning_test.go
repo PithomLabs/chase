@@ -3,9 +3,11 @@ package provisioning
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -15,17 +17,18 @@ type fakeCall struct {
 	name, args, stdin string
 }
 type fakeRunner struct {
-	mu    sync.Mutex
-	calls []fakeCall
-	out   string
-	err   error
+	mu     sync.Mutex
+	calls  []fakeCall
+	out    string
+	errOut string
+	err    error
 }
 
 func (f *fakeRunner) Run(_ context.Context, name string, args []string, stdin string, _ []string) (string, string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, fakeCall{name: name, args: strings.Join(args, " "), stdin: stdin})
-	return f.out, "", f.err
+	return f.out, f.errOut, f.err
 }
 
 func TestFlyProvisioningKeepsSecretsOutOfArgsAndUsesStdin(t *testing.T) {
@@ -90,7 +93,7 @@ func TestFlyProvisioningKeepsSecretsOutOfArgsAndUsesStdin(t *testing.T) {
 	if r.calls[4].args != "sprites services register --org chase-org --port 8091 --cmd exec /usr/local/bin/chase chase-provider-worker http" {
 		t.Fatalf("sprite service register args = %q", r.calls[4].args)
 	}
-	if r.calls[5].args != "sprites exec --org chase-org -s chase-agent --no-port-forward --file /tmp/chase-agent:/home/sprite/chase -- chmod 0755 /home/sprite/chase" {
+	if r.calls[5].args != "sprites exec --org chase-org -s chase-agent --no-port-forward --file /tmp/chase-agent:/home/sprite/chase -- sudo chmod 0755 /home/sprite/chase" {
 		t.Fatalf("upload args = %q", r.calls[5].args)
 	}
 	if r.calls[6].args != "sprites url --org chase-org chase-provider-worker --json" {
@@ -221,5 +224,134 @@ func TestNeonCLIProvisioningScopedRolesAndBranchContract(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing Neon CLI call %q in:\n%s", want, joined)
 		}
+	}
+}
+
+type neonExistingBranchRunner struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (r *neonExistingBranchRunner) Run(_ context.Context, _ string, args []string, _ string, _ []string) (string, string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	joined := strings.Join(args, " ")
+	r.calls = append(r.calls, joined)
+	switch {
+	case strings.HasPrefix(joined, "branches list"):
+		return `[{"id":"br-parent","name":"production","primary":true,"pg_version":18},{"id":"br-new","name":"chase","primary":false,"parent_id":"br-parent","pg_version":18}]`, "", nil
+	case strings.HasPrefix(joined, "roles list"):
+		return `[{"name":"chase_migration_owner"},{"name":"chase_runtime_app"}]`, "", nil
+	case strings.HasPrefix(joined, "databases list"):
+		return `[{"name":"chase","owner_name":"chase_migration_owner"},{"name":"neondb","owner_name":"neondb_owner"}]`, "", nil
+	case strings.HasPrefix(joined, "connection-string"):
+		if !strings.Contains(joined, "--database-name chase") {
+			return "", "ERROR: Multiple databases found for the branch, please provide one with the --database-name option: chase, neondb", fmt.Errorf("exit status 1")
+		}
+		if strings.Contains(joined, "--role-name chase_runtime_app") {
+			return "postgresql://runtime:pw@ep-chase.example.test/chase?sslmode=verify-full\n", "", nil
+		}
+		return "postgresql://owner:pw@ep-chase.example.test/chase?sslmode=verify-full\n", "", nil
+	default:
+		return "", "", fmt.Errorf("unexpected neon call %q", joined)
+	}
+}
+
+// Regression: re-provisioning an existing branch with more than one
+// database must discover the endpoint with an explicit --database-name;
+// the bare connection-string call fails on multi-database branches.
+func TestNeonCLIExistingBranchEndpointDiscovery(t *testing.T) {
+	r := &neonExistingBranchRunner{}
+	n := NewNeonCLIClient(r, nil)
+	res, err := n.ProvisionCLI(context.Background(), "proj", "chase", "chase", "chase_migration_owner", "chase_runtime_app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Branch.Endpoint != "ep-chase.example.test" {
+		t.Fatalf("endpoint = %q, want ep-chase.example.test", res.Branch.Endpoint)
+	}
+	joined := strings.Join(r.calls, "\n")
+	if !strings.Contains(joined, "--database-name chase") {
+		t.Fatalf("endpoint discovery did not pass --database-name chase:\n%s", joined)
+	}
+	if strings.Contains(joined, "branches create") || strings.Contains(joined, "roles create") || strings.Contains(joined, "databases create") {
+		t.Fatalf("existing branch/roles/database were recreated:\n%s", joined)
+	}
+}
+
+// Regression: Sprite --file writes accept at most 16 MiB, and real
+// service binaries exceed that. Oversized uploads must be split into
+// parts below the limit and reassembled on the Sprite.
+func TestUploadFileSplitsOversizedBinary(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "big-chase")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(17 << 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := &fakeRunner{}
+	fc := NewFlyClient(r, nil)
+	fc.Org = "chase-org"
+	if err := fc.UploadFile(context.Background(), "chase-provider-worker", path, "/home/sprite/chase"); err != nil {
+		t.Fatal(err)
+	}
+	var args []string
+	for _, c := range r.calls {
+		args = append(args, c.args)
+	}
+	joined := strings.Join(args, "\n")
+	if strings.Contains(joined, path+":/home/sprite/chase ") || strings.HasSuffix(joined, path+":/home/sprite/chase") {
+		t.Fatalf("oversized file uploaded directly to dest:\n%s", joined)
+	}
+	parts := 0
+	for _, a := range args {
+		if strings.Contains(a, "/home/sprite/chase.part") {
+			parts++
+		}
+	}
+	if parts < 2 {
+		t.Fatalf("expected multiple .part uploads, calls:\n%s", joined)
+	}
+	last := args[len(args)-1]
+	if !strings.Contains(last, "sudo") || !strings.Contains(last, "cat ") ||
+		!strings.Contains(last, ".part0") || !strings.Contains(last, "chmod 0755") ||
+		!strings.Contains(last, ".new") || !strings.Contains(last, "mv ") {
+		t.Fatalf("assembly call = %q\nall calls:\n%s", last, joined)
+	}
+	if strings.Contains(last, "> /home/sprite/chase &&") {
+		t.Fatalf("assembly truncates the running destination in place: %q", last)
+	}
+}
+
+// Regression: multipart upload failures must surface curl's stderr (e.g.
+// expectable local read errors) instead of the bare generic message, or
+// the root cause is invisible from the provisioning output.
+func TestSpriteMultipartUploadSurfacesCurlError(t *testing.T) {
+	r := &fakeRunner{errOut: "curl: (26) read error getting mime data", err: fmt.Errorf("exit status 26")}
+	f := NewFlyClient(r, nil)
+	f.Org = "chase-org"
+	_, err := f.SpriteMultipartUpload(context.Background(), "chase-provider-worker",
+		"http://sprite.internal/v1/gateway/box/upload/files/content",
+		"/tmp/doc.pdf", "/tmp/doc.pdf", `{"name":"doc.pdf"}`)
+	if err == nil || !strings.Contains(err.Error(), "curl: (26)") {
+		t.Fatalf("multipart error = %v, want curl stderr surfaced", err)
+	}
+}
+
+// Regression: SpriteCurlRaw failures must surface the response body
+// (gateway/provider JSON errors) so the failing stage is identifiable
+// from provisioning output alone.
+func TestSpriteCurlRawSurfacesResponseBodyOnError(t *testing.T) {
+	r := &fakeRunner{out: `{"error":{"code":"UNAVAILABLE","message":"index not ready"}}`, err: fmt.Errorf("exit status 22")}
+	f := NewFlyClient(r, nil)
+	f.Org = "chase-org"
+	_, err := f.SpriteCurlRaw(context.Background(), "chase-provider-worker", "POST", "http://sprite.internal/v1/gateway/pinecone/x/indexes/chase/namespaces/t/documents/upsert", nil, `{"documents":[]}`)
+	if err == nil || !strings.Contains(err.Error(), "index not ready") {
+		t.Fatalf("curlraw error = %v, want response body surfaced", err)
 	}
 }

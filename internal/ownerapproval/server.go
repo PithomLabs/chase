@@ -2,12 +2,14 @@ package ownerapproval
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -43,6 +45,11 @@ type approvalSession struct {
 	Nonce     string
 	NonceUsed bool
 }
+
+const (
+	oauthStateCookie = "chase_approval_oauth"
+	loginStateTTL    = 10 * time.Minute
+)
 
 type loginState struct {
 	Browser   string
@@ -248,7 +255,7 @@ func (s *ApprovalServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.logins[state] = &loginState{
 		Browser: browser, Nonce: nonce, Verifier: verifier,
-		Redirect: s.cfg.RedirectURL, ExpiresAt: s.cfg.Now().Add(10 * time.Minute),
+		Redirect: s.cfg.RedirectURL, ExpiresAt: s.cfg.Now().Add(loginStateTTL),
 	}
 	// prune very old states
 	for k, v := range s.logins {
@@ -257,7 +264,7 @@ func (s *ApprovalServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: "chase_approval_oauth", Value: browser, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: 600})
+	http.SetCookie(w, &http.Cookie{Name: oauthStateCookie, Value: browser, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: int(loginStateTTL.Seconds())})
 	q := url.Values{
 		"client_id": {s.cfg.ClientID}, "redirect_uri": {s.cfg.RedirectURL},
 		"response_type": {"code"}, "scope": {"openid email profile"},
@@ -270,20 +277,29 @@ func (s *ApprovalServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *ApprovalServer) handleCallback(w http.ResponseWriter, r *http.Request) {
 	state := r.URL.Query().Get("state")
-	browserCookie, err := r.Cookie("chase_approval_oauth")
+	browserCookie, err := r.Cookie(oauthStateCookie)
 	if state == "" || err != nil || browserCookie.Value == "" {
-		http.Error(w, "missing approval OAuth state", http.StatusForbidden)
+		s.rejectCallback(w, "missing")
 		return
 	}
 	s.mu.Lock()
 	st := s.logins[state]
 	delete(s.logins, state)
 	s.mu.Unlock()
-	if st == nil || st.Browser != browserCookie.Value || !s.cfg.Now().Before(st.ExpiresAt) {
-		http.Error(w, "invalid or expired approval OAuth state", http.StatusForbidden)
+	reason := ""
+	switch {
+	case st == nil:
+		reason = "unknown_state"
+	case subtle.ConstantTimeCompare([]byte(st.Browser), []byte(browserCookie.Value)) != 1:
+		reason = "browser_mismatch"
+	case !s.cfg.Now().Before(st.ExpiresAt):
+		reason = "expired"
+	}
+	if reason != "" {
+		s.rejectCallback(w, reason)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: "chase_approval_oauth", Value: "", Path: "/", MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{Name: oauthStateCookie, Value: "", Path: "/", MaxAge: -1})
 	code := r.URL.Query().Get("code")
 	if code == "" {
 		http.Error(w, "missing OAuth code", http.StatusBadRequest)
@@ -336,6 +352,33 @@ func (s *ApprovalServer) handleCallback(w http.ResponseWriter, r *http.Request) 
 	s.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{Name: s.cfg.SessionCookie, Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: 3600})
 	http.Redirect(w, r, "/", http.StatusFound)
+}
+
+func (s *ApprovalServer) rejectCallback(w http.ResponseWriter, reason string) {
+	log.Printf("ownerapproval: approval OAuth callback rejected reason=%s", reason)
+	http.SetCookie(w, &http.Cookie{Name: oauthStateCookie, Value: "", Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: -1})
+	title, detail := callbackRejectionText(reason)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = io.WriteString(w, `<!doctype html><html><head><meta charset="utf-8"><title>CHASE Owner Approval</title></head><body>`+
+		`<h1>CHASE Owner Approval</h1><p>`+html.EscapeString(title)+`</p><p>`+html.EscapeString(detail)+`</p>`+
+		`<p><a href="/login">Sign in again</a></p>`+
+		`<p>Start from http://localhost:8099/ — not 127.0.0.1 — so the sign-in cookie matches the OAuth callback, finish within 10 minutes, and do not reuse or refresh this callback URL.</p>`+
+		`</body></html>`)
+}
+
+func callbackRejectionText(reason string) (string, string) {
+	switch reason {
+	case "missing":
+		return "missing approval OAuth state", "This sign-in did not carry its browser cookie. It was probably started on a different loopback host (127.0.0.1 instead of localhost). Sign in again from http://localhost:8099/."
+	case "browser_mismatch":
+		return "invalid or expired approval OAuth state", "This sign-in belongs to a different browser session, usually because signing in was started on 127.0.0.1 while the OAuth callback returned to localhost (or vice versa). Sign in again from http://localhost:8099/."
+	case "expired":
+		return "invalid or expired approval OAuth state", "This sign-in expired after 10 minutes. Sign in again and finish the Google step promptly."
+	default:
+		return "invalid or expired approval OAuth state", "This sign-in is unknown to this server instance. It may have been issued before a server restart or already used. Sign in again for a fresh one; do not refresh this callback URL."
+	}
 }
 
 func (s *ApprovalServer) handlePlanAPI(w http.ResponseWriter, r *http.Request) {

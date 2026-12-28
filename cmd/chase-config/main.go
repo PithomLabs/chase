@@ -35,7 +35,7 @@ func inheritedEnv() map[string]string {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: chase-config <init|validate|status|render|plan> --profile local|live [--dir path] [--manifest path] [--service name]")
+		fmt.Fprintln(os.Stderr, "usage: chase-config <init|adopt|validate|status|render|plan> --profile local|live [--dir path] [--manifest path] [--service name] [--keys comma,separated]")
 		os.Exit(2)
 	}
 	cmd := os.Args[1]
@@ -44,6 +44,7 @@ func main() {
 	dir := fs.String("dir", defaultConfigDir(), "external config directory")
 	manifestPath := fs.String("manifest", "config/chase-config.json", "versioned manifest path")
 	service := fs.String("service", "", "destination service for render")
+	keys := fs.String("keys", "", "comma-separated manifest key names to adopt as Owner-provided protected values")
 	_ = fs.Parse(os.Args[2:])
 	if strings.TrimSpace(*profile) == "" {
 		fmt.Fprintln(os.Stderr, "--profile local|live is required")
@@ -67,6 +68,21 @@ func main() {
 		}
 		for k := range res.Provenance.Blocked {
 			fmt.Printf("BLOCKED: %s\n", k)
+		}
+	case "adopt":
+		var list []string
+		for _, k := range strings.Split(*keys, ",") {
+			if strings.TrimSpace(k) != "" {
+				list = append(list, strings.TrimSpace(k))
+			}
+		}
+		adopted, aerr := ownerconfig.AdoptProtectedValues(manifest, *dir, *profile, list)
+		if aerr != nil {
+			fmt.Fprintln(os.Stderr, "chase-config adopt:", aerr)
+			os.Exit(1)
+		}
+		for _, k := range adopted {
+			fmt.Printf("ADOPTED: %s\n", k)
 		}
 	case "validate", "status":
 		values, lerr := ownerconfig.LoadEffectiveValues(*dir, *profile)

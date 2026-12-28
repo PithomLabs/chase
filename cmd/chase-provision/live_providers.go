@@ -256,18 +256,27 @@ func ensurePineconeIndex(ctx context.Context, fly *provisioning.FlyClient, value
 		exists, ready = true, false
 	}
 	deadline := time.Now().Add(2 * time.Minute)
+	var lastErr error
 	for !ready {
 		if time.Now().After(deadline) {
+			if lastErr != nil {
+				return fmt.Errorf("Pinecone index %s did not become ready: %w", indexName, lastErr)
+			}
 			return fmt.Errorf("Pinecone index %s did not become ready", indexName)
 		}
 		time.Sleep(5 * time.Second)
 		var ierr error
 		exists, ready, ierr = indexReady()
 		if ierr != nil {
-			return ierr
+			// Transient gateway/list errors right after creation are
+			// expected; keep polling until the deadline.
+			lastErr = ierr
+			continue
 		}
+		lastErr = nil
 		if !exists {
-			return fmt.Errorf("Pinecone index %s disappeared after creation", indexName)
+			// Index list may lag creation; keep polling until deadline.
+			continue
 		}
 	}
 	return nil
@@ -419,7 +428,11 @@ func seedBoxDocuments(ctx context.Context, fly *provisioning.FlyClient, values m
 		hash := hex.EncodeToString(h256[:])
 		filename := boxFileName(d)
 		local := filepath.Join(tmp, d.ID+".pdf")
-		if err := os.WriteFile(local, pdf, 0o600); err != nil {
+		// 0644, not 0600: the file is uploaded root-owned into the Sprite
+		// (mode preserved) and curl there runs as the unprivileged sprite
+		// user, which cannot read a 0600 root-owned file. These are
+		// synthetic demo documents, not secrets.
+		if err := os.WriteFile(local, pdf, 0o644); err != nil {
 			return "", nil, nil, err
 		}
 		remote := "/tmp/chase-seed-" + d.ID + ".pdf"

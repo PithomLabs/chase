@@ -188,7 +188,7 @@ func (n *NeonCLIClient) listBranches(ctx context.Context, projectID string) ([]s
 
 // EnsureChaseBranch reuses a branch by name or creates it from the project's
 // primary branch. It never deletes or resets existing branches.
-func (n *NeonCLIClient) EnsureChaseBranch(ctx context.Context, projectID, branchName string) (NeonBranchInfo, error) {
+func (n *NeonCLIClient) EnsureChaseBranch(ctx context.Context, projectID, branchName, database string) (NeonBranchInfo, error) {
 	if projectID == "" || branchName == "" {
 		return NeonBranchInfo{}, fmt.Errorf("Neon project and branch name required")
 	}
@@ -233,7 +233,13 @@ func (n *NeonCLIClient) EnsureChaseBranch(ctx context.Context, projectID, branch
 		}
 	}
 	// Discover the actual branch endpoint host without retaining/printing DSN.
-	out, err := n.run(ctx, "connection-string", info.ID, "--project-id", projectID, "--ssl", "verify-full")
+	// The database must be named explicitly: once the branch holds more
+	// than one database the CLI refuses a bare connection-string call.
+	discoverArgs := []string{"connection-string", info.ID, "--project-id", projectID, "--ssl", "verify-full"}
+	if database != "" {
+		discoverArgs = append(discoverArgs, "--database-name", database)
+	}
+	out, err := n.run(ctx, discoverArgs...)
 	if err == nil {
 		for _, line := range strings.Split(out, "\n") {
 			line = strings.TrimSpace(line)
@@ -253,7 +259,7 @@ func (n *NeonCLIClient) EnsureChaseBranch(ctx context.Context, projectID, branch
 }
 
 func (n *NeonCLIClient) ProvisionCLI(ctx context.Context, projectID, branchName, database, migrationRole, runtimeRole string) (NeonProvisionResult, error) {
-	branch, err := n.EnsureChaseBranch(ctx, projectID, branchName)
+	branch, err := n.EnsureChaseBranch(ctx, projectID, branchName, database)
 	if err != nil {
 		return NeonProvisionResult{}, err
 	}

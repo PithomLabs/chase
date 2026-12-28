@@ -31,7 +31,7 @@ func HashOAuthToken(raw string) string {
 }
 
 func SaveOAuthState(ctx context.Context, pool *pgxpool.Pool, st OAuthStateRecord) error {
-	if st.Kind != "oidc" && st.Kind != "gmail" {
+	if st.Kind != "oidc" && st.Kind != "gmail" && st.Kind != "gmail_sender" {
 		return errors.New("store: invalid OAuth state kind")
 	}
 	if st.StateHash == "" || st.BrowserHash == "" {

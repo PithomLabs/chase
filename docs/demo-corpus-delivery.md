@@ -2,6 +2,8 @@
 
 This packet is prepared by the coding agent; **the Owner sends the messages through Gmail's browser interface**. Never use CHASE's approved customer-response send capability to populate the demo mailbox.
 
+**Narrow automation exception (Owner-authorized):** the Owner may alternatively deliver this exact corpus through the CHASE dashboard's demo-corpus card. The Owner connects each controlled sender account there (a Google consent per account, held by the Owner), reviews the recipient, sender identities, and exact manifest, then presses the single send action. Core sends sequentially from the connected sender accounts with real Gmail threading, records one durable attempt per message, reconciles ambiguous outcomes by Message-ID before any retry, and never resends an applied message. This exception covers only this controlled 14-message corpus to the demo receiver mailbox; it does not authorize the customer-response send path for corpus delivery, and customer approval/send behavior is unchanged.
+
 ## Confirmed account binding
 
 | Role | Configuration name | Value |
@@ -17,7 +19,7 @@ Core's deterministic demo-scoped binding trusts only the controlled client sende
 
 ## Message sequence (14 messages, 5 threads)
 
-Send in this order using normal Gmail compose/reply so Gmail creates real message IDs, thread IDs, timestamps, and headers.
+Send in this order using normal Gmail compose/reply, or the dashboard automation exception above, so Gmail creates real message IDs, thread IDs, timestamps, and headers either way.
 
 ### Thread 1 — `Question about invoice INV-001` (relevant; 6 messages)
 
@@ -109,7 +111,9 @@ Send in this order using normal Gmail compose/reply so Gmail creates real messag
 - **Expected agent action:** Prepare an evidence-backed response that explains the verified rate/terms and addresses the hours dispute; if any required evidence is missing/unverifiable, escalate/block rather than inventing a contractual basis.
 - **No expected-answer prompt injection:** The expected answers above are evaluator context only and must never be passed to the agent in its prompt, tool responses, or model context.
 
-## Owner delivery procedure (browser only)
+## Owner delivery procedure
+
+Manual browser path:
 
 1. Review the exact sender accounts, receiver mailbox, recipients, subjects, and bodies in this packet.
 2. In chat, authorize the controlled corpus delivery.
@@ -118,6 +122,13 @@ Send in this order using normal Gmail compose/reply so Gmail creates real messag
 5. Send Threads 2–5 in the same way, preserving the intended subjects and reply order.
 6. Send all 14 messages to the CHASE demo receiver mailbox. Do not send to any real uncontrolled customer.
 7. Tell the coding agent in chat that delivery is complete.
+
+Dashboard automation path (exception above):
+
+1. Open the CHASE dashboard and connect the client, distractor, and AP sender accounts from the demo-corpus card; complete the Google consent for each controlled account in the browser.
+2. Verify the three connected sender identities, the recipient mailbox, and the exact 14-message manifest shown on the card.
+3. Press the single send action and confirm. Delivery progress (`applied/14`) shows on the card; if it stops, press resume rather than starting over — applied messages are never resent. A further full delivery requires the explicit new-delivery action.
+4. Tell the coding agent in chat that delivery is complete.
 
 ## Coding-agent verification after Owner delivery
 

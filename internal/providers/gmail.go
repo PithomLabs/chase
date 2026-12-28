@@ -149,15 +149,35 @@ func (c *GmailSendCapability) Call(ctx any, conn sdk.Connection, req GmailSendRe
 	if err := validateHeaderField("message_id", msgID); err != nil {
 		return GmailSendResponse{}, err
 	}
+	if req.InReplyTo != "" {
+		if err := validateHeaderField("in_reply_to", req.InReplyTo); err != nil {
+			return GmailSendResponse{}, err
+		}
+	}
+	if req.References != "" {
+		if err := validateHeaderField("references", req.References); err != nil {
+			return GmailSendResponse{}, err
+		}
+	}
 	var raw bytes.Buffer
 	raw.WriteString("To: " + addr.Address + "\r\n")
 	raw.WriteString("Subject: " + sanitizeHeader(req.Subject) + "\r\n")
 	raw.WriteString("Message-ID: <" + sanitizeHeader(msgID) + ">\r\n")
+	if req.InReplyTo != "" {
+		raw.WriteString("In-Reply-To: " + sanitizeHeader(req.InReplyTo) + "\r\n")
+	}
+	if req.References != "" {
+		raw.WriteString("References: " + sanitizeHeader(req.References) + "\r\n")
+	}
 	raw.WriteString("Content-Type: text/plain; charset=UTF-8\r\n\r\n")
 	raw.WriteString(req.Body)
-	body, err := json.Marshal(map[string]string{
+	wireBody := map[string]string{
 		"raw": base64.RawURLEncoding.EncodeToString(raw.Bytes()),
-	})
+	}
+	if req.ThreadID != "" {
+		wireBody["threadId"] = req.ThreadID
+	}
+	body, err := json.Marshal(wireBody)
 	if err != nil {
 		return GmailSendResponse{}, err
 	}
