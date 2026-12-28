@@ -239,6 +239,10 @@ func (h *Host) handleRunAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	if strings.TrimSpace(in.InvoiceID) == "" || strings.TrimSpace(in.RequestID) == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("invoice_id and request_id required"))
+		return
+	}
 	out, err := execa.InvokeCommand(r.Context(), h.Exec, h.Bundle.RunRequestOp,
 		sess.Tenant, sess.Principal, in)
 	if err != nil {

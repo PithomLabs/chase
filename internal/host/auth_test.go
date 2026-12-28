@@ -307,7 +307,7 @@ func TestCSRFOriginAndLogoutPOST(t *testing.T) {
 	}
 	csrf := csrfForToken(t, gw, sess)
 	post := func(path, csrfHeader, origin string) int {
-		req, _ := http.NewRequest(http.MethodPost, gw.core.URL+path, strings.NewReader(`{"invoice_id":"`+DemoInvoiceID+`"}`))
+		req, _ := http.NewRequest(http.MethodPost, gw.core.URL+path, strings.NewReader(`{"invoice_id":"`+DemoInvoiceID+`","request_id":"req-auth-csrf"}`))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Cookie", webauth.CookieName+"="+sess)
 		if csrfHeader != "" {
@@ -369,7 +369,7 @@ func TestCSRFOriginAndLogoutPOST(t *testing.T) {
 func TestCSRFOriginBehindTLSProxy(t *testing.T) {
 	post := func(t *testing.T, gw *goldenWorld, sess, csrf, origin string, headers map[string]string) int {
 		t.Helper()
-		req, _ := http.NewRequest(http.MethodPost, gw.core.URL+"/api/run-agent", strings.NewReader(`{"invoice_id":"`+DemoInvoiceID+`"}`))
+		req, _ := http.NewRequest(http.MethodPost, gw.core.URL+"/api/run-agent", strings.NewReader(`{"invoice_id":"`+DemoInvoiceID+`","request_id":"req-auth-proxy"}`))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Cookie", webauth.CookieName+"="+sess)
 		req.Header.Set("X-Chase-CSRF", csrf)

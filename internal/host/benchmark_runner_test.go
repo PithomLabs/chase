@@ -37,7 +37,7 @@ func runBenchmarkPipeline(t *testing.T, gw *goldenWorld, sess, invoiceID string)
 	t.Helper()
 	ctx := context.Background()
 	var runOut app.RunRequestOutput
-	status := gw.corePost(t, "/api/run-agent", sess, app.RunRequestInput{InvoiceID: invoiceID}, &runOut)
+	status := gw.corePost(t, "/api/run-agent", sess, app.RunRequestInput{InvoiceID: invoiceID, RequestID: "req-benchmark-pipeline"}, &runOut)
 	if status != http.StatusOK || runOut.RunID == "" {
 		t.Fatalf("POST /api/run-agent = %d %+v", status, runOut)
 	}

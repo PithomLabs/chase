@@ -46,6 +46,7 @@ type ProposalInput struct {
 
 type RunRequestInput struct {
 	InvoiceID string `json:"invoice_id"`
+	RequestID string `json:"request_id"`
 }
 
 type RunRequestOutput struct {

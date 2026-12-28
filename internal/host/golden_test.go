@@ -400,7 +400,7 @@ func TestGoldenPathRole2AAgentApprovalGmailSend(t *testing.T) {
 	}
 
 	var runOut app.RunRequestOutput
-	status := gw.corePost(t, "/api/run-agent", sess, app.RunRequestInput{InvoiceID: DemoInvoiceID}, &runOut)
+	status := gw.corePost(t, "/api/run-agent", sess, app.RunRequestInput{InvoiceID: DemoInvoiceID, RequestID: "req-golden-path"}, &runOut)
 	if status != http.StatusOK || runOut.RunID == "" || runOut.Status != domain.RunQueued {
 		t.Fatalf("POST /api/run-agent = %d %+v", status, runOut)
 	}

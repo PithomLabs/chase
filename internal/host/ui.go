@@ -28,11 +28,13 @@ func (h *Host) handleUI(w http.ResponseWriter, r *http.Request) {
 func (h *Host) handleCSS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	w.Header().Set("Content-Security-Policy", uiCSP)
+	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(uiCSS)
 }
 
 func (h *Host) handleJS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	w.Header().Set("Content-Security-Policy", uiCSP)
+	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(uiJS)
 }

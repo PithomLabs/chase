@@ -21,6 +21,22 @@ async function main() {
       console.log('BROWSER_DRYRUN_BLOCKED: PASS');
       return;
     }
+    if (mode === 'retry') {
+      const reqIds = [];
+      page.on('request', r => {
+        if (r.url().includes('/api/run-agent')) {
+          try { reqIds.push(r.postDataJSON().request_id); } catch (e) { reqIds.push(''); }
+        }
+      });
+      await page.getByText('Needs attention').waitFor({ timeout: 10000 });
+      await page.getByText('Box document unverifiable').waitFor({ timeout: 10000 });
+      await page.getByRole('button', { name: 'Start review' }).click();
+      await page.getByText('Needs your approval').waitFor({ timeout: 30000 });
+      if (!reqIds.length || !reqIds[0]) throw new Error('run-agent request missing request_id');
+      console.log('RETRY_REQUEST_ID=' + reqIds[0]);
+      console.log('BROWSER_DRYRUN_RETRY: PASS');
+      return;
+    }
     await page.getByText('Gmail: disconnected').waitFor({ timeout: 10000 }).catch(() => {});
     await page.locator('#connect-gmail').click();
     await page.getByText('Gmail: connected').waitFor({ timeout: 15000 });

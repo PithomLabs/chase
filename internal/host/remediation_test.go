@@ -61,7 +61,7 @@ func (gw *goldenWorld) driveRole2AToApproval(t *testing.T) (string, domain.Appro
 		t.Fatal(err)
 	}
 	var runOut app.RunRequestOutput
-	if code := gw.corePost(t, "/api/run-agent", sess, app.RunRequestInput{InvoiceID: DemoInvoiceID}, &runOut); code != 200 {
+	if code := gw.corePost(t, "/api/run-agent", sess, app.RunRequestInput{InvoiceID: DemoInvoiceID, RequestID: "req-rem-first"}, &runOut); code != 200 {
 		t.Fatalf("run-agent HTTP %d", code)
 	}
 	pollToken, err := gw.keys.agentSigner.Sign(DemoTenantID, time.Now().UTC())
@@ -117,7 +117,7 @@ func TestOwnerAPIRoutesRequireMembershipAndGrants(t *testing.T) {
 	if code, _ := gw.coreGet(t, "/api/dashboard", outsiderSess); code != http.StatusForbidden {
 		t.Fatalf("outsider dashboard status = %d, want 403", code)
 	}
-	if code := gw.corePost(t, "/api/run-agent", outsiderSess, app.RunRequestInput{InvoiceID: DemoInvoiceID}, nil); code != http.StatusForbidden {
+	if code := gw.corePost(t, "/api/run-agent", outsiderSess, app.RunRequestInput{InvoiceID: DemoInvoiceID, RequestID: "req-rem-outsider"}, nil); code != http.StatusForbidden {
 		t.Fatalf("outsider run-agent status = %d, want 403", code)
 	}
 	if code, _ := gw.coreGet(t, "/api/dashboard", ownerSess); code != http.StatusOK {
@@ -262,7 +262,7 @@ func TestAgentContextRequiresConnectedGmail(t *testing.T) {
 		t.Fatal(err)
 	}
 	var runOut app.RunRequestOutput
-	if code := gw.corePost(t, "/api/run-agent", sess, app.RunRequestInput{InvoiceID: DemoInvoiceID}, &runOut); code != 200 {
+	if code := gw.corePost(t, "/api/run-agent", sess, app.RunRequestInput{InvoiceID: DemoInvoiceID, RequestID: "req-rem-context"}, &runOut); code != 200 {
 		t.Fatalf("run-agent HTTP %d", code)
 	}
 	pollToken, _ := gw.keys.agentSigner.Sign(DemoTenantID, time.Now().UTC())

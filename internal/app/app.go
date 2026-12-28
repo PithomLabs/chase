@@ -95,16 +95,33 @@ func Build(svc *Service) (*Bundle, error) {
 	// --- Commands ---
 	runSpec := sdk.Spec[RunRequestInput]{
 		Permission: PermRunRequest,
-		LogicalKey: func(in RunRequestInput) string { return "run:" + in.InvoiceID },
+		LogicalKey: func(in RunRequestInput) string {
+			return "run:" + strings.TrimSpace(in.InvoiceID) + ":" + strings.TrimSpace(in.RequestID)
+		},
+		KeyedBy: func(in RunRequestInput) sdk.Aggregate {
+			return sdk.Aggregate{Type: "invoice", ID: strings.TrimSpace(in.InvoiceID)}
+		},
+	}
+	validateRunRequest := func(in RunRequestInput) error {
+		if strings.TrimSpace(in.InvoiceID) == "" || strings.TrimSpace(in.RequestID) == "" {
+			return fmt.Errorf("invoice_id and request_id required")
+		}
+		return nil
 	}
 	b.RunRequestOp = execa.CommandOp[RunRequestInput, RunRequestOutput]{
 		Ref: sdk.Command[RunRequestInput, RunRequestOutput](b.App, OpRunRequest, runSpec,
 			func(ctx sdk.Writer, in RunRequestInput) (RunRequestOutput, error) {
+				if err := validateRunRequest(in); err != nil {
+					return RunRequestOutput{}, err
+				}
 				db := store.FromSDKWrite(ctx.DB())
 				return svc.RequestRun(ctx.Context(), db, db, ctx.Identity().Tenant, in.InvoiceID)
 			}),
 		Spec: runSpec,
 		Handler: func(ctx sdk.Writer, in RunRequestInput) (RunRequestOutput, error) {
+			if err := validateRunRequest(in); err != nil {
+				return RunRequestOutput{}, err
+			}
 			db := store.FromSDKWrite(ctx.DB())
 			return svc.RequestRun(ctx.Context(), db, db, ctx.Identity().Tenant, in.InvoiceID)
 		},

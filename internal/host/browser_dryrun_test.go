@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/pithomlabs/chase/internal/agent"
+	"github.com/pithomlabs/chase/internal/app"
 	"github.com/pithomlabs/chase/internal/domain"
 	"github.com/pithomlabs/chase/internal/providers"
 	"github.com/pithomlabs/chase/internal/security"
@@ -71,7 +72,7 @@ func configureLocalBrowserOAuth(t *testing.T, gw *goldenWorld) {
 	}}
 }
 
-func runBrowserDryRunScript(t *testing.T, coreURL, mode string) {
+func runBrowserDryRunScript(t *testing.T, coreURL, mode string) string {
 	t.Helper()
 	node := nodePlaywrightPath()
 	if node == "" {
@@ -99,6 +100,7 @@ func runBrowserDryRunScript(t *testing.T, coreURL, mode string) {
 	if !strings.Contains(string(out), "BROWSER_DRYRUN_"+strings.ToUpper(mode)+": PASS") {
 		t.Fatalf("browser dry run (%s) did not report PASS:\n%s", mode, out)
 	}
+	return string(out)
 }
 
 func TestBrowserDryRunRealCoreFullLocalFlow(t *testing.T) {
@@ -160,6 +162,79 @@ func TestBrowserDryRunRealCoreFullLocalFlow(t *testing.T) {
 	}
 	if state.UIState != "completed" || state.Action == nil || state.Action.Status != domain.ActionApplied {
 		t.Fatalf("browser dry run final state = %+v", state)
+	}
+}
+
+// TestBrowserDryRunRealCoreRetryAfterFailedRun proves the blocked-state
+// Start review button creates a NEW run (fresh request_id, new logical
+// key) instead of returning the first run's cached command result.
+func TestBrowserDryRunRealCoreRetryAfterFailedRun(t *testing.T) {
+	gw := newGoldenWorld(t)
+	configureLocalBrowserOAuth(t, gw)
+	h := gw.host
+	ctx := context.Background()
+	if err := store.InTenantTx(ctx, h.Pool, DemoTenantID, func(db store.DB) error {
+		return store.UpsertGmailConnection(ctx, db, DemoTenantID, h.Cfg.OwnerEmail, "ct", "v1", "connected")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := h.CreateSession(ctx, DemoTenantID, h.Cfg.OwnerEmail, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var first app.RunRequestOutput
+	if status := gw.corePost(t, "/api/run-agent", sess, app.RunRequestInput{InvoiceID: DemoInvoiceID, RequestID: "req-dryrun-first"}, &first); status != http.StatusOK || first.RunID == "" {
+		t.Fatalf("first run-agent status=%d out=%+v", status, first)
+	}
+	if err := store.InTenantTx(ctx, h.Pool, DemoTenantID, func(db store.DB) error {
+		_, ferr := store.FailRun(ctx, db, DemoTenantID, first.RunID, domain.BlockedBoxUnverifiable)
+		return ferr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ag, err := agent.New(agent.Config{CoreURL: gw.core.URL, TokenSource: func(context.Context) (string, error) {
+		return gw.keys.agentSigner.Sign(DemoTenantID, time.Now().UTC())
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentCtx, cancelAgent := context.WithCancel(ctx)
+	defer cancelAgent()
+	go func() { _ = ag.Run(agentCtx) }()
+
+	base := strings.Replace(gw.core.URL, "127.0.0.1", "localhost", 1)
+	out := runBrowserDryRunScript(t, base, "retry")
+
+	var capturedID string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "RETRY_REQUEST_ID=") {
+			capturedID = strings.TrimSpace(strings.TrimPrefix(line, "RETRY_REQUEST_ID="))
+		}
+	}
+	if capturedID == "" {
+		t.Fatalf("browser retry did not report request_id:\n%s", out)
+	}
+	if n := countAgentRuns(t, gw); n != 2 {
+		t.Fatalf("runs after browser retry = %d, want 2", n)
+	}
+	var keyed int
+	wantKey := "run:" + DemoInvoiceID + ":" + capturedID
+	if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM miniapp_command_results WHERE tenant_id = $1 AND logical_key = $2`, DemoTenantID, wantKey).Scan(&keyed); err != nil {
+		t.Fatal(err)
+	}
+	if keyed != 1 {
+		t.Fatalf("command results for key %q = %d, want 1", wantKey, keyed)
+	}
+	var state domain.DashboardState
+	if err := store.InTenantReadTx(ctx, h.Pool, DemoTenantID, func(db store.DB) error {
+		var derr error
+		state, derr = h.Service.Dashboard(ctx, db, DemoTenantID, DemoInvoiceID)
+		return derr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if state.UIState != "needs_approval" {
+		t.Fatalf("dashboard after retry = %q, want needs_approval (state=%+v)", state.UIState, state)
 	}
 }
 

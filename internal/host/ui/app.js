@@ -164,7 +164,7 @@ function render(d) {
     root.appendChild(el('p', 'muted', 'Start CHASE to review the dispute and prepare an evidence-backed response for your approval.'));
     const actions = el('div', 'actions');
     const btn = el('button', 'primary', 'Start review');
-    btn.onclick = async () => { btn.disabled = true; try { await post('/api/run-agent', {invoice_id: d.invoice.id}); await refresh(); } catch (e) { showError(e); btn.disabled = false; } };
+    btn.onclick = async () => { btn.disabled = true; try { await post('/api/run-agent', {invoice_id: d.invoice.id, request_id: newRequestID()}); await refresh(); } catch (e) { showError(e); btn.disabled = false; } };
     actions.appendChild(btn);
     root.appendChild(actions);
     return;
@@ -264,14 +264,14 @@ function render(d) {
   if (reason !== 'paused' && reason !== 'gmail_outcome_unknown') {
     const actions = el('div', 'actions');
     const btn = el('button', 'primary', 'Start review');
-    btn.onclick = async () => { btn.disabled = true; try { await post('/api/run-agent', {invoice_id: d.invoice.id}); await refresh(); } catch (e) { showError(e); btn.disabled = false; } };
+    btn.onclick = async () => { btn.disabled = true; try { await post('/api/run-agent', {invoice_id: d.invoice.id, request_id: newRequestID()}); await refresh(); } catch (e) { showError(e); btn.disabled = false; } };
     actions.appendChild(btn);
     root.appendChild(actions);
   }
   if (d.events && d.events.length) root.appendChild(eventsCard(d));
   return;
 }
-function showError(e) { root.appendChild(el('div', 'error', e && e.message ? e.message : String(e))); }
+function showError(e) { root.prepend(el('div', 'error', e && e.message ? e.message : String(e))); }
 async function refresh() {
   try {
     const res = await fetch('/api/dashboard');

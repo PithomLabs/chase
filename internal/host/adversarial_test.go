@@ -54,7 +54,7 @@ func TestRole2ALongPollReconnectAndRedelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	var runOut app.RunRequestOutput
-	if code := gw.corePost(t, "/api/run-agent", sess, app.RunRequestInput{InvoiceID: DemoInvoiceID}, &runOut); code != 200 {
+	if code := gw.corePost(t, "/api/run-agent", sess, app.RunRequestInput{InvoiceID: DemoInvoiceID, RequestID: "req-adv-queue"}, &runOut); code != 200 {
 		t.Fatalf("run-agent HTTP %d", code)
 	}
 	assign, err := ag.Poll(ctx)
@@ -342,7 +342,7 @@ func TestPaymentClaimAndMissingEvidenceFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	var runOut app.RunRequestOutput
-	if code := gw.corePost(t, "/api/run-agent", sess, app.RunRequestInput{InvoiceID: DemoInvoiceID}, &runOut); code != 200 {
+	if code := gw.corePost(t, "/api/run-agent", sess, app.RunRequestInput{InvoiceID: DemoInvoiceID, RequestID: "req-adv-second"}, &runOut); code != 200 {
 		t.Fatalf("run-agent HTTP %d", code)
 	}
 	pollToken := signPollToken(t, gw, DemoTenantID, time.Now().UTC())
