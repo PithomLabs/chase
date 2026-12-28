@@ -72,6 +72,7 @@ const (
 	BlockedEvidenceCheckUnavailable      = "evidence_check_unavailable"
 	BlockedClientCorrespondenceUnmatched = "client_correspondence_unmatched"
 	BlockedAgentEmptyDraft               = "agent_empty_draft"
+	BlockedAgentInferenceFailed          = "agent_inference_failed"
 )
 
 // BlockedMessage returns the required user-facing message for a blocked reason.
@@ -103,6 +104,8 @@ func BlockedMessage(reason string) string {
 		return "No correspondence from the authorized client sender — owner review required."
 	case BlockedAgentEmptyDraft:
 		return "Generated response was empty — start a new review."
+	case BlockedAgentInferenceFailed:
+		return "Generated response could not be prepared — owner review required."
 	default:
 		return "Blocked — Owner review required."
 	}

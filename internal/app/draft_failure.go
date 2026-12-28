@@ -1,0 +1,52 @@
+package app
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/pithomlabs/chase/internal/domain"
+	"github.com/pithomlabs/chase/internal/providers"
+)
+
+// DraftFailureClass is the typed classification of an inference draft
+// failure: the safe worker/provider code, whether the failure is
+// permanent (terminal for the run), and the blocked code Core records
+// for permanent failures. Transient failures carry no blocked code.
+type DraftFailureClass struct {
+	Code        string
+	Permanent   bool
+	BlockedCode string
+}
+
+// ClassifyDraftErr classifies an Inference.Draft error by its typed
+// worker/provider code, never by outer HTTP status alone. Permanent
+// classes (empty draft, invalid response, upstream 4xx rejections)
+// terminate the run; timeouts, transport errors, 429/5xx, and replay
+// unavailability stay transient and reclaimable.
+func ClassifyDraftErr(err error) DraftFailureClass {
+	var ce *providers.ProviderCallError
+	if errors.As(err, &ce) {
+		switch ce.Code {
+		case "inference_empty_response":
+			return DraftFailureClass{Code: ce.Code, Permanent: true, BlockedCode: domain.BlockedAgentEmptyDraft}
+		case "inference_invalid_response":
+			return DraftFailureClass{Code: ce.Code, Permanent: true, BlockedCode: domain.BlockedAgentInferenceFailed}
+		case "upstream_http_4xx":
+			return DraftFailureClass{Code: ce.Code, Permanent: true, BlockedCode: domain.BlockedAgentInferenceFailed}
+		default:
+			return DraftFailureClass{Code: ce.Code, Permanent: false}
+		}
+	}
+	var he *providers.ProviderHTTPError
+	if errors.As(err, &he) {
+		code := fmt.Sprintf("http_%d", he.Status)
+		permanent := he.Status == http.StatusUnprocessableEntity || he.Status == http.StatusBadRequest
+		class := DraftFailureClass{Code: code, Permanent: permanent}
+		if permanent {
+			class.BlockedCode = domain.BlockedAgentInferenceFailed
+		}
+		return class
+	}
+	return DraftFailureClass{Code: "transport_error", Permanent: false}
+}

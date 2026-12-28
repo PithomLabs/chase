@@ -697,7 +697,9 @@ func (h *Host) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, fmt.Errorf("verified evidence_ids required before drafting"))
 		return
 	}
-	var out providers.InferenceResponse
+	var promptText string
+	var passages []string
+	var invoiceNumber string
 	err = store.InTenantReadTx(r.Context(), h.Pool, claims.Tenant, func(db store.DB) error {
 		run, err := store.GetRun(r.Context(), db, claims.Tenant, claims.RunID)
 		if err != nil {
@@ -733,28 +735,37 @@ func (h *Host) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(&prompt, "- [%s] %s | %s | %s\n", m.ID, m.From, m.Subject, truncateForPrompt(m.Snippet, 400))
 		}
 		prompt.WriteString("Verified evidence passages:\n")
-		passages := make([]string, 0, len(refs))
+		passages = make([]string, 0, len(refs))
 		for _, ev := range refs {
 			passages = append(passages, ev.Passage)
 			fmt.Fprintf(&prompt, "- Box %s@%s page %d: %s\n", ev.BoxFileID, ev.BoxVersionID, ev.Page, truncateForPrompt(ev.Passage, 1200))
 		}
-		out, err = h.Service.Inference.Draft(r.Context(), providers.InferenceRequest{
-			TenantID: claims.Tenant, Purpose: "evidence_backed_dispute_reply",
-			Prompt: prompt.String(), Evidence: passages, InvoiceRef: inv.Number,
-		})
-		if err != nil {
-			var ce *providers.ProviderCallError
-			if errors.As(err, &ce) && ce.Code == "inference_empty_response" {
-				return app.ErrAgentEmptyDraft
-			}
-			return err
-		}
-		if strings.TrimSpace(out.Subject) == "" || strings.TrimSpace(out.Body) == "" {
-			return app.ErrAgentEmptyDraft
-		}
-		return providers.ValidateInferenceResponse(out)
+		promptText = prompt.String()
+		invoiceNumber = inv.Number
+		return nil
 	})
 	if err != nil {
+		writeErr(w, statusForError(err), err)
+		return
+	}
+	// Inference executes outside any database transaction: the read
+	// transaction above has committed, so no pooled connection is held
+	// across the external call (mirrors the evidence-search split).
+	out, err := h.Service.Inference.Draft(r.Context(), providers.InferenceRequest{
+		TenantID: claims.Tenant, Purpose: "evidence_backed_dispute_reply",
+		Prompt: promptText, Evidence: passages, InvoiceRef: invoiceNumber,
+	})
+	if err == nil && (strings.TrimSpace(out.Subject) == "" || strings.TrimSpace(out.Body) == "") {
+		err = app.ErrAgentEmptyDraft
+	}
+	if err == nil {
+		err = providers.ValidateInferenceResponse(out)
+	}
+	if err != nil {
+		if !errors.Is(err, app.ErrAgentEmptyDraft) &&
+			app.ClassifyDraftErr(err).BlockedCode == domain.BlockedAgentEmptyDraft {
+			err = app.ErrAgentEmptyDraft
+		}
 		if errors.Is(err, app.ErrAgentEmptyDraft) {
 			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedAgentEmptyDraft, "")
 		}
