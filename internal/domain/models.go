@@ -24,11 +24,12 @@ const (
 	RunFailed    = "failed"
 
 	// Actual step events exposed to the UI.
-	StepGmailRetrieving   = "gmail.retrieving"
-	StepEvidenceSearching = "evidence.searching"
-	StepEvidenceVerifying = "evidence.verifying"
-	StepProposalDrafting  = "proposal.drafting"
-	StepGmailSend         = "gmail.send"
+	StepGmailRetrieving         = "gmail.retrieving"
+	StepCorrespondencePreflight = "correspondence.preflight"
+	StepEvidenceSearching       = "evidence.searching"
+	StepEvidenceVerifying       = "evidence.verifying"
+	StepProposalDrafting        = "proposal.drafting"
+	StepGmailSend               = "gmail.send"
 
 	// Proposal/approval/action states.
 	ProposalPending   = "pending"
@@ -58,17 +59,19 @@ const (
 
 // Blocked reasons (the UI's six explicit reasons).
 const (
-	BlockedGmailExpired             = "gmail_expired"
-	BlockedBoxUnverifiable          = "box_unverifiable"
-	BlockedPineconeNoCandidate      = "pinecone_no_candidate"
-	BlockedGoverningSOWAmbiguous    = "governing_sow_ambiguous"
-	BlockedGoverningEvidenceMissing = "governing_evidence_missing"
-	BlockedApprovalPayloadChanged   = "approval_payload_changed"
-	BlockedGmailOutcomeUnknown      = "gmail_outcome_unknown"
-	BlockedGmailNoCorrespondence    = "gmail_no_correspondence"
-	BlockedGmailDecisionPending     = "gmail_decision_pending"
-	BlockedGmailNotApplied          = "gmail_not_applied"
-	BlockedEvidenceCheckUnavailable = "evidence_check_unavailable"
+	BlockedGmailExpired                  = "gmail_expired"
+	BlockedBoxUnverifiable               = "box_unverifiable"
+	BlockedPineconeNoCandidate           = "pinecone_no_candidate"
+	BlockedGoverningSOWAmbiguous         = "governing_sow_ambiguous"
+	BlockedGoverningEvidenceMissing      = "governing_evidence_missing"
+	BlockedApprovalPayloadChanged        = "approval_payload_changed"
+	BlockedGmailOutcomeUnknown           = "gmail_outcome_unknown"
+	BlockedGmailNoCorrespondence         = "gmail_no_correspondence"
+	BlockedGmailDecisionPending          = "gmail_decision_pending"
+	BlockedGmailNotApplied               = "gmail_not_applied"
+	BlockedEvidenceCheckUnavailable      = "evidence_check_unavailable"
+	BlockedClientCorrespondenceUnmatched = "client_correspondence_unmatched"
+	BlockedAgentEmptyDraft               = "agent_empty_draft"
 )
 
 // BlockedMessage returns the required user-facing message for a blocked reason.
@@ -96,6 +99,10 @@ func BlockedMessage(reason string) string {
 		return "Gmail did not accept the message — nothing was sent. Start a new review to prepare a fresh approval."
 	case BlockedEvidenceCheckUnavailable:
 		return "Supporting document check could not complete — try again."
+	case BlockedClientCorrespondenceUnmatched:
+		return "No correspondence from the authorized client sender — owner review required."
+	case BlockedAgentEmptyDraft:
+		return "Generated response was empty — start a new review."
 	default:
 		return "Blocked — Owner review required."
 	}

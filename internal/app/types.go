@@ -170,6 +170,10 @@ type AgentContextOutput struct {
 	Invoice  domain.Invoice           `json:"invoice"`
 	Client   domain.Client            `json:"client"`
 	Messages []providers.GmailMessage `json:"messages"`
+	// DisputeFacts are Core-derived from correspondence sent by the
+	// verified client-role sender. The agent must submit these verbatim;
+	// Core recomputes and replaces them at proposal submission.
+	DisputeFacts []domain.DisputeFact `json:"dispute_facts"`
 }
 
 type EvidenceSearchInput struct {

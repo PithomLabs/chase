@@ -305,6 +305,21 @@ func (s *Service) AgentContext(ctx context.Context, db store.DB, tenantID, runID
 	if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepGmailRetrieving, "completed", fmt.Sprintf("%d messages", len(out.Messages))); err != nil {
 		return out, err
 	}
+	if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepCorrespondencePreflight, "running", "checking authorized client correspondence"); err != nil {
+		return out, err
+	}
+	authorized, ok := authorizedClientSender(ctx, db, tenantID)
+	if !ok {
+		return out, ErrClientCorrespondenceUnmatched
+	}
+	eligible := eligibleClientMessages(out.Messages, authorized)
+	out.DisputeFacts = deriveDisputeFacts(eligible)
+	if len(out.DisputeFacts) == 0 {
+		return out, ErrClientCorrespondenceUnmatched
+	}
+	if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepCorrespondencePreflight, "completed", fmt.Sprintf("%d eligible messages", len(eligible))); err != nil {
+		return out, err
+	}
 	return out, nil
 }
 
@@ -776,6 +791,14 @@ func (s *Service) SubmitProposal(ctx context.Context, q store.Queryer, e store.E
 	for _, id := range ids {
 		p.EvidenceRefs = append(p.EvidenceRefs, byID[id])
 	}
+	// Facts are Core-derived: recompute from the verified client sender
+	// and replace whatever the agent submitted, so fact text, order,
+	// limit, and duplicates are authoritative by construction.
+	facts, err := s.correspondenceFactsForCase(ctx, q, tenantID, inv.ClientID, inv.ID)
+	if err != nil {
+		return zero, err
+	}
+	p.DisputeFacts = facts
 	if err := domain.ValidateProposal(p, tenantID, inv, docMap); err != nil {
 		return zero, err
 	}

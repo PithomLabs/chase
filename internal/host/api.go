@@ -542,6 +542,8 @@ func (h *Host) handleAgentContext(w http.ResponseWriter, r *http.Request) {
 			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepGmailRetrieving, domain.BlockedGmailExpired, "")
 		case errors.Is(err, app.ErrGmailNoCorrespondence):
 			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepGmailRetrieving, domain.BlockedGmailNoCorrespondence, "")
+		case errors.Is(err, app.ErrClientCorrespondenceUnmatched):
+			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepCorrespondencePreflight, domain.BlockedClientCorrespondenceUnmatched, "")
 		}
 		writeErr(w, statusForError(err), err)
 		return
@@ -733,6 +735,8 @@ func (h *Host) handleAgentProposal(w http.ResponseWriter, r *http.Request) {
 				detail = domain.BlockedMessage(domain.BlockedEvidenceCheckUnavailable) + " [" + summary + "]"
 			}
 			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedEvidenceCheckUnavailable, detail)
+		case errors.Is(err, app.ErrClientCorrespondenceUnmatched):
+			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedClientCorrespondenceUnmatched, "")
 		case errors.Is(err, domain.ErrUnverifiedEvidence), errors.Is(err, app.ErrEvidenceUnverifiable):
 			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedBoxUnverifiable, "")
 		}
@@ -942,6 +946,8 @@ func statusForError(err error) int {
 		return http.StatusConflict
 	case errors.Is(err, app.ErrEvidenceCheckUnavailable):
 		return http.StatusBadGateway
+	case errors.Is(err, app.ErrClientCorrespondenceUnmatched):
+		return http.StatusUnprocessableEntity
 	case errors.Is(err, domain.ErrInvalidProposal), errors.Is(err, domain.ErrInvalidApprovalPayload),
 		errors.Is(err, domain.ErrEscalationReasonRequired), errors.Is(err, domain.ErrUnverifiedEvidence),
 		errors.Is(err, app.ErrEvidenceUnverifiable), errors.Is(err, domain.ErrCrossTenant):

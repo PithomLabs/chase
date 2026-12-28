@@ -72,6 +72,16 @@ ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, contact_email = EXCLUDED.co
 			c.ClientID, tenant, c.ClientName, c.ClientContact); err != nil {
 			return fmt.Errorf("seed client: %w", err)
 		}
+		clientSender := c.ClientContact
+		for _, m := range scenario.Messages {
+			if m.SenderRole == "client" && m.From != "" {
+				clientSender = m.From
+				break
+			}
+		}
+		if err := store.UpsertGmailConnectionByRole(ctx, db, tenant, store.GmailRoleClient, owner, clientSender, "sub-client-fixture", "ct-client-fixture", "v1"); err != nil {
+			return fmt.Errorf("seed client sender connection: %w", err)
+		}
 		if _, err := db.Exec(ctx, `
 INSERT INTO chase_invoices
 (id, tenant_id, client_id, number, amount_minor, currency, due_date, payment_state, collection_state, revision)

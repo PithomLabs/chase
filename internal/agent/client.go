@@ -184,25 +184,26 @@ func deriveQuery(c app.AgentContextOutput) string {
 	return strings.Join(parts, " ")
 }
 
+// Permanent proposal-assembly failures. ExecuteRun reports these to
+// Core as terminal (Commit B); they must never silently re-poll.
+var (
+	errNoClientFacts = fmt.Errorf("agent: no client dispute correspondence found")
+	errEmptyDraft    = fmt.Errorf("agent: inference returned empty draft")
+)
+
 func buildProposal(c app.AgentContextOutput, evidenceRefs []domain.EvidenceRef, draft providers.InferenceResponse, runID string) (domain.AgentProposal, error) {
 	if strings.TrimSpace(draft.Subject) == "" || strings.TrimSpace(draft.Body) == "" {
-		return domain.AgentProposal{}, fmt.Errorf("inference returned empty draft")
+		return domain.AgentProposal{}, errEmptyDraft
 	}
-	var facts []domain.DisputeFact
-	for _, m := range c.Messages {
-		if strings.EqualFold(m.From, c.Client.ContactEmail) {
-			facts = append(facts, domain.DisputeFact{
-				Fact:          strings.TrimSpace(m.Subject + ": " + m.Snippet),
-				SourceMessage: m.ID,
-				SourceThread:  m.ThreadID,
-			})
-		}
-		if len(facts) >= 4 {
-			break
-		}
+	// Facts are Core-derived from verified client correspondence in the
+	// context response; the agent submits them verbatim (Core recomputes
+	// and replaces them at submission regardless).
+	facts := c.DisputeFacts
+	if len(facts) > 4 {
+		facts = facts[:4]
 	}
 	if len(facts) == 0 {
-		return domain.AgentProposal{}, fmt.Errorf("no client dispute correspondence found")
+		return domain.AgentProposal{}, errNoClientFacts
 	}
 	return domain.AgentProposal{
 		RunRef:       runID,
