@@ -265,6 +265,16 @@ func (f *FlyClient) RegisterSpriteService(ctx context.Context, sprite, serviceNa
 	if err != nil {
 		return fmt.Errorf("Sprite service registration failed for %s/%s", sprite, serviceName)
 	}
+	// Registration alone does not restart a running service; without this
+	// the sprite keeps executing the previously deployed binary.
+	rargs := []string{"sprites", "services", "restart"}
+	if f.Org != "" {
+		rargs = append(rargs, "--org", f.Org)
+	}
+	rargs = append(rargs, sprite, serviceName)
+	if _, _, err := f.Run.Run(ctx, f.Bin, rargs, "", f.Extra); err != nil {
+		return fmt.Errorf("Sprite service restart failed for %s/%s", sprite, serviceName)
+	}
 	return nil
 }
 

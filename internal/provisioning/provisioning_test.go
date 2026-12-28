@@ -68,7 +68,7 @@ func TestFlyProvisioningKeepsSecretsOutOfArgsAndUsesStdin(t *testing.T) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.calls) != 9 {
+	if len(r.calls) != 10 {
 		t.Fatalf("calls = %d", len(r.calls))
 	}
 	for _, c := range r.calls {
@@ -93,18 +93,21 @@ func TestFlyProvisioningKeepsSecretsOutOfArgsAndUsesStdin(t *testing.T) {
 	if r.calls[4].args != "sprites services register --org chase-org --port 8091 --cmd exec /usr/local/bin/chase chase-provider-worker http" {
 		t.Fatalf("sprite service register args = %q", r.calls[4].args)
 	}
-	if r.calls[5].args != "sprites exec --org chase-org -s chase-agent --no-port-forward --file /tmp/chase-agent:/home/sprite/chase -- sudo chmod 0755 /home/sprite/chase" {
-		t.Fatalf("upload args = %q", r.calls[5].args)
+	if r.calls[5].args != "sprites services restart --org chase-org chase-provider-worker http" {
+		t.Fatalf("sprite service restart args = %q", r.calls[5].args)
 	}
-	if r.calls[6].args != "sprites url --org chase-org chase-provider-worker --json" {
-		t.Fatalf("url args = %q", r.calls[6].args)
+	if r.calls[6].args != "sprites exec --org chase-org -s chase-agent --no-port-forward --file /tmp/chase-agent:/home/sprite/chase -- sudo chmod 0755 /home/sprite/chase" {
+		t.Fatalf("upload args = %q", r.calls[6].args)
 	}
-	if r.calls[7].args != "sprites config update --org chase-org --url-auth public chase-provider-worker" {
-		t.Fatalf("config update args = %q", r.calls[7].args)
+	if r.calls[7].args != "sprites url --org chase-org chase-provider-worker --json" {
+		t.Fatalf("url args = %q", r.calls[7].args)
 	}
-	if !strings.HasPrefix(r.calls[8].args, "sprites exec --org chase-org -s chase-provider-worker --no-port-forward --stdin -- curl ") ||
-		!strings.Contains(r.calls[8].args, "--data-binary @-") || r.calls[8].stdin != `{"documents":[]}` {
-		t.Fatalf("sprite curl call = %+v", r.calls[8])
+	if r.calls[8].args != "sprites config update --org chase-org --url-auth public chase-provider-worker" {
+		t.Fatalf("config update args = %q", r.calls[8].args)
+	}
+	if !strings.HasPrefix(r.calls[9].args, "sprites exec --org chase-org -s chase-provider-worker --no-port-forward --stdin -- curl ") ||
+		!strings.Contains(r.calls[9].args, "--data-binary @-") || r.calls[9].stdin != `{"documents":[]}` {
+		t.Fatalf("sprite curl call = %+v", r.calls[9])
 	}
 }
 
