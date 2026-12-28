@@ -181,6 +181,10 @@ func TestGmailOAuthOwnerBindingAndDisconnect(t *testing.T) {
 	}
 
 	// Wrong mailbox identity must be rejected and write nothing.
+	// (SeedDemo pre-registers the client-role connection; the attempt
+	// must not change the row set.)
+	var baseline int
+	_ = h.Pool.QueryRow(ctx, `SELECT count(*) FROM chase_gmail_connections WHERE tenant_id=$1`, DemoTenantID).Scan(&baseline)
 	h.OIDC = fakeOIDCVerifier{verify: func(context.Context, string, string) (security.OIDCIdentity, error) {
 		return security.OIDCIdentity{Subject: "other-sub", Email: "other@example.test", EmailVerified: true}, nil
 	}}
@@ -190,8 +194,8 @@ func TestGmailOAuthOwnerBindingAndDisconnect(t *testing.T) {
 	}
 	var cnt int
 	_ = h.Pool.QueryRow(ctx, `SELECT count(*) FROM chase_gmail_connections WHERE tenant_id=$1`, DemoTenantID).Scan(&cnt)
-	if cnt != 0 {
-		t.Fatalf("wrong mailbox wrote %d connection rows", cnt)
+	if cnt != baseline {
+		t.Fatalf("wrong mailbox wrote %d connection rows (baseline %d)", cnt, baseline)
 	}
 
 	// The Owner mailbox requires a bound Google subject; email equality alone
@@ -237,7 +241,7 @@ func TestGmailOAuthOwnerBindingAndDisconnect(t *testing.T) {
 		t.Fatalf("owner gmail callback status = %d, want 302", resp.StatusCode)
 	}
 	var status, mailbox, ct string
-	if err := h.Pool.QueryRow(ctx, `SELECT status, mailbox_email, encrypted_refresh_token FROM chase_gmail_connections WHERE tenant_id=$1`,
+	if err := h.Pool.QueryRow(ctx, `SELECT status, mailbox_email, encrypted_refresh_token FROM chase_gmail_connections WHERE tenant_id=$1 AND mailbox_role='receiver'`,
 		DemoTenantID).Scan(&status, &mailbox, &ct); err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +268,7 @@ func TestGmailOAuthOwnerBindingAndDisconnect(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("disconnect status = %d", resp.StatusCode)
 	}
-	if err := h.Pool.QueryRow(ctx, `SELECT status, encrypted_refresh_token FROM chase_gmail_connections WHERE tenant_id=$1`,
+	if err := h.Pool.QueryRow(ctx, `SELECT status, encrypted_refresh_token FROM chase_gmail_connections WHERE tenant_id=$1 AND mailbox_role='receiver'`,
 		DemoTenantID).Scan(&status, &ct); err != nil {
 		t.Fatal(err)
 	}
