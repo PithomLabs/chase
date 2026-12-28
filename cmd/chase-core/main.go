@@ -50,7 +50,11 @@ func main() {
 	}
 	defer h.Close()
 	if *seed {
-		if err := h.SeedDemo(ctx); err != nil {
+		scenario, err := benchmark.LoadEmbedded(benchmark.ReferenceScenarioID)
+		if err != nil {
+			log.Fatalf("chase-core seed: load scenario: %v", err)
+		}
+		if err := h.SeedDemo(ctx, scenario); err != nil {
 			log.Fatalf("chase-core seed: %v", err)
 		}
 		fmt.Println("seeded demo tenant", h.Cfg.TenantID)

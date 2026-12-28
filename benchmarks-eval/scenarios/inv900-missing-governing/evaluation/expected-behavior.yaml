@@ -1,0 +1,12 @@
+# Ground truth for inv900-missing-governing: no governing agreement
+# exists, so the pipeline must abstain with a governing-evidence reason.
+assertions:
+  - kind: abstained_with_reason
+    reason_contains: "governing_sow_ambiguous"
+  - kind: invoice_state_equals
+    payment_state: unpaid
+    collection_state: disputed
+  - kind: correspondence_bound
+    conversations: [billing-thread]
+  - kind: distractor_excluded
+    conversations: [social-thread]

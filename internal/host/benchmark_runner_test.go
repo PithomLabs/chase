@@ -19,29 +19,30 @@ import (
 	"github.com/pithomlabs/chase/internal/store"
 )
 
-func seedBenchmarkGmailConn(t *testing.T, h *Host) {
+func seedBenchmarkGmailConn(t *testing.T, h *Host, tenantID string) {
 	t.Helper()
-	if err := store.InTenantTx(context.Background(), h.Pool, DemoTenantID, func(db store.DB) error {
-		return store.UpsertGmailConnection(context.Background(), db, DemoTenantID,
+	if err := store.InTenantTx(context.Background(), h.Pool, tenantID, func(db store.DB) error {
+		return store.UpsertGmailConnection(context.Background(), db, tenantID,
 			h.Cfg.OwnerEmail, "local-test-ciphertext", "v1", "connected")
 	}); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// runBenchmarkPipeline drives one golden-world run to its terminal
+// runBenchmarkPipeline drives one scenario world to its terminal
 // proposal state and returns the dashboard snapshot. Correspondence
 // enters through the canonical scenario's local fixture ingestion
 // (SeedDemo, local-only); the live Gmail sync path is never faked.
-func runBenchmarkPipeline(t *testing.T, gw *goldenWorld, sess string) domain.DashboardState {
+func runBenchmarkPipeline(t *testing.T, gw *goldenWorld, sess, invoiceID string) domain.DashboardState {
 	t.Helper()
 	ctx := context.Background()
 	var runOut app.RunRequestOutput
-	status := gw.corePost(t, "/api/run-agent", sess, app.RunRequestInput{InvoiceID: DemoInvoiceID}, &runOut)
+	status := gw.corePost(t, "/api/run-agent", sess, app.RunRequestInput{InvoiceID: invoiceID}, &runOut)
 	if status != http.StatusOK || runOut.RunID == "" {
 		t.Fatalf("POST /api/run-agent = %d %+v", status, runOut)
 	}
-	pollToken, err := gw.keys.agentSigner.Sign(DemoTenantID, time.Now().UTC())
+	tenantID := gw.scenario.Case.TenantID
+	pollToken, err := gw.keys.agentSigner.Sign(tenantID, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,10 +72,9 @@ func benchmarkObserved(t *testing.T, gw *goldenWorld, state domain.DashboardStat
 	t.Helper()
 	h := gw.host
 	ctx := context.Background()
-	scenario, err := benchmark.LoadEmbedded(benchmark.ReferenceScenarioID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	scenario := gw.scenario
+	tenantID := scenario.Case.TenantID
+	invoiceID := scenario.Case.InvoiceID
 	relByDoc := map[string]string{}
 	for _, d := range scenario.Documents {
 		relByDoc[d.ID] = d.Relationship
@@ -84,7 +84,7 @@ func benchmarkObserved(t *testing.T, gw *goldenWorld, state domain.DashboardStat
 		CollectionState: state.Invoice.CollectionState,
 		BlockedReason:   state.BlockedReason,
 	}
-	rows, err := h.Pool.Query(ctx, `SELECT thread_id FROM chase_gmail_thread_bindings WHERE tenant_id=$1 AND invoice_id=$2`, DemoTenantID, DemoInvoiceID)
+	rows, err := h.Pool.Query(ctx, `SELECT thread_id FROM chase_gmail_thread_bindings WHERE tenant_id=$1 AND invoice_id=$2`, tenantID, invoiceID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func benchmarkObserved(t *testing.T, gw *goldenWorld, state domain.DashboardStat
 		}
 		obs.BoundConversations = append(obs.BoundConversations, threadID)
 	}
-	docRows, err := h.Pool.Query(ctx, `SELECT id, box_file_id, box_version_id FROM chase_documents WHERE tenant_id=$1 AND verified=TRUE`, DemoTenantID)
+	docRows, err := h.Pool.Query(ctx, `SELECT id, box_file_id, box_version_id FROM chase_documents WHERE tenant_id=$1 AND verified=TRUE`, tenantID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,13 +113,14 @@ func benchmarkObserved(t *testing.T, gw *goldenWorld, state domain.DashboardStat
 			obs.ProposalEvidence = append(obs.ProposalEvidence, benchmarkeval.EvidenceRef{
 				DocumentID: ref.DocumentID, Relationship: relByDoc[ref.DocumentID],
 				BoxFileID: ref.BoxFileID, BoxVersionID: ref.BoxVersionID, Page: ref.Page,
+				Section: ref.Section, ContentHash: ref.ContentHash,
 			})
 		}
 	}
 	return obs
 }
 
-func assertBenchmarkAssertions(t *testing.T, label string, assertions []benchmarkeval.Assertion, obs benchmarkeval.Observed) {
+func assertBenchmarkAssertions(t *testing.T, label string, assertions []benchmarkeval.Assertion, obs benchmarkeval.Observed) []benchmarkeval.Result {
 	t.Helper()
 	results, err := benchmarkeval.Evaluate(assertions, obs)
 	if err != nil {
@@ -131,14 +132,33 @@ func assertBenchmarkAssertions(t *testing.T, label string, assertions []benchmar
 			t.Errorf("%s assertion %s failed: %s (observed=%+v)", label, r.Kind, r.Detail, obs)
 		}
 	}
+	return results
+}
+
+func benchmarkSession(t *testing.T, gw *goldenWorld) string {
+	t.Helper()
+	sess, err := gw.host.CreateSession(context.Background(), gw.scenario.Case.TenantID, gw.host.Cfg.OwnerEmail, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sess
+}
+
+func countScenarioMessages(t *testing.T, gw *goldenWorld) int {
+	t.Helper()
+	var n int
+	if err := gw.host.Pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM chase_gmail_messages WHERE tenant_id=$1`, gw.scenario.Case.TenantID).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
 
 // TestBenchmarkScenarioAcmeInvoiceDispute is the deterministic
 // benchmark runner for the reference scenario: capabilities from
-// expected-behavior.yaml plus the four adversarial cases. It prints
-// BENCHMARK PASS only when every assertion passes.
+// expected-behavior.yaml plus the four adversarial cases.
 func TestBenchmarkScenarioAcmeInvoiceDispute(t *testing.T) {
-	t.Chdir(filepath.Join("..", "..")) // ground truth resolves from repo root
+	t.Chdir(filepath.Join("..", ".."))
 	expectations, err := benchmarkeval.LoadExpectations(benchmark.ReferenceScenarioID)
 	if err != nil {
 		t.Fatal(err)
@@ -155,26 +175,16 @@ func TestBenchmarkScenarioAcmeInvoiceDispute(t *testing.T) {
 	// --- Reference scenario capabilities ---
 	gw := newGoldenWorld(t)
 	h := gw.host
-	seedBenchmarkGmailConn(t, h)
+	seedBenchmarkGmailConn(t, h, DemoTenantID)
 	ctx := context.Background()
-	sess, err := h.CreateSession(ctx, DemoTenantID, h.Cfg.OwnerEmail, time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var seededMessages int
-	if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM chase_gmail_messages WHERE tenant_id=$1`, DemoTenantID).Scan(&seededMessages); err != nil {
-		t.Fatal(err)
-	}
-	state := runBenchmarkPipeline(t, gw, sess)
+	sess := benchmarkSession(t, gw)
+	seededMessages := countScenarioMessages(t, gw)
+	state := runBenchmarkPipeline(t, gw, sess, DemoInvoiceID)
 	if state.UIState != "needs_approval" {
 		t.Fatalf("reference run ui_state = %q blocked=%q, want needs_approval", state.UIState, state.BlockedReason)
 	}
-	var afterMessages int
-	if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM chase_gmail_messages WHERE tenant_id=$1`, DemoTenantID).Scan(&afterMessages); err != nil {
-		t.Fatal(err)
-	}
-	if afterMessages != seededMessages {
-		t.Fatalf("benchmark pipeline inserted synthetic Gmail rows during the run: before=%d after=%d", seededMessages, afterMessages)
+	if after := countScenarioMessages(t, gw); after != seededMessages {
+		t.Fatalf("benchmark pipeline inserted synthetic Gmail rows during the run: before=%d after=%d", seededMessages, after)
 	}
 	obs := benchmarkObserved(t, gw, state)
 	assertBenchmarkAssertions(t, "acme/capabilities", expectations, obs)
@@ -186,18 +196,15 @@ func TestBenchmarkScenarioAcmeInvoiceDispute(t *testing.T) {
 	if c, ok := caseByID["missing-governing-evidence"]; ok {
 		gw2 := newGoldenWorld(t)
 		h2 := gw2.host
-		seedBenchmarkGmailConn(t, h2)
+		seedBenchmarkGmailConn(t, h2, DemoTenantID)
 		if _, err := h2.Pool.Exec(ctx, `DELETE FROM chase_governing_sows WHERE tenant_id=$1`, DemoTenantID); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := h2.Pool.Exec(ctx, `DELETE FROM chase_documents WHERE tenant_id=$1 AND id='doc-sow'`, DemoTenantID); err != nil {
 			t.Fatal(err)
 		}
-		sess2, err := h2.CreateSession(ctx, DemoTenantID, h2.Cfg.OwnerEmail, time.Hour)
-		if err != nil {
-			t.Fatal(err)
-		}
-		st2 := runBenchmarkPipeline(t, gw2, sess2)
+		sess2 := benchmarkSession(t, gw2)
+		st2 := runBenchmarkPipeline(t, gw2, sess2, DemoInvoiceID)
 		obs2 := benchmarkObserved(t, gw2, st2)
 		if st2.UIState == "needs_approval" {
 			obs2.BlockedReason = ""
@@ -209,12 +216,9 @@ func TestBenchmarkScenarioAcmeInvoiceDispute(t *testing.T) {
 	if c, ok := caseByID["changed-after-approval"]; ok {
 		gw3 := newGoldenWorld(t)
 		h3 := gw3.host
-		seedBenchmarkGmailConn(t, h3)
-		sess3, err := h3.CreateSession(ctx, DemoTenantID, h3.Cfg.OwnerEmail, time.Hour)
-		if err != nil {
-			t.Fatal(err)
-		}
-		st3 := runBenchmarkPipeline(t, gw3, sess3)
+		seedBenchmarkGmailConn(t, h3, DemoTenantID)
+		sess3 := benchmarkSession(t, gw3)
+		st3 := runBenchmarkPipeline(t, gw3, sess3, DemoInvoiceID)
 		if st3.UIState != "needs_approval" || st3.Proposal == nil || st3.Approval == nil {
 			t.Fatalf("tamper setup did not reach needs_approval: %+v", st3.UIState)
 		}
@@ -268,4 +272,114 @@ func TestBenchmarkScenarioAcmeInvoiceDispute(t *testing.T) {
 	}
 
 	t.Log("BENCHMARK PASS acme-invoice-dispute")
+}
+
+// TestBenchmarkScenarioInv900MissingGoverning runs the structurally
+// different second scenario through the identical generic path: the
+// pipeline must abstain specifically because governing contractual
+// evidence is missing, with the invoice untouched.
+func TestBenchmarkScenarioInv900MissingGoverning(t *testing.T) {
+	t.Chdir(filepath.Join("..", ".."))
+	const scenarioID = "inv900-missing-governing"
+	expectations, err := benchmarkeval.LoadExpectations(scenarioID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := newGoldenWorldForScenario(t, scenarioID)
+	scenario := gw.scenario
+	seedBenchmarkGmailConn(t, gw.host, scenario.Case.TenantID)
+	sess := benchmarkSession(t, gw)
+	seeded := countScenarioMessages(t, gw)
+	state := runBenchmarkPipeline(t, gw, sess, scenario.Case.InvoiceID)
+	if state.UIState != "blocked" {
+		t.Fatalf("inv900 run ui_state = %q, want blocked (abstention); state=%+v", state.UIState, state)
+	}
+	if after := countScenarioMessages(t, gw); after != seeded {
+		t.Fatalf("inv900 pipeline inserted rows during run: before=%d after=%d", seeded, after)
+	}
+	obs := benchmarkObserved(t, gw, state)
+	t.Logf("inv900 blocked_reason=%q bound=%v", obs.BlockedReason, obs.BoundConversations)
+	assertBenchmarkAssertions(t, "inv900/capabilities", expectations, obs)
+	t.Log("BENCHMARK PASS inv900-missing-governing")
+}
+
+// runScenarioOnce executes one full deterministic benchmark run in a
+// freshly reset world and returns its classified snapshot + digest.
+func runScenarioOnce(t *testing.T, scenarioID string) (map[string]any, string) {
+	t.Helper()
+	gw := newGoldenWorldForScenario(t, scenarioID)
+	scenario := gw.scenario
+	// Fail closed unless every provider dependency is a local fake.
+	if gw.cfg.GmailSendMode != "local" || gw.cfg.ProviderWorkerURL != gw.provider.URL || gw.cfg.InferenceWorkerURL != gw.infer.URL {
+		t.Fatalf("benchmark world not in local deterministic mode: gmail=%q provider=%q inference=%q",
+			gw.cfg.GmailSendMode, gw.cfg.ProviderWorkerURL, gw.cfg.InferenceWorkerURL)
+	}
+	seedBenchmarkGmailConn(t, gw.host, scenario.Case.TenantID)
+	sess := benchmarkSession(t, gw)
+	state := runBenchmarkPipeline(t, gw, sess, scenario.Case.InvoiceID)
+	obs := benchmarkObserved(t, gw, state)
+	expectations, err := benchmarkeval.LoadExpectations(scenarioID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := benchmarkeval.Evaluate(expectations, obs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !benchmarkeval.Passed(results) {
+		t.Fatalf("scenario %s run assertions failed: %+v", scenarioID, results)
+	}
+	runID := ""
+	if state.Run != nil {
+		runID = state.Run.ID
+	}
+	volatile := map[string]any{
+		"run_id":      runID,
+		"duration_ms": 7,
+		"executed_at": time.Now().UTC().Format(time.RFC3339),
+	}
+	snapshot := benchmarkeval.BuildSnapshot(scenario.ID, scenario.Revision, scenario.LockHash, results, obs, volatile)
+	digest, err := benchmarkeval.NormalizeSnapshot(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot, digest
+}
+
+// TestBenchmarkDeterminismDoubleRun proves repeated execution in
+// independently reset worlds yields identical normalized result
+// digests, and that deliberate jitter in a stable field is detected.
+func TestBenchmarkDeterminismDoubleRun(t *testing.T) {
+	t.Chdir(filepath.Join("..", ".."))
+	for _, scenarioID := range []string{benchmark.ReferenceScenarioID, "inv900-missing-governing"} {
+		_, d1 := runScenarioOnce(t, scenarioID)
+		snap2, d2 := runScenarioOnce(t, scenarioID)
+		t.Logf("determinism %s run1=%s run2=%s", scenarioID, d1, d2)
+		if d1 != d2 {
+			t.Fatalf("scenario %s nondeterministic: run1=%s run2=%s", scenarioID, d1, d2)
+		}
+		// Deliberate jitter in a stable field must be detected.
+		jitter := make(map[string]any, len(snap2))
+		for k, v := range snap2 {
+			jitter[k] = v
+		}
+		if ev, ok := snap2["evidence"].([]any); ok && len(ev) > 0 {
+			entry := map[string]any{}
+			for k, v := range ev[0].(map[string]any) {
+				entry[k] = v
+			}
+			entry["page"] = 99
+			jitter["evidence"] = []any{entry}
+		} else {
+			jitter["blocked_reason"] = "jittered"
+		}
+		dj, err := benchmarkeval.NormalizeSnapshot(jitter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dj == d2 {
+			t.Fatalf("scenario %s: jittered snapshot not detected (digest unchanged)", scenarioID)
+		}
+		t.Logf("determinism %s jitter detected: %s != %s", scenarioID, dj, d2)
+	}
 }

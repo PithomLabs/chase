@@ -1,0 +1,5 @@
+lock_version: 2
+scenario_id: inv900-missing-governing
+scenario_revision: 1
+digest_algorithm: sha256-sorted-paths-v1
+content_digest: 868a3b2a93d24a87e1dca62294c9d94721349ea6fe8b6bba96e33c8ae1707edb

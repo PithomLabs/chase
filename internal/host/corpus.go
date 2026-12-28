@@ -79,6 +79,14 @@ func CorpusManifestHash() string {
 	return mustCorpusScenario().LockHash
 }
 
+// CorpusScenarioIdentity returns the scenario identity triple:
+// (scenario_id, scenario_revision, content_digest). The digest proves
+// integrity of one revision's bytes; it is not the scenario identity.
+func CorpusScenarioIdentity() (string, int, string) {
+	s := mustCorpusScenario()
+	return s.ID, s.Revision, s.LockHash
+}
+
 func corpusClientSenderEmails(raw string) []string {
 	var out []string
 	for _, part := range strings.Split(raw, ",") {
@@ -398,7 +406,9 @@ var corpusRoles = []string{CorpusRoleClient, CorpusRoleDistractor, CorpusRoleAP}
 // sender connection status, exact manifest, and durable delivery
 // progress for the latest generation. No credential material leaves Core.
 func (h *Host) corpusDashboardSection(ctx context.Context, tenant string) (*domain.CorpusDashboard, error) {
+	scenarioID, scenarioRevision, contentDigest := CorpusScenarioIdentity()
 	out := &domain.CorpusDashboard{
+		ScenarioID: scenarioID, ScenarioRevision: scenarioRevision, ContentDigest: contentDigest,
 		Recipient:      strings.TrimSpace(h.Cfg.OwnerEmail),
 		Manifest:       make([]domain.CorpusManifestEntry, 0, 14),
 		Total:          len(CorpusManifest()),
@@ -589,9 +599,11 @@ func (h *Host) handleCorpusSend(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	scenarioID, scenarioRevision, _ := CorpusScenarioIdentity()
 	seeds := make([]store.CorpusSendSeed, 0, len(manifest))
 	for _, m := range manifest {
 		seeds = append(seeds, store.CorpusSendSeed{
+			ScenarioID: scenarioID, ScenarioRevision: scenarioRevision,
 			Seq: m.Seq, SenderRole: m.SenderRole, SenderEmail: senderEmails[m.SenderRole],
 			Recipient: recipient, Subject: m.Subject, ThreadGroup: m.ThreadGroup,
 			EffectID:        corpusEffectID(hash, generation, m.Seq),
@@ -603,7 +615,7 @@ func (h *Host) handleCorpusSend(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		return store.AddAudit(ctx, db, sess.Tenant, sess.Principal, "corpus.send_requested", sess.Tenant,
-			map[string]any{"generation": generation, "manifest_hash": hash, "recipient": recipient})
+			map[string]any{"generation": generation, "manifest_hash": hash, "scenario_id": scenarioID, "scenario_revision": scenarioRevision, "content_digest": hash, "recipient": recipient})
 	}); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return

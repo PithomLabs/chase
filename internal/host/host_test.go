@@ -43,7 +43,7 @@ func TestHostBuildSeedAndDashboard(t *testing.T) {
 		t.Fatalf("Build: %v", err)
 	}
 	defer h.Close()
-	if err := h.SeedDemo(ctx); err != nil {
+	if err := h.SeedDemo(ctx, mustCorpusScenario()); err != nil {
 		t.Fatalf("SeedDemo: %v", err)
 	}
 	if _, err := h.CreateSession(ctx, DemoTenantID, cfg.OwnerEmail, time.Hour); err != nil {

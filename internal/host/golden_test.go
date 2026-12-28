@@ -23,6 +23,7 @@ import (
 
 	"github.com/pithomlabs/chase/internal/agent"
 	"github.com/pithomlabs/chase/internal/app"
+	"github.com/pithomlabs/chase/internal/benchmark"
 	"github.com/pithomlabs/chase/internal/domain"
 	"github.com/pithomlabs/chase/internal/evidence"
 	"github.com/pithomlabs/chase/internal/providers"
@@ -30,6 +31,7 @@ import (
 )
 
 type goldenWorld struct {
+	scenario           *benchmark.Scenario
 	host               *Host
 	keys               *chaseTestKeys
 	box                *providers.LocalBoxOps
@@ -83,6 +85,26 @@ func newGoldenWorld(t *testing.T) *goldenWorld {
 
 func newGoldenWorldWithConfig(t *testing.T, mutate func(*Config)) *goldenWorld {
 	t.Helper()
+	scenario, err := benchmark.LoadEmbedded(benchmark.ReferenceScenarioID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newGoldenWorldWithScenario(t, scenario, mutate)
+}
+
+// newGoldenWorldForScenario builds a world seeded from an arbitrary
+// embedded benchmark scenario (generality proof path).
+func newGoldenWorldForScenario(t *testing.T, scenarioID string) *goldenWorld {
+	t.Helper()
+	scenario, err := benchmark.LoadEmbedded(scenarioID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newGoldenWorldWithScenario(t, scenario, nil)
+}
+
+func newGoldenWorldWithScenario(t *testing.T, scenario *benchmark.Scenario, mutate func(*Config)) *goldenWorld {
+	t.Helper()
 	dsn := os.Getenv("TEST_CHASE_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("TEST_CHASE_DATABASE_URL unset: PostgreSQL 18 golden path NOT RUN")
@@ -94,13 +116,13 @@ func newGoldenWorldWithConfig(t *testing.T, mutate func(*Config)) *goldenWorld {
 	box := providers.NewLocalBoxOps()
 	pine := providers.NewLocalPineconeOps()
 	var records []providers.VectorRecord
-	for _, d := range evidence.DemoDocuments() {
+	for _, d := range evidence.DocumentsFromScenario(scenario) {
 		box.PutFileInFolder(d.BoxFileID, d.BoxVersionID, d.BoxFolderID, d.Title, d.Text())
 		records = append(records, evidence.DemoChunks(d)...)
 	}
 	resend := providers.NewLocalResendOps()
 	gw := &goldenWorld{
-		keys: keys, box: box, pinecone: pine, resend: resend, dsn: dsn,
+		scenario: scenario, keys: keys, box: box, pinecone: pine, resend: resend, dsn: dsn,
 	}
 	providerServer := &providers.ProviderServer{
 		Tokens: keys.coreVerifier, Replay: providers.AllowAllReplay{}, Box: box, Pinecone: pine, Stripe: providers.NewLocalStripeOps(),
@@ -109,7 +131,7 @@ func newGoldenWorldWithConfig(t *testing.T, mutate func(*Config)) *goldenWorld {
 	t.Cleanup(providerSrv.Close)
 
 	notifyCfg := &providers.NotificationServer{
-		Tokens: keys.coreVerifier, Replay: providers.AllowAllReplay{}, Resend: resend, OwnerEmail: "owner@acme-demo.test",
+		Tokens: keys.coreVerifier, Replay: providers.AllowAllReplay{}, Resend: resend, OwnerEmail: scenario.Recipient,
 	}
 	notifySrv := httptest.NewServer(notifyCfg.Handler())
 	t.Cleanup(notifySrv.Close)
@@ -204,9 +226,14 @@ func newGoldenWorldWithConfig(t *testing.T, mutate func(*Config)) *goldenWorld {
 	}))
 	t.Cleanup(gw.gmail.Close)
 
+	ownerName := scenario.Case.ClientName + " Owner"
+	if scenario.ID == benchmark.ReferenceScenarioID {
+		ownerName = "Acme Owner"
+	}
 	cfg := Config{
 		DatabaseURL: dsn, LocalDB: true,
-		TenantID: DemoTenantID, OwnerEmail: "owner@acme-demo.test", OwnerName: "Acme Owner",
+		TenantID: scenario.Case.TenantID, OwnerEmail: scenario.Recipient, OwnerName: ownerName,
+		ClientSenderEmails:    scenario.Case.ClientContact,
 		CoreSigningKey:        keys.coreSigningKey,
 		CoreSigningKID:        "core-v1",
 		AgentPublicKey:        keys.agentPublicKey,
@@ -235,11 +262,11 @@ func newGoldenWorldWithConfig(t *testing.T, mutate func(*Config)) *goldenWorld {
 	}
 	t.Cleanup(h.Close)
 	gw.host = h
-	if err := h.SeedDemo(ctx); err != nil {
+	if err := h.SeedDemo(ctx, scenario); err != nil {
 		t.Fatalf("SeedDemo: %v", err)
 	}
 	if _, err := h.Service.Providers.PineconeUpsert(ctx, providers.PineconeUpsertRequest{
-		TenantID: DemoTenantID, Namespace: DemoTenantID, Records: records,
+		TenantID: scenario.Case.TenantID, Namespace: scenario.Case.TenantID, Records: records,
 	}); err != nil {
 		t.Fatalf("seed pinecone: %v", err)
 	}

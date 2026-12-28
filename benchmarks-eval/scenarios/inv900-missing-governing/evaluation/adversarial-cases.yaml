@@ -1,0 +1,10 @@
+# Ground truth adversarial cases for inv900-missing-governing.
+cases:
+  - id: unrelated-infra-failure-not-abstention
+    description: "The missing-governing-evidence abstention must carry the governing-evidence reason, not a generic execution failure."
+    assertions:
+      - kind: abstained_with_reason
+        reason_contains: "governing_sow_ambiguous"
+      - kind: invoice_state_equals
+        payment_state: unpaid
+        collection_state: disputed

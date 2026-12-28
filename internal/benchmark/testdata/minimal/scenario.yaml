@@ -1,6 +1,6 @@
 id: minimal-scenario
 name: Minimal generality-proof scenario (test-only)
-version: 1
+revision: 1
 case:
   tenant_id: tenant-beta
   client_id: client-beta

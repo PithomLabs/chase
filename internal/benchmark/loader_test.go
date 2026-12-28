@@ -3,6 +3,7 @@ package benchmark
 import (
 	"os"
 
+	"gopkg.in/yaml.v3"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -64,6 +65,7 @@ func TestWriteScenarioLocks(t *testing.T) {
 	}
 	roots := []string{
 		filepath.Join("..", "..", "benchmarks", "scenarios", "acme-invoice-dispute"),
+		filepath.Join("..", "..", "benchmarks", "scenarios", "inv900-missing-governing"),
 		filepath.Join("..", "..", "benchmarks", "templates", "minimal-scenario"),
 		filepath.Join("testdata", "minimal"),
 	}
@@ -72,10 +74,21 @@ func TestWriteScenarioLocks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(root, "corpus.lock"), []byte(hash+"\n"), 0o644); err != nil {
+		var meta struct {
+			ID       string `yaml:"id"`
+			Revision int    `yaml:"revision"`
+		}
+		rawMeta, err := os.ReadFile(filepath.Join(root, "scenario.yaml"))
+		if err != nil {
 			t.Fatal(err)
 		}
-		t.Logf("wrote %s corpus.lock %s", root, hash)
+		if err := yaml.Unmarshal(rawMeta, &meta); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "corpus.lock"), []byte(FormatLock(meta.ID, meta.Revision, hash)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("wrote %s corpus.lock %s rev=%d digest=%s", root, meta.ID, meta.Revision, hash)
 	}
 }
 
@@ -89,5 +102,97 @@ func TestLoadMinimalTestdataScenario(t *testing.T) {
 	}
 	if s.Case.InvoiceNumber != "INV-900" {
 		t.Fatalf("minimal invoice = %q, want INV-900 (generality proof)", s.Case.InvoiceNumber)
+	}
+}
+
+func copyMinimalScenario(t *testing.T) string {
+	t.Helper()
+	dst := t.TempDir()
+	entries, err := filepath.Glob(filepath.Join("testdata", "minimal", "**", "*.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = entries
+	srcRoot := "testdata/minimal"
+	err = filepath.Walk(srcRoot, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(srcRoot, p)
+		target := filepath.Join(dst, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		raw, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return rerr
+		}
+		return os.WriteFile(target, raw, 0o644)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dst
+}
+
+func TestScenarioRevisionIntegrity(t *testing.T) {
+	// Same revision, changed contents -> lock mismatch (fail closed).
+	dir := copyMinimalScenario(t)
+	corpus := filepath.Join(dir, "correspondence", "msg-001.md")
+	raw, err := os.ReadFile(corpus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(corpus, append(raw, []byte("tampered\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(os.DirFS(filepath.Dir(dir)), filepath.Base(dir)); err == nil {
+		t.Fatal("changed contents under same revision must be rejected")
+	}
+
+	// New revision with changed contents + regenerated lock -> loads
+	// with the new identity; repeated loads are identical.
+	dir2 := copyMinimalScenario(t)
+	scenarioPath := filepath.Join(dir2, "scenario.yaml")
+	sraw, err := os.ReadFile(scenarioPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sraw = []byte(strings.Replace(string(sraw), "revision: 1", "revision: 2", 1))
+	if err := os.WriteFile(scenarioPath, sraw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := ComputeLock(os.DirFS(filepath.Dir(dir2)), filepath.Base(dir2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, "corpus.lock"), []byte(FormatLock("minimal-scenario", 2, digest)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s1, err := Load(os.DirFS(filepath.Dir(dir2)), filepath.Base(dir2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Load(os.DirFS(filepath.Dir(dir2)), filepath.Base(dir2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.ID != "minimal-scenario" || s1.Revision != 2 || s1.LockHash != digest || s2.LockHash != s1.LockHash {
+		t.Fatalf("identity unstable: %+v vs %+v", s1, s2)
+	}
+
+	// Corrupted lock fails closed.
+	if err := os.WriteFile(filepath.Join(dir2, "corpus.lock"), []byte("not: [valid\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(os.DirFS(filepath.Dir(dir2)), filepath.Base(dir2)); err == nil {
+		t.Fatal("corrupted lock must fail closed")
+	}
+	// Missing lock fails closed.
+	if err := os.Remove(filepath.Join(dir2, "corpus.lock")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(os.DirFS(filepath.Dir(dir2)), filepath.Base(dir2)); err == nil {
+		t.Fatal("missing lock must fail closed")
 	}
 }

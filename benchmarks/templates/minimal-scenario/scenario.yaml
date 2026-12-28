@@ -1,6 +1,6 @@
 id: minimal-scenario
 name: Minimal scenario template
-version: 1
+revision: 1
 case:
   tenant_id: tenant-example
   client_id: client-example

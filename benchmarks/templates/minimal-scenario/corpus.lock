@@ -1,1 +1,5 @@
-58f02aeb0033b55d6cfc8002d57eff366e9e67b59e6852fd0481baa1e5d14413
+lock_version: 2
+scenario_id: minimal-scenario
+scenario_revision: 1
+digest_algorithm: sha256-sorted-paths-v1
+content_digest: 96cd1b388dec9b3f9c923bad7a517b9a220f6be1e24767b13a07ca562715fe52

@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -53,6 +54,7 @@ func TestCorpusStoreSenderConnectionsAndRun(t *testing.T) {
 		for _, m := range CorpusManifest() {
 			seq := m.Seq
 			seeds = append(seeds, store.CorpusSendSeed{
+				ScenarioID: "acme-invoice-dispute", ScenarioRevision: 1,
 				Seq: seq, SenderRole: m.SenderRole, SenderEmail: senderByRole[m.SenderRole],
 				Recipient: "ask@pithomlabs.com", Subject: m.Subject, ThreadGroup: m.ThreadGroup,
 				EffectID:        fmt.Sprintf("corpus-%s-g1-%d", hash[:12], seq),
@@ -123,5 +125,115 @@ func TestCorpusStoreSenderConnectionsAndRun(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Same (scenario_id, revision) with a different digest must fail
+// closed and never rewrite the recorded row.
+func TestCorpusRunRevisionConflict(t *testing.T) {
+	sim := setupLiveSim(t)
+	ctx := context.Background()
+	if err := MigrateOnly(ctx, sim.migrateConfig(t)); err != nil {
+		t.Fatalf("MigrateOnly: %v", err)
+	}
+	pool, err := pgxpool.New(ctx, sim.migDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	tenant := "tenant-corpus-conflict"
+	if _, err := pool.Exec(ctx, `INSERT INTO chase_tenants (id, name, owner_email) VALUES ($1, 'Conflict', 'ask@pithomlabs.com')`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	seed := store.CorpusSendSeed{
+		ScenarioID: "acme-invoice-dispute", ScenarioRevision: 1,
+		Seq: 1, SenderRole: CorpusRoleClient, SenderEmail: "client@example.test",
+		Recipient: "ask@pithomlabs.com", Subject: "S", ThreadGroup: "thread1",
+		EffectID: "eff-conflict-1", MessageIDHeader: "m1@chase.local",
+	}
+	err = store.InTenantTx(ctx, pool, tenant, func(db store.DB) error {
+		return store.EnsureCorpusRun(ctx, db, tenant, "digest-aaa", 1, []store.CorpusSendSeed{seed})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = store.InTenantTx(ctx, pool, tenant, func(db store.DB) error {
+		return store.EnsureCorpusRun(ctx, db, tenant, "digest-bbb", 1, []store.CorpusSendSeed{seed})
+	})
+	if !errors.Is(err, store.ErrScenarioRevisionConflict) {
+		t.Fatalf("conflicting digest err = %v, want ErrScenarioRevisionConflict", err)
+	}
+	// Incomplete identity is rejected for new records.
+	bad := seed
+	bad.ScenarioID = ""
+	err = store.InTenantTx(ctx, pool, tenant, func(db store.DB) error {
+		return store.EnsureCorpusRun(ctx, db, tenant, "digest-aaa", 1, []store.CorpusSendSeed{bad})
+	})
+	if err == nil {
+		t.Fatal("seed without scenario identity must be rejected")
+	}
+}
+
+// Historical rows with unknown (NULL) scenario identity stay unknown
+// and byte-untouched when new identity-carrying runs are ensured;
+// RLS tenant isolation remains in force after migration 000006.
+func TestCorpusHistoricalNullIdentityAndRLS(t *testing.T) {
+	sim := setupLiveSim(t)
+	ctx := context.Background()
+	if err := MigrateOnly(ctx, sim.migrateConfig(t)); err != nil {
+		t.Fatalf("MigrateOnly: %v", err)
+	}
+	pool, err := pgxpool.New(ctx, sim.migDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	tenant := "tenant-corpus-hist"
+	if _, err := pool.Exec(ctx, `INSERT INTO chase_tenants (id, name, owner_email) VALUES ($1, 'Hist', 'ask@pithomlabs.com')`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a pre-000006 historical row: digest recorded, identity NULL.
+	if _, err := pool.Exec(ctx, `
+INSERT INTO chase_corpus_sends
+(tenant_id, manifest_hash, generation, seq, sender_role, sender_email, recipient, subject, thread_group, effect_id, message_id_header, status)
+VALUES ($1,'digest-legacy',1,1,'client','client@example.test','ask@pithomlabs.com','S','thread1','eff-legacy-1','m-legacy@chase.local','applied')`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	seed := store.CorpusSendSeed{
+		ScenarioID: "acme-invoice-dispute", ScenarioRevision: 1,
+		Seq: 2, SenderRole: CorpusRoleClient, SenderEmail: "client@example.test",
+		Recipient: "ask@pithomlabs.com", Subject: "S2", ThreadGroup: "thread1",
+		EffectID: "eff-new-2", MessageIDHeader: "m2@chase.local",
+	}
+	if err := store.InTenantTx(ctx, pool, tenant, func(db store.DB) error {
+		return store.EnsureCorpusRun(ctx, db, tenant, "digest-new", 1, []store.CorpusSendSeed{seed})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var legacyHash string
+	var legacyID, legacyRev *string
+	var legacyRevInt *int
+	if err := pool.QueryRow(ctx, `SELECT manifest_hash, scenario_id::text, scenario_revision::text FROM chase_corpus_sends WHERE tenant_id=$1 AND effect_id='eff-legacy-1'`, tenant).Scan(&legacyHash, &legacyID, &legacyRev); err != nil {
+		t.Fatal(err)
+	}
+	_ = legacyRevInt
+	if legacyHash != "digest-legacy" || legacyID != nil || legacyRev != nil {
+		t.Fatalf("historical row mutated: hash=%q id=%v rev=%v", legacyHash, legacyID, legacyRev)
+	}
+	var newID string
+	var newRev int
+	if err := pool.QueryRow(ctx, `SELECT scenario_id, scenario_revision FROM chase_corpus_sends WHERE tenant_id=$1 AND effect_id='eff-new-2'`, tenant).Scan(&newID, &newRev); err != nil {
+		t.Fatal(err)
+	}
+	if newID != "acme-invoice-dispute" || newRev != 1 {
+		t.Fatalf("new row identity = %q/%d", newID, newRev)
+	}
+	// RLS policy still present and tenant-scoped.
+	var policyCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_policies WHERE tablename='chase_corpus_sends' AND policyname='chase_corpus_sends_tenant_isolation'`).Scan(&policyCount); err != nil {
+		t.Fatal(err)
+	}
+	if policyCount != 1 {
+		t.Fatalf("RLS policy count = %d, want 1", policyCount)
 	}
 }

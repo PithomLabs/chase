@@ -321,14 +321,17 @@ type DashboardState struct {
 // manifest, and durable per-message delivery progress. It never
 // carries credential material.
 type CorpusDashboard struct {
-	Recipient      string                `json:"recipient"`
-	Ready          bool                  `json:"ready"`
-	Senders        []CorpusSenderStatus  `json:"senders"`
-	Manifest       []CorpusManifestEntry `json:"manifest"`
-	Generation     int                   `json:"generation,omitempty"`
-	Applied        int                   `json:"applied"`
-	Total          int                   `json:"total"`
-	DeliveryStatus string                `json:"delivery_status"`
+	ScenarioID       string                `json:"scenario_id"`
+	ScenarioRevision int                   `json:"scenario_revision"`
+	ContentDigest    string                `json:"content_digest"`
+	Recipient        string                `json:"recipient"`
+	Ready            bool                  `json:"ready"`
+	Senders          []CorpusSenderStatus  `json:"senders"`
+	Manifest         []CorpusManifestEntry `json:"manifest"`
+	Generation       int                   `json:"generation,omitempty"`
+	Applied          int                   `json:"applied"`
+	Total            int                   `json:"total"`
+	DeliveryStatus   string                `json:"delivery_status"`
 }
 
 type CorpusSenderStatus struct {

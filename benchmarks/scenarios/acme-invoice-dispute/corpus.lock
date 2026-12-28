@@ -1,1 +1,5 @@
-f79520fdc7fc5abf7e1e4f46cf28fcec91554e3505367fbfba8455a168e666b8
+lock_version: 2
+scenario_id: acme-invoice-dispute
+scenario_revision: 1
+digest_algorithm: sha256-sorted-paths-v1
+content_digest: 11a914e448787fcaa9e3c60c451f3df45867db225e80695992048438265b94a1

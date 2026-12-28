@@ -1,8 +1,10 @@
 id: acme-invoice-dispute
 name: Acme Studio invoice dispute (reference scenario)
-version: 1
+revision: 1
+governing_sow_id: sow-acme-001
 case:
   tenant_id: tenant-acme-demo
+  tenant_name: Acme Demo Tenant
   client_id: client-acme
   client_name: Acme Studio
   client_contact_email: billing@acme.test

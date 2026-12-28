@@ -258,3 +258,35 @@ GRANT USAGE ON SCHEMA public TO chase_build_owner;`); err != nil {
 		t.Fatalf("Build accepted table-owning runtime role: %v", err)
 	}
 }
+
+// Regression (prompt8 matcher fix): ordinary negation/contrast
+// language in relevant dispute correspondence must not suppress
+// binding, while explicit invoice-exclusion language still excludes.
+func TestMatchCaseThreadNegationRegressions(t *testing.T) {
+	h := &Host{}
+	threadMsg := func(from, subject, body string) []providers.GmailMessage {
+		return []providers.GmailMessage{{ID: "m1", ThreadID: "t1", From: from, Subject: subject, Body: body}}
+	}
+	candidates := []store.CaseCandidate{
+		{ClientID: "c1", ClientName: "Acme Studio", ContactEmail: "billing@acme.test", InvoiceID: "i1", InvoiceNumber: "INV-001"},
+	}
+	binds := []struct{ name, subject, body string }{
+		{"contrast language", "Re: Question about invoice INV-001", "We are still checking whether all of it was senior design rather than support design."},
+		{"ordinary negation", "Re: Question about invoice INV-001", "We do not want to pay the invoice until we reconcile the difference."},
+		{"canonical thread1 shape", "Re: Question about invoice INV-001", "Our design lead thought delivery was closer to 30 hours, not 40. We do not want to pay until we reconcile."},
+	}
+	for _, tc := range binds {
+		if _, ok := h.matchCaseThread(threadMsg("billing@acme.test", tc.subject, tc.body), candidates); !ok {
+			t.Errorf("%s: relevant thread failed to bind", tc.name)
+		}
+	}
+	excludes := []struct{ name, subject, body string }{
+		{"explicit unrelated", "Wire confirmation", "Our accounting team sent a wire for PO-2025-44. Please do not confuse that wire with invoice INV-001."},
+		{"explicit unrelated marker", "New logo project quote", "The logo work is unrelated to invoice INV-001; please keep it on a separate thread."},
+	}
+	for _, tc := range excludes {
+		if _, ok := h.matchCaseThread(threadMsg("billing@acme.test", tc.subject, tc.body), candidates); ok {
+			t.Errorf("%s: explicitly excluded thread bound to the case", tc.name)
+		}
+	}
+}

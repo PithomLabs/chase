@@ -9,7 +9,6 @@ import (
 
 	"github.com/pithomlabs/chase/internal/app"
 	"github.com/pithomlabs/chase/internal/benchmark"
-	"github.com/pithomlabs/chase/internal/evidence"
 	"github.com/pithomlabs/chase/internal/providers"
 	"github.com/pithomlabs/chase/internal/store"
 )
@@ -21,25 +20,32 @@ const (
 	DemoOwnerPrincipal = "chase-agent"
 )
 
-// SeedDemo inserts the demo tenant, client, invoice, document records,
-// governing SOW metadata, synthetic correspondence, grants, and the
-// broker budget row required by the governed host. It is idempotent
-// and refuses non-local databases: local fixture rows must never pose
-// as provider records in a real deployment. Correspondence derives
-// from the canonical embedded benchmark scenario.
-func (h *Host) SeedDemo(ctx context.Context) error {
+// SeedDemo inserts the scenario's tenant, client, invoice, document
+// records, governing SOW metadata (when the scenario declares one),
+// synthetic correspondence, grants, and the broker budget row required
+// by the governed host. It is idempotent and refuses non-local
+// databases: local fixture rows must never pose as provider records
+// in a real deployment. All business values derive from the loaded
+// scenario; nothing Acme-specific is recovered from hidden fixtures.
+func (h *Host) SeedDemo(ctx context.Context, scenario *benchmark.Scenario) error {
 	if !h.Cfg.LocalDB {
 		return fmt.Errorf("SeedDemo is a local fixture only; refusing to insert synthetic Gmail/Box/SOW rows into a non-local database")
 	}
-	tenant := DemoTenantID
-	owner := h.Cfg.OwnerEmail
-	tenantName := "Acme Demo Tenant"
-	due := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
-	docs := evidence.DemoDocuments()
-	scenario, err := benchmark.LoadEmbedded(benchmark.ReferenceScenarioID)
-	if err != nil {
-		return err
+	if scenario == nil {
+		return fmt.Errorf("SeedDemo requires a loaded benchmark scenario")
 	}
+	c := scenario.Case
+	tenant := c.TenantID
+	owner := h.Cfg.OwnerEmail
+	tenantName := c.TenantName
+	if tenantName == "" {
+		tenantName = c.ClientName + " Demo Tenant"
+	}
+	due, err := time.Parse("2006-01-02", c.DueDate)
+	if err != nil {
+		return fmt.Errorf("seed scenario due_date: %w", err)
+	}
+	docs := scenario.Documents
 	msgs := scenario.GmailMessages()
 	boxRoot := tenant
 	if len(docs) > 0 && docs[0].BoxFolderID != "" {
@@ -63,14 +69,14 @@ ON CONFLICT (tenant_id, principal) DO UPDATE SET role = EXCLUDED.role`, tenant, 
 		if _, err := db.Exec(ctx, `
 INSERT INTO chase_clients (id, tenant_id, name, contact_email) VALUES ($1,$2,$3,$4)
 ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, contact_email = EXCLUDED.contact_email`,
-			DemoClientID, tenant, "Acme Studio", "billing@acme.test"); err != nil {
+			c.ClientID, tenant, c.ClientName, c.ClientContact); err != nil {
 			return fmt.Errorf("seed client: %w", err)
 		}
 		if _, err := db.Exec(ctx, `
 INSERT INTO chase_invoices
 (id, tenant_id, client_id, number, amount_minor, currency, due_date, payment_state, collection_state, revision)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1)
-ON CONFLICT (id) DO NOTHING`, DemoInvoiceID, tenant, DemoClientID, "INV-001", 600000, "USD", due, "unpaid", "disputed"); err != nil {
+ON CONFLICT (id) DO NOTHING`, c.InvoiceID, tenant, c.ClientID, c.InvoiceNumber, c.AmountMinor, c.Currency, due, c.PaymentState, c.CollectionState); err != nil {
 			return fmt.Errorf("seed invoice: %w", err)
 		}
 		for _, d := range docs {
@@ -83,7 +89,7 @@ ON CONFLICT (id) DO UPDATE SET
   box_folder_id = EXCLUDED.box_folder_id, box_file_id = EXCLUDED.box_file_id,
   box_version_id = EXCLUDED.box_version_id, content_hash = EXCLUDED.content_hash,
   verified = TRUE, page_count = EXCLUDED.page_count`,
-				d.ID, tenant, DemoClientID, d.Relationship, d.Title,
+				d.ID, tenant, c.ClientID, d.Relationship, d.Title,
 				d.BoxFolderID, d.BoxFileID, d.BoxVersionID, d.ContentHash(), len(d.Pages)); err != nil {
 				return fmt.Errorf("seed document %s: %w", d.ID, err)
 			}
@@ -92,7 +98,10 @@ ON CONFLICT (id) DO UPDATE SET
 			if d.Relationship != "governing_sow" {
 				continue
 			}
-			sowRowID := "sow-acme-001"
+			sowRowID := scenario.GoverningSOWID
+			if sowRowID == "" {
+				sowRowID = "sow-" + c.ClientID
+			}
 			if _, err := db.Exec(ctx, `
 INSERT INTO chase_governing_sows
 (id, tenant_id, client_id, document_id, box_file_id, box_version_id, effective_from, effective_to, active, verified)
@@ -101,7 +110,7 @@ ON CONFLICT (id) DO UPDATE SET
   document_id = EXCLUDED.document_id, box_file_id = EXCLUDED.box_file_id,
   box_version_id = EXCLUDED.box_version_id, effective_from = EXCLUDED.effective_from,
   effective_to = EXCLUDED.effective_to, active = TRUE, verified = TRUE`,
-				sowRowID, tenant, DemoClientID, d.ID, d.BoxFileID, d.BoxVersionID,
+				sowRowID, tenant, c.ClientID, d.ID, d.BoxFileID, d.BoxVersionID,
 				time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 				time.Date(2026, 12, 31, 23, 59, 59, 0, time.UTC)); err != nil {
 				return fmt.Errorf("seed SOW: %w", err)

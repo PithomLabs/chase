@@ -29,6 +29,7 @@ import (
 // runtime code. Expected outcomes never appear here.
 type CaseFacts struct {
 	TenantID        string `yaml:"tenant_id"`
+	TenantName      string `yaml:"tenant_name"`
 	ClientID        string `yaml:"client_id"`
 	ClientName      string `yaml:"client_name"`
 	ClientContact   string `yaml:"client_contact_email"`
@@ -46,12 +47,13 @@ type senderRoleDecl struct {
 }
 
 type scenarioFile struct {
-	ID          string                    `yaml:"id"`
-	Name        string                    `yaml:"name"`
-	Version     int                       `yaml:"version"`
-	Case        CaseFacts                 `yaml:"case"`
-	SenderRoles map[string]senderRoleDecl `yaml:"sender_roles"`
-	Receiver    struct {
+	ID             string                    `yaml:"id"`
+	Name           string                    `yaml:"name"`
+	Revision       int                       `yaml:"revision"`
+	GoverningSOWID string                    `yaml:"governing_sow_id"`
+	Case           CaseFacts                 `yaml:"case"`
+	SenderRoles    map[string]senderRoleDecl `yaml:"sender_roles"`
+	Receiver       struct {
 		FixtureTo string `yaml:"fixture_to"`
 	} `yaml:"receiver"`
 }
@@ -106,15 +108,16 @@ func (d RuntimeDocument) ContentHash() string {
 
 // Scenario is a fully validated runtime view of one benchmark scenario.
 type Scenario struct {
-	ID            string
-	Name          string
-	Version       int
-	Case          CaseFacts
-	Recipient     string // fixture receiver address
-	Conversations []Conversation
-	Messages      []RuntimeMessage // seq order
-	Documents     []RuntimeDocument
-	LockHash      string
+	ID             string
+	Name           string
+	Revision       int
+	GoverningSOWID string
+	Case           CaseFacts
+	Recipient      string // fixture receiver address
+	Conversations  []Conversation
+	Messages       []RuntimeMessage // seq order
+	Documents      []RuntimeDocument
+	LockHash       string
 }
 
 var (
@@ -163,12 +166,12 @@ func Load(fsys fs.FS, root string) (*Scenario, error) {
 	if err != nil {
 		return nil, err
 	}
-	lockHash, err := VerifiedLock(fsys, root)
+	lockHash, err := VerifiedLock(fsys, root, sf.ID, sf.Revision)
 	if err != nil {
 		return nil, err
 	}
 	return &Scenario{
-		ID: sf.ID, Name: sf.Name, Version: sf.Version, Case: sf.Case,
+		ID: sf.ID, Name: sf.Name, Revision: sf.Revision, GoverningSOWID: sf.GoverningSOWID, Case: sf.Case,
 		Recipient: sf.Receiver.FixtureTo, Conversations: mf.Conversations,
 		Messages: messages, Documents: documents, LockHash: lockHash,
 	}, nil
@@ -221,9 +224,33 @@ func ComputeLock(fsys fs.FS, root string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// VerifiedLock computes the content digest and compares it with
-// corpus.lock (bare hex digest, prompt8 format).
-func VerifiedLock(fsys fs.FS, root string) (string, error) {
+// LockVersion is the current corpus.lock format version.
+const LockVersion = 2
+
+// DigestAlgorithm identifies the content-digest algorithm recorded in
+// the lock. Changing the algorithm is a new versioned scheme, never a
+// silent substitution.
+const DigestAlgorithm = "sha256-sorted-paths-v1"
+
+// FormatLock renders a v2 corpus.lock recording scenario identity and
+// content integrity as separate fields.
+func FormatLock(scenarioID string, revision int, digest string) string {
+	return fmt.Sprintf("lock_version: %d\nscenario_id: %s\nscenario_revision: %d\ndigest_algorithm: %s\ncontent_digest: %s\n",
+		LockVersion, scenarioID, revision, DigestAlgorithm, digest)
+}
+
+type lockFile struct {
+	LockVersion      int    `yaml:"lock_version"`
+	ScenarioID       string `yaml:"scenario_id"`
+	ScenarioRevision int    `yaml:"scenario_revision"`
+	DigestAlgorithm  string `yaml:"digest_algorithm"`
+	ContentDigest    string `yaml:"content_digest"`
+}
+
+// VerifiedLock computes the content digest and verifies corpus.lock
+// (v2) agrees on scenario ID, revision, algorithm, and digest. The
+// digest proves integrity only; it is never the scenario identity.
+func VerifiedLock(fsys fs.FS, root string, scenarioID string, revision int) (string, error) {
 	computed, err := ComputeLock(fsys, root)
 	if err != nil {
 		return "", err
@@ -232,9 +259,19 @@ func VerifiedLock(fsys fs.FS, root string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("benchmark: read corpus.lock: %w", err)
 	}
-	want := strings.TrimSpace(string(recorded))
-	if want != computed {
-		return "", fmt.Errorf("benchmark: corpus.lock mismatch: recorded %s, computed %s (regenerate the lock after intentional corpus edits)", want, computed)
+	var lf lockFile
+	if err := yaml.Unmarshal(recorded, &lf); err != nil {
+		return "", fmt.Errorf("benchmark: parse corpus.lock: %w", err)
+	}
+	switch {
+	case lf.LockVersion != LockVersion:
+		return "", fmt.Errorf("benchmark: corpus.lock version %d unsupported (want %d); regenerate the lock", lf.LockVersion, LockVersion)
+	case lf.ScenarioID != scenarioID || lf.ScenarioRevision != revision:
+		return "", fmt.Errorf("benchmark: corpus.lock identity %s/rev%d does not match scenario.yaml %s/rev%d", lf.ScenarioID, lf.ScenarioRevision, scenarioID, revision)
+	case lf.DigestAlgorithm != DigestAlgorithm:
+		return "", fmt.Errorf("benchmark: corpus.lock digest_algorithm %q unsupported (want %q)", lf.DigestAlgorithm, DigestAlgorithm)
+	case lf.ContentDigest != computed:
+		return "", fmt.Errorf("benchmark: corpus.lock content_digest mismatch: recorded %s, computed %s (create a new scenario revision for intentional content changes)", lf.ContentDigest, computed)
 	}
 	return computed, nil
 }
@@ -251,8 +288,8 @@ func validateScenarioFile(sf *scenarioFile) error {
 	if strings.TrimSpace(sf.Name) == "" {
 		return fmt.Errorf("benchmark: scenario name is required")
 	}
-	if sf.Version < 1 {
-		return fmt.Errorf("benchmark: scenario version must be >= 1")
+	if sf.Revision < 1 {
+		return fmt.Errorf("benchmark: scenario revision must be >= 1")
 	}
 	c := &sf.Case
 	for field, v := range map[string]string{
@@ -410,11 +447,14 @@ func loadCorrespondence(fsys fs.FS, root string, sf *scenarioFile, mf *manifestF
 		if !ok {
 			return nil, fmt.Errorf("benchmark: correspondence/%s conversation %q not in manifest", e.Name(), fm.Conversation)
 		}
-		if fm.SenderRole != conv.SenderRole {
+		if fm.Direction == "inbound" && fm.SenderRole != conv.SenderRole {
 			return nil, fmt.Errorf("benchmark: correspondence/%s sender_role %q != conversation %s role %q", e.Name(), fm.SenderRole, conv.ID, conv.SenderRole)
 		}
-		if fm.Direction != "inbound" {
-			return nil, fmt.Errorf("benchmark: correspondence/%s direction %q invalid (only inbound in this increment)", e.Name(), fm.Direction)
+		if fm.Direction != "inbound" && fm.Direction != "outbound" {
+			return nil, fmt.Errorf("benchmark: correspondence/%s direction %q invalid (want inbound or outbound)", e.Name(), fm.Direction)
+		}
+		if fm.Direction == "outbound" && fm.SenderRole != mf.RecipientRole {
+			return nil, fmt.Errorf("benchmark: correspondence/%s outbound sender_role %q must equal the recipient role %q", e.Name(), fm.SenderRole, mf.RecipientRole)
 		}
 		if strings.TrimSpace(fm.Subject) == "" || body == "" {
 			return nil, fmt.Errorf("benchmark: correspondence/%s subject and body are required", e.Name())
@@ -430,10 +470,14 @@ func loadCorrespondence(fsys fs.FS, root string, sf *scenarioFile, mf *manifestF
 		if runes := []rune(snippet); len(runes) > 120 {
 			snippet = string(runes[:120])
 		}
+		from, to := sf.SenderRoles[fm.SenderRole].FixtureFrom, sf.Receiver.FixtureTo
+		if fm.Direction == "outbound" {
+			from, to = sf.Receiver.FixtureTo, sf.Case.ClientContact
+		}
 		messages = append(messages, RuntimeMessage{
 			ID: fm.ID, Seq: fm.Seq, ConversationID: fm.Conversation,
-			SenderRole: fm.SenderRole, From: sf.SenderRoles[fm.SenderRole].FixtureFrom,
-			To: sf.Receiver.FixtureTo, Subject: fm.Subject, Snippet: snippet,
+			SenderRole: fm.SenderRole, From: from,
+			To: to, Subject: fm.Subject, Snippet: snippet,
 			Body: body, ReceivedAt: receivedAt,
 		})
 	}

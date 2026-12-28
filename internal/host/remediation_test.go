@@ -342,7 +342,7 @@ func TestConcurrentAddRunEventUsesAtomicSequence(t *testing.T) {
 func TestSeedDemoRefusesNonLocalDatabase(t *testing.T) {
 	gw := newGoldenWorld(t)
 	gw.host.Cfg.LocalDB = false
-	if err := gw.host.SeedDemo(context.Background()); err == nil {
+	if err := gw.host.SeedDemo(context.Background(), mustCorpusScenario()); err == nil {
 		t.Fatal("SeedDemo accepted a non-local database")
 	}
 }

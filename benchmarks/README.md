@@ -75,3 +75,42 @@ records: the live ingestion path (`SyncGmail`) remains provider-only.
 Local fixture seeding (`SeedDemo`) is explicitly synthetic, local-only,
 and refuses non-local databases.
 
+
+## Scenario identity (id / revision / digest)
+
+Three distinct concepts, never conflated:
+
+- `scenario_id` — stable logical identity (`scenario.yaml: id`).
+- `scenario_revision` — explicitly versioned immutable revision
+  (`scenario.yaml: revision`). A released revision's bytes never
+  change; any canonical edit requires bumping the revision and
+  regenerating `corpus.lock`.
+- `content_digest` — SHA-256 over sorted relative paths + exact file
+  bytes (excluding `corpus.lock`), recorded in lock v2 with the
+  scenario ID, revision, and algorithm name. The digest proves
+  integrity of one revision's bytes; it is not the scenario identity,
+  and historical delivery records keep the triple they were written
+  under (`chase_corpus_sends.scenario_id/scenario_revision` nullable
+  for pre-identity rows; new rows always carry the full triple).
+  Same ID+revision with different bytes is rejected fail-closed.
+
+To revise a scenario: edit files → bump `revision` → regenerate locks
+(`UPDATE_BENCHMARK_LOCK=1 go test ./internal/benchmark/ -run TestWriteScenarioLocks`).
+
+## Deterministic execution
+
+Benchmark worlds run only with local deterministic provider fakes
+(live modes fail closed in the runner). Each execution produces a
+normalized result snapshot classified by a positive allowlist:
+stable fields (identity triple, runner/registry versions, assertion
+outcomes, bound conversations, evidence source identities with
+hashes/pages/sections, retrieval ranking, invoice states, blocked
+reason) enter the result digest; volatile fields (durations,
+timestamps, generated IDs) are recorded in evidence logs but excluded.
+Unclassified fields fail normalization. `task benchmark:determinism`
+runs each scenario twice in independently reset worlds and compares
+digests. Box remains the authoritative source Core verifies against;
+Pinecone is discovery-only — contract suites run as
+`task benchmark:contracts` with distinct `LOCAL CONTRACT PASS` /
+`PRODUCTION ADAPTER TEST PASS` labels, and live verification stays
+`NOT RUN` per `docs/benchmark-live-conformance.md`.

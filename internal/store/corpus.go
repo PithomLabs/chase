@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -70,22 +71,32 @@ func GetGmailRefreshCiphertextForRole(ctx context.Context, q Queryer, tenantID, 
 	return ciphertext, keyVersion, err
 }
 
+// ErrScenarioRevisionConflict is returned when content for an existing
+// (scenario_id, scenario_revision) differs from the recorded digest.
+// The author must create a new scenario revision; existing rows are
+// never rewritten.
+var ErrScenarioRevisionConflict = errors.New("store: scenario revision content conflict")
+
 // CorpusSendSeed is one manifest row to persist for a delivery run.
 type CorpusSendSeed struct {
-	Seq             int
-	SenderRole      string
-	SenderEmail     string
-	Recipient       string
-	Subject         string
-	ThreadGroup     string
-	EffectID        string
-	MessageIDHeader string
+	ScenarioID       string
+	ScenarioRevision int
+	Seq              int
+	SenderRole       string
+	SenderEmail      string
+	Recipient        string
+	Subject          string
+	ThreadGroup      string
+	EffectID         string
+	MessageIDHeader  string
 }
 
 // CorpusSend is one durable per-message delivery attempt row.
 type CorpusSend struct {
 	TenantID          string
 	ManifestHash      string
+	ScenarioID        *string
+	ScenarioRevision  *int
 	Generation        int
 	Seq               int
 	SenderRole        string
@@ -106,14 +117,33 @@ type CorpusSend struct {
 
 // EnsureCorpusRun inserts pending rows for a delivery generation
 // without disturbing rows that already exist (resume-safe).
-func EnsureCorpusRun(ctx context.Context, e Execer, tenantID, manifestHash string, generation int, seeds []CorpusSendSeed) error {
+func EnsureCorpusRun(ctx context.Context, e DB, tenantID, manifestHash string, generation int, seeds []CorpusSendSeed) error {
+	for _, s := range seeds {
+		if s.ScenarioID == "" || s.ScenarioRevision < 1 {
+			return errors.New("store: corpus send seed must carry complete scenario identity (scenario_id + revision)")
+		}
+	}
+	if len(seeds) > 0 {
+		first := seeds[0]
+		var existing string
+		err := e.QueryRow(ctx, `SELECT manifest_hash FROM chase_corpus_sends
+WHERE tenant_id = $1 AND scenario_id = $2 AND scenario_revision = $3 LIMIT 1`,
+			tenantID, first.ScenarioID, first.ScenarioRevision).Scan(&existing)
+		if err == nil && existing != manifestHash {
+			return fmt.Errorf("%w: %s revision %d already recorded with digest %s, refusing digest %s; create a new scenario revision",
+				ErrScenarioRevisionConflict, first.ScenarioID, first.ScenarioRevision, existing, manifestHash)
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+	}
 	for _, s := range seeds {
 		if _, err := e.Exec(ctx, `
 INSERT INTO chase_corpus_sends
-(tenant_id, manifest_hash, generation, seq, sender_role, sender_email, recipient, subject, thread_group, effect_id, message_id_header, status)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'pending')
+(tenant_id, manifest_hash, scenario_id, scenario_revision, generation, seq, sender_role, sender_email, recipient, subject, thread_group, effect_id, message_id_header, status)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'pending')
 ON CONFLICT (tenant_id, effect_id) DO NOTHING`,
-			tenantID, manifestHash, generation, s.Seq, s.SenderRole, s.SenderEmail,
+			tenantID, manifestHash, s.ScenarioID, s.ScenarioRevision, generation, s.Seq, s.SenderRole, s.SenderEmail,
 			s.Recipient, s.Subject, s.ThreadGroup, s.EffectID, s.MessageIDHeader); err != nil {
 			return err
 		}
@@ -137,7 +167,7 @@ func LatestCorpusGeneration(ctx context.Context, q Queryer, tenantID, manifestHa
 // ListCorpusSends returns one generation's rows in manifest order.
 func ListCorpusSends(ctx context.Context, q Queryer, tenantID, manifestHash string, generation int) ([]CorpusSend, error) {
 	rows, err := q.Query(ctx, `
-SELECT tenant_id, manifest_hash, generation, seq, sender_role, sender_email, recipient,
+SELECT tenant_id, manifest_hash, scenario_id, scenario_revision, generation, seq, sender_role, sender_email, recipient,
        subject, thread_group, effect_id, message_id_header, status,
        provider_message_id, provider_thread_id, detail, attempt_count, created_at, updated_at
 FROM chase_corpus_sends
@@ -150,7 +180,7 @@ ORDER BY seq`, tenantID, manifestHash, generation)
 	var out []CorpusSend
 	for rows.Next() {
 		var r CorpusSend
-		if err := rows.Scan(&r.TenantID, &r.ManifestHash, &r.Generation, &r.Seq, &r.SenderRole,
+		if err := rows.Scan(&r.TenantID, &r.ManifestHash, &r.ScenarioID, &r.ScenarioRevision, &r.Generation, &r.Seq, &r.SenderRole,
 			&r.SenderEmail, &r.Recipient, &r.Subject, &r.ThreadGroup, &r.EffectID, &r.MessageIDHeader,
 			&r.Status, &r.ProviderMessageID, &r.ProviderThreadID, &r.Detail, &r.AttemptCount,
 			&r.CreatedAt, &r.UpdatedAt); err != nil {

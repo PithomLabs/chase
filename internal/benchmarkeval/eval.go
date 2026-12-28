@@ -50,7 +50,9 @@ type EvidenceRef struct {
 	Relationship string
 	BoxFileID    string
 	BoxVersionID string
+	ContentHash  string
 	Page         int
+	Section      string
 }
 
 // VerifiedDocument is one verified source-document record as observed.
