@@ -13,7 +13,8 @@ const blockedFallbacks = {
   gmail_decision_pending: 'Gmail sending is disabled — Owner must choose Option A (real send) or Option B (no-send demo).',
   gmail_not_applied: 'Gmail did not accept the message — nothing was sent. Start a new review to prepare a fresh approval.',
   evidence_check_unavailable: 'Supporting document check could not complete — try again.',
-  client_correspondence_unmatched: 'No correspondence from the authorized client sender — owner review required.'
+  client_correspondence_unmatched: 'No correspondence from the authorized client sender — owner review required.',
+  agent_empty_draft: 'Generated response was empty — start a new review.'
 };
 const stepLabels = {
   'gmail.retrieving': 'Reading client email',

@@ -98,6 +98,7 @@ func (h *Host) registerRoutes() {
 	mux.HandleFunc("POST /internal/agent/evidence/search", h.handleAgentEvidenceSearch)
 	mux.HandleFunc("POST /internal/agent/draft", h.handleAgentDraft)
 	mux.HandleFunc("POST /internal/agent/proposal", h.handleAgentProposal)
+	mux.HandleFunc("POST /internal/agent/runs/fail", h.handleAgentRunFail)
 	mux.HandleFunc("POST /internal/service-token/consume", h.handleServiceTokenConsume)
 	mux.HandleFunc("POST /webhooks/stripe", h.handleStripeWebhook)
 	mux.HandleFunc("POST /webhooks/resend", h.handleResendWebhook)
@@ -440,7 +441,7 @@ func (h *Host) handleAgentPoll(w http.ResponseWriter, r *http.Request) {
 			runToken, serr := h.Tokens.Sign(security.CoreTokenClaims{
 				Tenant: claims.Tenant, Subject: security.ComponentAgent,
 				Audience: security.AudienceAgentRun, RunID: run.ID,
-				Operations: []string{"agent.context.read", "agent.evidence.search", "agent.draft", "agent.proposal.submit"},
+				Operations: []string{"agent.context.read", "agent.evidence.search", "agent.draft", "agent.proposal.submit", "agent.run.fail"},
 				ExpiresAt:  time.Now().Add(5 * time.Minute).Unix(),
 			})
 			if serr != nil {
@@ -601,20 +602,84 @@ func (h *Host) handleAgentEvidenceSearch(w http.ResponseWriter, r *http.Request)
 // evidence transaction, on a detached bounded context so a cancelling
 // client cannot lose the failure record. detail carries only safe
 // classification codes; empty detail uses the public blocked message.
-func (h *Host) persistRunFailure(ctx context.Context, tenant, runID, step, code, detail string) {
+// persistRunFailure atomically transitions an ACTIVE run to failed
+// and records its blocked event (guarded; an already-terminal run is
+// left untouched). A persistence failure is returned so callers never
+// report a run as blocked when its terminal state was not recorded;
+// the run then remains active and truthfully reclaimable/reportable
+// through its normal lifecycle instead of appearing blocked.
+func (h *Host) persistRunFailure(ctx context.Context, tenant, runID, step, code, detail string) error {
 	if detail == "" {
 		detail = domain.BlockedMessage(code)
 	}
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := store.InTenantTx(dctx, h.Pool, tenant, func(db store.DB) error {
-		if _, err := store.FailRun(dctx, db, tenant, runID, code); err != nil {
+	err := store.InTenantTx(dctx, h.Pool, tenant, func(db store.DB) error {
+		transitioned, err := store.FailRunIfActive(dctx, db, tenant, runID, code)
+		if err != nil {
 			return err
 		}
+		if !transitioned {
+			return fmt.Errorf("run %s is not active; terminal state unchanged", runID)
+		}
 		return store.AddRunEvent(dctx, db, tenant, runID, step, "blocked", detail)
-	}); err != nil {
+	})
+	if err != nil {
 		slog.Error("persist run failure failed", "run_id", runID, "step", step, "code", code, "error", err)
+		return err
 	}
+	return nil
+}
+
+// handleAgentRunFail records an agent-reported permanent failure as a
+// terminal blocked run. Only allowlisted codes are accepted; the
+// transition is guarded (409 when the run is no longer active) and
+// atomic with the blocked event, so a run is never reported blocked
+// unless that terminal state was persisted.
+func (h *Host) handleAgentRunFail(w http.ResponseWriter, r *http.Request) {
+	claims, err := h.runClaims(r, "agent.run.fail")
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, err)
+		return
+	}
+	var in struct {
+		Code string `json:"code"`
+	}
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var step, blocked string
+	switch in.Code {
+	case "no_client_facts":
+		step, blocked = domain.StepCorrespondencePreflight, domain.BlockedClientCorrespondenceUnmatched
+	case "empty_draft":
+		step, blocked = domain.StepProposalDrafting, domain.BlockedAgentEmptyDraft
+	default:
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("unknown agent failure code %q", in.Code))
+		return
+	}
+	transitioned := false
+	err = store.InTenantTx(r.Context(), h.Pool, claims.Tenant, func(db store.DB) error {
+		ok, err := store.FailRunIfActive(r.Context(), db, claims.Tenant, claims.RunID, blocked)
+		if err != nil {
+			return err
+		}
+		transitioned = ok
+		if !ok {
+			return nil
+		}
+		return store.AddRunEvent(r.Context(), db, claims.Tenant, claims.RunID, step, "blocked", domain.BlockedMessage(blocked))
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !transitioned {
+		writeErr(w, http.StatusConflict, fmt.Errorf("run is not active"))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"failed": true})
 }
 
 func (h *Host) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
@@ -678,11 +743,21 @@ func (h *Host) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
 			Prompt: prompt.String(), Evidence: passages, InvoiceRef: inv.Number,
 		})
 		if err != nil {
+			var ce *providers.ProviderCallError
+			if errors.As(err, &ce) && ce.Code == "inference_empty_response" {
+				return app.ErrAgentEmptyDraft
+			}
 			return err
+		}
+		if strings.TrimSpace(out.Subject) == "" || strings.TrimSpace(out.Body) == "" {
+			return app.ErrAgentEmptyDraft
 		}
 		return providers.ValidateInferenceResponse(out)
 	})
 	if err != nil {
+		if errors.Is(err, app.ErrAgentEmptyDraft) {
+			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedAgentEmptyDraft, "")
+		}
 		writeErr(w, statusForError(err), err)
 		return
 	}
@@ -947,6 +1022,8 @@ func statusForError(err error) int {
 	case errors.Is(err, app.ErrEvidenceCheckUnavailable):
 		return http.StatusBadGateway
 	case errors.Is(err, app.ErrClientCorrespondenceUnmatched):
+		return http.StatusUnprocessableEntity
+	case errors.Is(err, app.ErrAgentEmptyDraft):
 		return http.StatusUnprocessableEntity
 	case errors.Is(err, domain.ErrInvalidProposal), errors.Is(err, domain.ErrInvalidApprovalPayload),
 		errors.Is(err, domain.ErrEscalationReasonRequired), errors.Is(err, domain.ErrUnverifiedEvidence),

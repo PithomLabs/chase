@@ -24,6 +24,10 @@ var (
 	ErrRunNotActive             = errors.New("app: agent run not active")
 	ErrGmailUnavailable         = errors.New("app: gmail authorization unavailable")
 	ErrGmailNoCorrespondence    = errors.New("app: no Gmail correspondence for case")
+
+	// ErrAgentEmptyDraft marks an empty inference draft. Core terminates
+	// the run with agent_empty_draft instead of letting it reclaim-loop.
+	ErrAgentEmptyDraft = errors.New("app: inference returned an empty draft")
 )
 
 type Service struct {
@@ -405,7 +409,10 @@ func classifyEvidenceErr(err error) (string, bool) {
 		case "box_extraction_failed":
 			return "extraction_failed", false
 		case "token_rejected", "token_replay_rejected":
-			return "provider_auth", true
+			// A rejected/replayed service token is a definite
+			// not-applied auth failure, never transient (mirrors
+			// retryableProviderCode).
+			return "provider_auth", false
 		case "replay_unavailable":
 			return "replay_unavailable", true
 		case "timeout":

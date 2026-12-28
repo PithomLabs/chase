@@ -251,6 +251,16 @@ func (c *InferenceClient) Draft(ctx context.Context, req InferenceRequest) (Infe
 		return out, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var env struct {
+			Error string `json:"error"`
+			Code  string `json:"code"`
+		}
+		if json.Unmarshal(resp.Body, &env) == nil && env.Code != "" {
+			return out, &ProviderCallError{
+				Op: "inference", Code: env.Code, Status: resp.StatusCode,
+				Retryable: retryableProviderCode(env.Code, resp.StatusCode),
+			}
+		}
 		return out, &ProviderHTTPError{Op: "inference", Status: resp.StatusCode, Body: string(resp.Body)}
 	}
 	if err := json.Unmarshal(resp.Body, &out); err != nil {

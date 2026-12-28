@@ -334,6 +334,20 @@ UPDATE chase_agent_runs SET status = $1, updated_at = now()
 WHERE tenant_id = $2 AND id = $3`, status, tenantID, runID)
 }
 
+// FailRunIfActive transitions a run to failed only from an active
+// state (claimed/running), atomically with the caller's event write
+// in the same transaction. transitioned=false means the run was
+// already terminal and no blocked event may be recorded for it.
+func FailRunIfActive(ctx context.Context, e Execer, tenantID, runID, code string) (bool, error) {
+	n, err := e.Exec(ctx, `
+UPDATE chase_agent_runs SET status = 'failed', error_code = $3, updated_at = now()
+WHERE tenant_id = $1 AND id = $2 AND status IN ('claimed','running')`, tenantID, runID, code)
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
 func FailRun(ctx context.Context, e Execer, tenantID, runID, code string) (int64, error) {
 	return e.Exec(ctx, `
 UPDATE chase_agent_runs SET status = 'failed', error_code = $1, updated_at = now()

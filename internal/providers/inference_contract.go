@@ -39,9 +39,14 @@ func ValidateInferenceRequest(req InferenceRequest) error {
 	return nil
 }
 
+// ErrInferenceEmptyResponse marks an inference response with an empty
+// subject or body. Workers map it to the inference_empty_response
+// envelope code so Core can terminate the run deterministically.
+var ErrInferenceEmptyResponse = fmt.Errorf("inference: subject and body required")
+
 func ValidateInferenceResponse(resp InferenceResponse) error {
 	if strings.TrimSpace(resp.Subject) == "" || strings.TrimSpace(resp.Body) == "" {
-		return fmt.Errorf("inference: subject and body required")
+		return fmt.Errorf("%w", ErrInferenceEmptyResponse)
 	}
 	if len(resp.Subject) > MaxInferenceSubjectBytes {
 		return fmt.Errorf("inference: subject exceeds %d bytes", MaxInferenceSubjectBytes)

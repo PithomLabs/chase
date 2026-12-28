@@ -52,19 +52,20 @@ type workerErrorEnvelope struct {
 }
 
 var workerCodeMessages = map[string]string{
-	"box_root_required":     "tenant document root is not configured",
-	"box_metadata_mismatch": "document metadata does not match the registered source",
-	"box_outside_root":      "document is outside the registered tenant root",
-	"box_extraction_failed": "document text could not be extracted",
-	"upstream_http_4xx":     "upstream provider rejected the request",
-	"upstream_http_429":     "upstream provider rate limited the request",
-	"upstream_http_5xx":     "upstream provider failed",
-	"timeout":               "provider check timed out",
-	"transport_error":       "provider connection failed",
-	"internal_error":        "provider check failed",
-	"token_rejected":        "service token rejected",
-	"token_replay_rejected": "service token replay rejected",
-	"replay_unavailable":    "token replay authority unavailable",
+	"box_root_required":        "tenant document root is not configured",
+	"box_metadata_mismatch":    "document metadata does not match the registered source",
+	"box_outside_root":         "document is outside the registered tenant root",
+	"box_extraction_failed":    "document text could not be extracted",
+	"upstream_http_4xx":        "upstream provider rejected the request",
+	"upstream_http_429":        "upstream provider rate limited the request",
+	"upstream_http_5xx":        "upstream provider failed",
+	"timeout":                  "provider check timed out",
+	"transport_error":          "provider connection failed",
+	"internal_error":           "provider check failed",
+	"inference_empty_response": "inference returned an empty draft",
+	"token_rejected":           "service token rejected",
+	"token_replay_rejected":    "service token replay rejected",
+	"replay_unavailable":       "token replay authority unavailable",
 }
 
 func writeWorkerError(w http.ResponseWriter, status int, code string) {
@@ -462,6 +463,10 @@ func (s *InferenceServer) Handler() http.Handler {
 			return
 		}
 		if err := ValidateInferenceResponse(out); err != nil {
+			if errors.Is(err, ErrInferenceEmptyResponse) {
+				writeWorkerError(w, http.StatusBadGateway, "inference_empty_response")
+				return
+			}
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 			return
 		}

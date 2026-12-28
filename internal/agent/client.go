@@ -156,6 +156,20 @@ func (c *Client) ExecuteRun(ctx context.Context, assignment *PollResponse) (Exec
 	}
 	proposal, err := buildProposal(caseCtx, search.Candidates, draft, runID)
 	if err != nil {
+		// Permanent agent-side failures are reported to Core as
+		// terminal so the run blocks deterministically instead of
+		// reclaim-looping with no visible cause. Reporting is
+		// best-effort: the original error is always returned.
+		code := ""
+		switch {
+		case errors.Is(err, errNoClientFacts):
+			code = "no_client_facts"
+		case errors.Is(err, errEmptyDraft):
+			code = "empty_draft"
+		}
+		if code != "" {
+			_ = c.post(ctx, "/internal/agent/runs/fail", token, map[string]any{"code": code}, nil)
+		}
 		return zero, err
 	}
 	var submitted app.AgentProposalResponse
