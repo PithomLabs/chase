@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -76,6 +77,11 @@ func buildDeploymentPlan(m *ownerconfig.Manifest, manifestPath string, values ma
 		"pinecone-ensure-index-and-upsert:" + strings.TrimSpace(firstNonEmpty(values["CHASE_TENANT_ID"], "unconfigured")),
 		"stripe-ensure-saas-price",
 	}
+	bindings, err := deploymentBindings()
+	if err != nil {
+		return ownerapproval.Plan{}, err
+	}
+	seedActions = append(seedActions, bindings...)
 	return ownerapproval.NormalizePlan(ownerapproval.Plan{
 		Version: ownerapproval.PlanVersion, Profile: "live",
 		IssuedAt: issued, ExpiresAt: expires, Targets: targets,
@@ -83,6 +89,71 @@ func buildDeploymentPlan(m *ownerconfig.Manifest, manifestPath string, values ma
 		Migrations: names, SecretKeys: secretKeys, SeedActions: seedActions,
 		ConfigFingerprint: fp,
 	}), nil
+}
+
+// deploymentBindings returns digest-covered seed-action entries that
+// cryptographically bind the deployment plan to the exact source
+// snapshot and, when present in the working tree, to the finalized
+// execution plan and evidence manifest. Generation and every later
+// authorization rebuild derive identical entries, so
+// VerifyPlanUnchanged passes only for the approved snapshot.
+//
+// Source identity comes from git (HEAD + tree) or, for archive
+// snapshots without .git, from the CHASE_SOURCE_COMMIT /
+// CHASE_SOURCE_TREE environment pair (both-or-none). The plan and
+// manifest artifacts are bound only as a pair: exactly one present is
+// a hard error, neither present yields source-only binding (generic
+// tooling use outside a prompt10-style checkout).
+func deploymentBindings() ([]string, error) {
+	commit := strings.TrimSpace(os.Getenv("CHASE_SOURCE_COMMIT"))
+	tree := strings.TrimSpace(os.Getenv("CHASE_SOURCE_TREE"))
+	if (commit == "") != (tree == "") {
+		return nil, fmt.Errorf("deployment binding: CHASE_SOURCE_COMMIT and CHASE_SOURCE_TREE must be set together")
+	}
+	if commit == "" {
+		var err error
+		if commit, err = gitOutput("rev-parse", "HEAD"); err != nil {
+			return nil, fmt.Errorf("deployment binding: resolve HEAD: %w", err)
+		}
+		if tree, err = gitOutput("rev-parse", "HEAD^{tree}"); err != nil {
+			return nil, fmt.Errorf("deployment binding: resolve tree: %w", err)
+		}
+	}
+	entries := []string{"source-commit:" + commit, "source-tree:" + tree}
+	planRaw, planErr := os.ReadFile(filepath.Join("plans", "prompt10_plan.md"))
+	manRaw, manErr := os.ReadFile(filepath.Join("plans", "prompt10_evidence_manifest.json"))
+	planOK, manOK := planErr == nil, manErr == nil
+	if planOK != manOK {
+		return nil, fmt.Errorf("deployment binding: execution plan and evidence manifest must be present together")
+	}
+	if !planOK {
+		if !os.IsNotExist(planErr) {
+			return nil, fmt.Errorf("deployment binding: read execution plan: %w", planErr)
+		}
+		if !os.IsNotExist(manErr) {
+			return nil, fmt.Errorf("deployment binding: read evidence manifest: %w", manErr)
+		}
+		return entries, nil
+	}
+	entries = append(entries,
+		"execution-plan-sha256:"+hex.EncodeToString(sha256Sum(planRaw)),
+		"evidence-manifest-sha256:"+hex.EncodeToString(sha256Sum(manRaw)),
+		"evidence-manifest:"+string(manRaw),
+	)
+	return entries, nil
+}
+
+func sha256Sum(b []byte) []byte {
+	sum := sha256.Sum256(b)
+	return sum[:]
+}
+
+func gitOutput(args ...string) (string, error) {
+	out, err := exec.Command("git", args...).Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 func authorizeOperation(manifestPath, dir, profile, operation string) (*ownerconfig.Manifest, map[string]string, error) {
