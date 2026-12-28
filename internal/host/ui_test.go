@@ -20,6 +20,7 @@ func TestEmbeddedUIHasFourStatesAndSixBlockedReasons(t *testing.T) {
 		"Governing SOW ambiguous — no response can be authorized.",
 		"Approved message changed — previous approval is invalid.",
 		"Gmail send outcome UNKNOWN — do not retry automatically.",
+		"Supporting document check could not complete — try again.",
 	} {
 		if !strings.Contains(all, msg) {
 			t.Errorf("UI missing blocked message %q", msg)

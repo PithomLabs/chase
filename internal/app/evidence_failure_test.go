@@ -1,0 +1,71 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/pithomlabs/chase/internal/providers"
+)
+
+func TestClassifyEvidenceErr(t *testing.T) {
+	cases := []struct {
+		name      string
+		err       error
+		code      string
+		transient bool
+	}{
+		{"outside root", &providers.ProviderCallError{Op: "/v1/box/verify", Code: "box_outside_root", Status: 422}, "outside_root", false},
+		{"rate limited", &providers.ProviderCallError{Op: "/v1/box/verify", Code: "upstream_http_429", Status: 502}, "upstream_http_429", true},
+		{"replay unavailable", &providers.ProviderCallError{Op: "/v1/box/verify", Code: "replay_unavailable", Status: 503}, "replay_unavailable", true},
+		{"token rejected", &providers.ProviderCallError{Op: "/v1/box/verify", Code: "token_rejected", Status: 401}, "provider_auth", true},
+		{"upstream 503", &providers.ProviderHTTPError{Op: "box.metadata", Status: 503}, "upstream_http_5xx", true},
+		{"upstream 404", &providers.ProviderHTTPError{Op: "box.metadata", Status: 404}, "upstream_http_4xx", false},
+		{"deadline", context.DeadlineExceeded, "timeout", true},
+		{"wrapped timeout code", fmt.Errorf("wrap: %w", &providers.ProviderCallError{Code: "timeout", Status: 504}), "timeout", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, transient := classifyEvidenceErr(tc.err)
+			if code != tc.code || transient != tc.transient {
+				t.Fatalf("classify = %q/%v, want %q/%v", code, transient, tc.code, tc.transient)
+			}
+		})
+	}
+}
+
+func TestEvidenceFailureErrorIsMapping(t *testing.T) {
+	unavailable := newEvidenceFailureError(true, []EvidenceFailure{{Stage: "box_fetch", Code: "timeout", Candidate: 1}})
+	if !errors.Is(unavailable, ErrEvidenceCheckUnavailable) {
+		t.Fatal("unavailable error does not match ErrEvidenceCheckUnavailable")
+	}
+	if errors.Is(unavailable, ErrEvidenceUnverifiable) {
+		t.Fatal("unavailable error must not match ErrEvidenceUnverifiable")
+	}
+	deterministic := newEvidenceFailureError(false, []EvidenceFailure{{Stage: "box_validation", Code: "hash_mismatch", Candidate: 2}})
+	if !errors.Is(deterministic, ErrEvidenceUnverifiable) {
+		t.Fatal("deterministic error does not match ErrEvidenceUnverifiable")
+	}
+	if errors.Is(deterministic, ErrEvidenceCheckUnavailable) {
+		t.Fatal("deterministic error must not match ErrEvidenceCheckUnavailable")
+	}
+}
+
+func TestSummarizeEvidenceFailuresBounded(t *testing.T) {
+	var failures []EvidenceFailure
+	for i := 1; i <= 20; i++ {
+		failures = append(failures, EvidenceFailure{Stage: "box_fetch", Code: "upstream_http_5xx", Candidate: i})
+	}
+	summary := summarizeEvidenceFailures(failures)
+	if len(summary) > 500 {
+		t.Fatalf("summary length = %d, want <= 500: %q", len(summary), summary)
+	}
+	if !strings.Contains(summary, "c1:box_fetch/upstream_http_5xx") {
+		t.Fatalf("summary missing first failure: %q", summary)
+	}
+	if strings.Contains(summary, "c20:") {
+		t.Fatalf("summary not capped at 8 entries: %q", summary)
+	}
+}

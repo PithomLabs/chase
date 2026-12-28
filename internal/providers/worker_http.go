@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -43,6 +43,91 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// workerErrorEnvelope is the safe structured error contract between workers
+// and Core. Messages are fixed strings per code; raw backend/provider error
+// text (which can echo upstream bodies) is never returned.
+type workerErrorEnvelope struct {
+	Error string `json:"error"`
+	Code  string `json:"code"`
+}
+
+var workerCodeMessages = map[string]string{
+	"box_root_required":     "tenant document root is not configured",
+	"box_metadata_mismatch": "document metadata does not match the registered source",
+	"box_outside_root":      "document is outside the registered tenant root",
+	"box_extraction_failed": "document text could not be extracted",
+	"upstream_http_4xx":     "upstream provider rejected the request",
+	"upstream_http_429":     "upstream provider rate limited the request",
+	"upstream_http_5xx":     "upstream provider failed",
+	"timeout":               "provider check timed out",
+	"transport_error":       "provider connection failed",
+	"internal_error":        "provider check failed",
+	"token_rejected":        "service token rejected",
+	"token_replay_rejected": "service token replay rejected",
+	"replay_unavailable":    "token replay authority unavailable",
+}
+
+func writeWorkerError(w http.ResponseWriter, status int, code string) {
+	msg := workerCodeMessages[code]
+	if msg == "" {
+		msg = workerCodeMessages["internal_error"]
+		code = "internal_error"
+	}
+	writeJSON(w, status, workerErrorEnvelope{Error: msg, Code: code})
+}
+
+type workerAuthError struct {
+	status int
+	code   string
+}
+
+func (e *workerAuthError) Error() string { return "worker auth: " + e.code }
+
+func writeWorkerAuthError(w http.ResponseWriter, err error) {
+	var ae *workerAuthError
+	if errors.As(err, &ae) {
+		writeWorkerError(w, ae.status, ae.code)
+		return
+	}
+	writeWorkerError(w, http.StatusUnauthorized, "token_rejected")
+}
+
+// writeProviderError maps a backend error to a safe envelope. Deterministic
+// Box validation sentinels become non-retryable 422 codes; upstream HTTP,
+// timeout, and transport failures become retryable 502/504 codes.
+func writeProviderError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrBoxRootRequired):
+		writeWorkerError(w, http.StatusUnprocessableEntity, "box_root_required")
+	case errors.Is(err, ErrBoxMetadataMismatch):
+		writeWorkerError(w, http.StatusUnprocessableEntity, "box_metadata_mismatch")
+	case errors.Is(err, ErrBoxOutsideRoot):
+		writeWorkerError(w, http.StatusUnprocessableEntity, "box_outside_root")
+	case errors.Is(err, ErrBoxExtractionFailed):
+		writeWorkerError(w, http.StatusUnprocessableEntity, "box_extraction_failed")
+	default:
+		var httpErr *ProviderHTTPError
+		var netErr net.Error
+		switch {
+		case errors.As(err, &httpErr):
+			switch {
+			case httpErr.Status == http.StatusTooManyRequests:
+				writeWorkerError(w, http.StatusBadGateway, "upstream_http_429")
+			case httpErr.Status >= 500:
+				writeWorkerError(w, http.StatusBadGateway, "upstream_http_5xx")
+			default:
+				writeWorkerError(w, http.StatusBadGateway, "upstream_http_4xx")
+			}
+		case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
+			writeWorkerError(w, http.StatusGatewayTimeout, "timeout")
+		case errors.As(err, &netErr):
+			writeWorkerError(w, http.StatusBadGateway, "transport_error")
+		default:
+			writeWorkerError(w, http.StatusBadGateway, "internal_error")
+		}
+	}
+}
+
 func decodeBounded(w http.ResponseWriter, r *http.Request, out any) bool {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST only"})
@@ -77,21 +162,28 @@ func decodeBounded(w http.ResponseWriter, r *http.Request, out any) bool {
 
 func serviceClaims(r *http.Request, verifier *security.CoreTokenVerifier, replay ReplayChecker, audience, operation string) (security.CoreTokenClaims, error) {
 	if verifier == nil {
-		return security.CoreTokenClaims{}, fmt.Errorf("Core token verifier unavailable")
+		return security.CoreTokenClaims{}, &workerAuthError{status: http.StatusServiceUnavailable, code: "internal_error"}
 	}
 	tok := strings.TrimSpace(r.Header.Get(ServiceHeader))
 	if tok == "" {
-		return security.CoreTokenClaims{}, fmt.Errorf("Core token missing")
+		return security.CoreTokenClaims{}, &workerAuthError{status: http.StatusUnauthorized, code: "token_rejected"}
 	}
 	claims, err := verifier.Verify(r.Context(), tok, audience, operation)
 	if err != nil {
-		return security.CoreTokenClaims{}, err
+		return security.CoreTokenClaims{}, &workerAuthError{status: http.StatusUnauthorized, code: "token_rejected"}
 	}
 	if replay == nil {
-		return security.CoreTokenClaims{}, fmt.Errorf("Core token replay checker unavailable")
+		return security.CoreTokenClaims{}, &workerAuthError{status: http.StatusServiceUnavailable, code: "replay_unavailable"}
 	}
 	if err := replay.Check(r.Context(), tok, audience, operation); err != nil {
-		return security.CoreTokenClaims{}, err
+		switch {
+		case errors.Is(err, ErrReplayRejected):
+			return security.CoreTokenClaims{}, &workerAuthError{status: http.StatusUnauthorized, code: "token_replay_rejected"}
+		case errors.Is(err, ErrReplayUnavailable):
+			return security.CoreTokenClaims{}, &workerAuthError{status: http.StatusServiceUnavailable, code: "replay_unavailable"}
+		default:
+			return security.CoreTokenClaims{}, &workerAuthError{status: http.StatusServiceUnavailable, code: "replay_unavailable"}
+		}
 	}
 	return claims, nil
 }
@@ -135,7 +227,7 @@ func (s *ProviderServer) Handler() http.Handler {
 		var req BoxVerifyRequest
 		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "box.verify")
 		if err != nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			writeWorkerAuthError(w, err)
 			return
 		}
 		if !decodeBounded(w, r, &req) {
@@ -151,7 +243,7 @@ func (s *ProviderServer) Handler() http.Handler {
 		}
 		out, err := s.Box.Verify(r.Context(), req)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			writeProviderError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -160,7 +252,7 @@ func (s *ProviderServer) Handler() http.Handler {
 		var req BoxUploadIndexRequest
 		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "box.evidence-index")
 		if err != nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			writeWorkerAuthError(w, err)
 			return
 		}
 		if !decodeBounded(w, r, &req) {
@@ -176,7 +268,7 @@ func (s *ProviderServer) Handler() http.Handler {
 		}
 		out, err := s.Box.UploadIndex(r.Context(), req)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			writeProviderError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -185,7 +277,7 @@ func (s *ProviderServer) Handler() http.Handler {
 		var req PineconeUpsertRequest
 		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "pinecone.upsert")
 		if err != nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			writeWorkerAuthError(w, err)
 			return
 		}
 		if !decodeBounded(w, r, &req) {
@@ -207,7 +299,7 @@ func (s *ProviderServer) Handler() http.Handler {
 		}
 		out, err := s.Pinecone.Upsert(r.Context(), req)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			writeProviderError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -216,7 +308,7 @@ func (s *ProviderServer) Handler() http.Handler {
 		var req PineconeQueryRequest
 		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "pinecone.query")
 		if err != nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			writeWorkerAuthError(w, err)
 			return
 		}
 		if !decodeBounded(w, r, &req) {
@@ -238,7 +330,7 @@ func (s *ProviderServer) Handler() http.Handler {
 		}
 		out, err := s.Pinecone.Query(r.Context(), req)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			writeProviderError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -247,7 +339,7 @@ func (s *ProviderServer) Handler() http.Handler {
 		var req StripeCheckoutRequest
 		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "stripe.checkout")
 		if err != nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			writeWorkerAuthError(w, err)
 			return
 		}
 		if !decodeBounded(w, r, &req) {
@@ -263,7 +355,7 @@ func (s *ProviderServer) Handler() http.Handler {
 		}
 		out, err := s.Stripe.CreateCheckout(r.Context(), req)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			writeProviderError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -287,7 +379,7 @@ func (s *NotificationServer) Handler() http.Handler {
 		var req ResendRequest
 		claims, err := serviceClaims(r, s.Tokens, s.Replay, NotificationAudience, "resend.approval-needed")
 		if err != nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			writeWorkerAuthError(w, err)
 			return
 		}
 		if !decodeBounded(w, r, &req) {
@@ -323,7 +415,7 @@ func (s *NotificationServer) Handler() http.Handler {
 		}
 		out, err := s.Resend.SendApprovalNeeded(r.Context(), msg)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			writeProviderError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -346,7 +438,7 @@ func (s *InferenceServer) Handler() http.Handler {
 		var req InferenceRequest
 		claims, err := serviceClaims(r, s.Tokens, s.Replay, InferenceAudience, "infer")
 		if err != nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			writeWorkerAuthError(w, err)
 			return
 		}
 		if !decodeBounded(w, r, &req) {
@@ -366,7 +458,7 @@ func (s *InferenceServer) Handler() http.Handler {
 		}
 		out, err := s.Inference.Infer(r.Context(), req)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			writeProviderError(w, err)
 			return
 		}
 		if err := ValidateInferenceResponse(out); err != nil {

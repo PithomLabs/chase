@@ -177,7 +177,45 @@ type ProviderHTTPError struct {
 }
 
 func (e *ProviderHTTPError) Error() string {
-	return fmt.Sprintf("provider %s: HTTP %d: %s", e.Op, e.Status, e.Body)
+	// Body is retained for classification by status only; it must never be
+	// formatted into errors, events, or logs (it can carry provider internals).
+	return fmt.Sprintf("provider %s: HTTP %d", e.Op, e.Status)
+}
+
+// ProviderCallError is the typed result of a worker error envelope. Code is
+// a safe enum (never provider text); Retryable marks transient read-only
+// failures the client may retry with a fresh token.
+type ProviderCallError struct {
+	Op        string
+	Code      string
+	Status    int
+	Retryable bool
+}
+
+func (e *ProviderCallError) Error() string {
+	return fmt.Sprintf("provider %s: %s (HTTP %d)", e.Op, e.Code, e.Status)
+}
+
+// Deterministic Box validation failures. Workers map these to non-retryable
+// envelope codes; transient transport/upstream failures stay retryable.
+var (
+	ErrBoxRootRequired     = errors.New("box: tenant root folder required")
+	ErrBoxMetadataMismatch = errors.New("box: incomplete or mismatched file metadata")
+	ErrBoxOutsideRoot      = errors.New("box: file is outside the registered tenant root")
+	ErrBoxExtractionFailed = errors.New("box: page-preserving text extraction failed")
+)
+
+func retryableProviderCode(code string, status int) bool {
+	switch code {
+	case "box_root_required", "box_metadata_mismatch", "box_outside_root",
+		"box_extraction_failed", "token_rejected", "token_replay_rejected",
+		"tenant_mismatch", "bad_request", "unauthorized":
+		return false
+	case "timeout", "transport_error", "upstream_http_5xx", "upstream_http_429",
+		"replay_unavailable", "provider_unavailable", "internal_error":
+		return true
+	}
+	return status == 429 || status >= 500
 }
 
 // ProviderAuthError reports that Core could not obtain provider credentials

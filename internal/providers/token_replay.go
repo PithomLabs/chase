@@ -4,11 +4,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
+)
+
+// ErrReplayRejected means Core durably rejected the token (4xx consume).
+// ErrReplayUnavailable means the replay authority could not be reached or
+// failed transiently; workers surface it as retryable 503, never as a
+// token rejection.
+var (
+	ErrReplayRejected    = errors.New("providers: token replay rejected by Core")
+	ErrReplayUnavailable = errors.New("providers: token replay authority unavailable")
 )
 
 // ReplayChecker consumes a Core-issued token at the durable Core authority. It
@@ -29,7 +39,7 @@ type HTTPReplayChecker struct {
 
 func NewHTTPReplayChecker(coreURL string, client *http.Client) *HTTPReplayChecker {
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+		client = &http.Client{Timeout: 6 * time.Second}
 	}
 	return &HTTPReplayChecker{CoreURL: strings.TrimRight(strings.TrimSpace(coreURL), "/"), Client: client}
 }
@@ -54,12 +64,15 @@ func (c *HTTPReplayChecker) Check(ctx context.Context, token, audience, operatio
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := c.Client.Do(req)
 	if err != nil {
-		return fmt.Errorf("token replay check: %w", err)
+		return fmt.Errorf("%w: transport", ErrReplayUnavailable)
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("token replay rejected: HTTP %d", resp.StatusCode)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
 	}
-	return nil
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		return fmt.Errorf("%w: HTTP %d", ErrReplayRejected, resp.StatusCode)
+	}
+	return fmt.Errorf("%w: HTTP %d", ErrReplayUnavailable, resp.StatusCode)
 }

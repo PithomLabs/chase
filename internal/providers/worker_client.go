@@ -3,8 +3,11 @@ package providers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"strings"
+	"time"
 
 	sdk "github.com/PithomLabs/miniapp-studio/sdk"
 )
@@ -48,6 +51,16 @@ func (c *ProviderClient) doJSON(ctx context.Context, tenant, operation, path str
 		return fmt.Errorf("provider worker %s: %w", path, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var env struct {
+			Error string `json:"error"`
+			Code  string `json:"code"`
+		}
+		if json.Unmarshal(resp.Body, &env) == nil && env.Code != "" {
+			return &ProviderCallError{
+				Op: path, Code: env.Code, Status: resp.StatusCode,
+				Retryable: retryableProviderCode(env.Code, resp.StatusCode),
+			}
+		}
 		body := strings.TrimSpace(string(resp.Body))
 		if len(body) > 512 {
 			body = body[:512]
@@ -62,9 +75,77 @@ func (c *ProviderClient) doJSON(ctx context.Context, tenant, operation, path str
 	return nil
 }
 
+// readOnlyAttemptBudget bounds one attempt of a read-only provider call.
+// Retries mint a fresh Core token per attempt (doJSON signs per call) and
+// never reuse a consumed token.
+const readOnlyAttemptBudget = 18 * time.Second
+
+func readOnlyAttemptContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if dl, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(dl); remaining < readOnlyAttemptBudget {
+			return context.WithTimeout(ctx, remaining)
+		}
+	}
+	return context.WithTimeout(ctx, readOnlyAttemptBudget)
+}
+
+func readOnlyBudgetLeft(ctx context.Context) bool {
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return true
+	}
+	return time.Until(dl) > readOnlyAttemptBudget
+}
+
+func isRetryableProviderErr(err error) bool {
+	var ce *ProviderCallError
+	if errors.As(err, &ce) {
+		return ce.Retryable
+	}
+	var he *ProviderHTTPError
+	if errors.As(err, &he) {
+		return he.Status == 429 || he.Status >= 500
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne)
+}
+
+// doReadOnly executes a read-only provider call with at most one retry on
+// transient failures, bounded by the caller's overall deadline. Non-read
+// operations (checkout, sends, uploads) must not use this helper.
+func (c *ProviderClient) doReadOnly(ctx context.Context, tenant, operation, path string, in, out any) error {
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			if lastErr == nil || ctx.Err() != nil || !readOnlyBudgetLeft(ctx) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return lastErr
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+		actx, cancel := readOnlyAttemptContext(ctx)
+		err := c.doJSON(actx, tenant, operation, path, in, out)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if ctx.Err() != nil || !isRetryableProviderErr(err) {
+			break
+		}
+	}
+	return lastErr
+}
+
 func (c *ProviderClient) BoxVerify(ctx context.Context, req BoxVerifyRequest) (BoxVerifyResponse, error) {
 	var out BoxVerifyResponse
-	err := c.doJSON(ctx, req.TenantID, "box.verify", "/v1/box/verify", req, &out)
+	err := c.doReadOnly(ctx, req.TenantID, "box.verify", "/v1/box/verify", req, &out)
 	return out, err
 }
 
@@ -82,7 +163,7 @@ func (c *ProviderClient) PineconeUpsert(ctx context.Context, req PineconeUpsertR
 
 func (c *ProviderClient) PineconeQuery(ctx context.Context, req PineconeQueryRequest) (PineconeQueryResponse, error) {
 	var out PineconeQueryResponse
-	err := c.doJSON(ctx, req.TenantID, "pinecone.query", "/v1/pinecone/query", req, &out)
+	err := c.doReadOnly(ctx, req.TenantID, "pinecone.query", "/v1/pinecone/query", req, &out)
 	return out, err
 }
 

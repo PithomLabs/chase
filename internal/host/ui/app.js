@@ -11,7 +11,8 @@ const blockedFallbacks = {
   gmail_outcome_unknown: 'Gmail send outcome UNKNOWN — do not retry automatically.',
   gmail_no_correspondence: 'No Gmail correspondence found for this case — connect Gmail or sync the mailbox.',
   gmail_decision_pending: 'Gmail sending is disabled — Owner must choose Option A (real send) or Option B (no-send demo).',
-  gmail_not_applied: 'Gmail did not accept the message — nothing was sent. Start a new review to prepare a fresh approval.'
+  gmail_not_applied: 'Gmail did not accept the message — nothing was sent. Start a new review to prepare a fresh approval.',
+  evidence_check_unavailable: 'Supporting document check could not complete — try again.'
 };
 const stepLabels = {
   'gmail.retrieving': 'Reading client email',

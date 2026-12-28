@@ -87,10 +87,10 @@ func (b *LocalBoxOps) Verify(_ context.Context, req BoxVerifyRequest) (BoxVerify
 	key := req.BoxFileID + "@" + req.BoxVersionID
 	f, ok := b.files[key]
 	if !ok {
-		return BoxVerifyResponse{}, fmt.Errorf("local box: file %s@%s not found", req.BoxFileID, req.BoxVersionID)
+		return BoxVerifyResponse{}, fmt.Errorf("%w: local box file not found", ErrBoxMetadataMismatch)
 	}
 	if !b.isDescendantLocked(b.fileFolder[key], req.TenantRootID) {
-		return BoxVerifyResponse{}, fmt.Errorf("local box: file %s@%s outside tenant root", req.BoxFileID, req.BoxVersionID)
+		return BoxVerifyResponse{}, fmt.Errorf("%w: local box file outside tenant root", ErrBoxOutsideRoot)
 	}
 	return f, nil
 }
@@ -100,7 +100,7 @@ func (b *LocalBoxOps) UploadIndex(_ context.Context, req BoxUploadIndexRequest) 
 	allowed := b.isDescendantLocked(req.FolderID, req.TenantRootID)
 	b.mu.Unlock()
 	if !allowed {
-		return BoxUploadIndexResponse{}, fmt.Errorf("local box: upload folder outside tenant root")
+		return BoxUploadIndexResponse{}, fmt.Errorf("%w: local box upload folder outside tenant root", ErrBoxOutsideRoot)
 	}
 	sum := sha256.Sum256([]byte(req.Content))
 	fileID := "boxidx-" + hex.EncodeToString(sum[:6])

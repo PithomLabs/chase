@@ -68,6 +68,7 @@ const (
 	BlockedGmailNoCorrespondence    = "gmail_no_correspondence"
 	BlockedGmailDecisionPending     = "gmail_decision_pending"
 	BlockedGmailNotApplied          = "gmail_not_applied"
+	BlockedEvidenceCheckUnavailable = "evidence_check_unavailable"
 )
 
 // BlockedMessage returns the required user-facing message for a blocked reason.
@@ -93,6 +94,8 @@ func BlockedMessage(reason string) string {
 		return "Gmail sending is disabled — Owner must choose Option A (real send) or Option B (no-send demo)."
 	case BlockedGmailNotApplied:
 		return "Gmail did not accept the message — nothing was sent. Start a new review to prepare a fresh approval."
+	case BlockedEvidenceCheckUnavailable:
+		return "Supporting document check could not complete — try again."
 	default:
 		return "Blocked — Owner review required."
 	}

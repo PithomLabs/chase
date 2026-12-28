@@ -102,6 +102,8 @@ func (b *LiveBoxOps) bearer() string {
 }
 
 func (b *LiveBoxOps) getJSON(ctx context.Context, endpoint string, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
 	httpReq, err := newLiveRequest(ctx, http.MethodGet, endpoint, b.bearer(), nil, "")
 	if err != nil {
 		return err
@@ -124,14 +126,14 @@ func (b *LiveBoxOps) getJSON(ctx context.Context, endpoint string, out any) erro
 	return nil
 }
 
-func (b *LiveBoxOps) isDescendant(ctx context.Context, folderID, rootID string) bool {
+func (b *LiveBoxOps) isDescendant(ctx context.Context, folderID, rootID string) (bool, error) {
 	if folderID == "" || rootID == "" {
-		return false
+		return false, nil
 	}
 	cur := folderID
 	for depth := 0; depth < 32 && cur != ""; depth++ {
 		if cur == rootID {
-			return true
+			return true, nil
 		}
 		var meta struct {
 			ID     string `json:"id"`
@@ -142,22 +144,22 @@ func (b *LiveBoxOps) isDescendant(ctx context.Context, folderID, rootID string) 
 			} `json:"parent"`
 		}
 		if err := b.getJSON(ctx, b.BaseURL+"/folders/"+url.PathEscape(cur)+"?fields=id,type,parent", &meta); err != nil {
-			return false
+			return false, err
 		}
 		if meta.ID != cur || meta.Type != "folder" || meta.Parent.ID == "" || meta.Parent.ID == cur {
-			return false
+			return false, nil
 		}
 		cur = meta.Parent.ID
 	}
-	return false
+	return false, nil
 }
 
 func (b *LiveBoxOps) Verify(ctx context.Context, req BoxVerifyRequest) (BoxVerifyResponse, error) {
 	if req.TenantRootID == "" {
-		return BoxVerifyResponse{}, fmt.Errorf("box: tenant root folder required")
+		return BoxVerifyResponse{}, ErrBoxRootRequired
 	}
 	if req.BoxFileID == "" || req.BoxVersionID == "" {
-		return BoxVerifyResponse{}, fmt.Errorf("box: file and version required")
+		return BoxVerifyResponse{}, fmt.Errorf("%w: file and version required", ErrBoxMetadataMismatch)
 	}
 	var meta struct {
 		ID     string `json:"id"`
@@ -173,13 +175,19 @@ func (b *LiveBoxOps) Verify(ctx context.Context, req BoxVerifyRequest) (BoxVerif
 		return BoxVerifyResponse{}, err
 	}
 	if meta.ID != req.BoxFileID || meta.Type != "file" || meta.Parent.ID == "" {
-		return BoxVerifyResponse{}, fmt.Errorf("box: incomplete or mismatched file metadata")
+		return BoxVerifyResponse{}, ErrBoxMetadataMismatch
 	}
-	if !b.isDescendant(ctx, meta.Parent.ID, req.TenantRootID) {
-		return BoxVerifyResponse{}, fmt.Errorf("box: file is outside the registered tenant root")
+	descendant, derr := b.isDescendant(ctx, meta.Parent.ID, req.TenantRootID)
+	if derr != nil {
+		return BoxVerifyResponse{}, derr
+	}
+	if !descendant {
+		return BoxVerifyResponse{}, ErrBoxOutsideRoot
 	}
 	endpoint := b.BaseURL + "/files/" + url.PathEscape(req.BoxFileID) + "/content?version=" + url.QueryEscape(req.BoxVersionID)
-	httpReq, err := newLiveRequest(ctx, http.MethodGet, endpoint, b.bearer(), nil, "")
+	dctx, dcancel := context.WithTimeout(ctx, 7*time.Second)
+	defer dcancel()
+	httpReq, err := newLiveRequest(dctx, http.MethodGet, endpoint, b.bearer(), nil, "")
 	if err != nil {
 		return BoxVerifyResponse{}, err
 	}
@@ -197,10 +205,10 @@ func (b *LiveBoxOps) Verify(ctx context.Context, req BoxVerifyRequest) (BoxVerif
 	}
 	pages, err := pdftext.ExtractPages(raw)
 	if err != nil {
-		return BoxVerifyResponse{}, fmt.Errorf("box: page-preserving text extraction failed: %w", err)
+		return BoxVerifyResponse{}, fmt.Errorf("%w: %v", ErrBoxExtractionFailed, err)
 	}
 	if len(pages) == 0 {
-		return BoxVerifyResponse{}, fmt.Errorf("box: no text pages extracted")
+		return BoxVerifyResponse{}, ErrBoxExtractionFailed
 	}
 	sum := sha256.Sum256(raw)
 	return BoxVerifyResponse{
@@ -211,11 +219,18 @@ func (b *LiveBoxOps) Verify(ctx context.Context, req BoxVerifyRequest) (BoxVerif
 }
 
 func (b *LiveBoxOps) UploadIndex(ctx context.Context, req BoxUploadIndexRequest) (BoxUploadIndexResponse, error) {
-	if req.TenantRootID == "" || req.FolderID == "" || req.Name == "" {
-		return BoxUploadIndexResponse{}, fmt.Errorf("box: tenant root, folder and file name required")
+	if req.TenantRootID == "" {
+		return BoxUploadIndexResponse{}, ErrBoxRootRequired
 	}
-	if !b.isDescendant(ctx, req.FolderID, req.TenantRootID) {
-		return BoxUploadIndexResponse{}, fmt.Errorf("box: upload destination is outside the registered tenant root")
+	if req.FolderID == "" || req.Name == "" {
+		return BoxUploadIndexResponse{}, fmt.Errorf("%w: folder and file name required", ErrBoxMetadataMismatch)
+	}
+	descendant, derr := b.isDescendant(ctx, req.FolderID, req.TenantRootID)
+	if derr != nil {
+		return BoxUploadIndexResponse{}, derr
+	}
+	if !descendant {
+		return BoxUploadIndexResponse{}, ErrBoxOutsideRoot
 	}
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
@@ -382,6 +397,8 @@ func (p *LivePineconeOps) Upsert(ctx context.Context, req PineconeUpsertRequest)
 }
 
 func (p *LivePineconeOps) Query(ctx context.Context, req PineconeQueryRequest) (PineconeQueryResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	top := req.TopK
 	if top <= 0 {
 		top = 4

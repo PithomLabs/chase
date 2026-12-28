@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -538,9 +539,9 @@ func (h *Host) handleAgentContext(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		switch {
 		case errors.Is(err, app.ErrGmailUnavailable):
-			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepGmailRetrieving, domain.BlockedGmailExpired)
+			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepGmailRetrieving, domain.BlockedGmailExpired, "")
 		case errors.Is(err, app.ErrGmailNoCorrespondence):
-			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepGmailRetrieving, domain.BlockedGmailNoCorrespondence)
+			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepGmailRetrieving, domain.BlockedGmailNoCorrespondence, "")
 		}
 		writeErr(w, statusForError(err), err)
 		return
@@ -565,11 +566,28 @@ func (h *Host) handleAgentEvidenceSearch(w http.ResponseWriter, r *http.Request)
 		refs, serr = h.Service.SearchEvidence(r.Context(), db, claims.Tenant, claims.RunID, in.Query)
 		return serr
 	}); err != nil {
+		failures, unavailable := app.EvidenceFailuresFromError(err)
+		summary := app.SummarizeEvidenceFailures(failures)
+		detailFor := func(code string) string {
+			if summary == "" {
+				return ""
+			}
+			return domain.BlockedMessage(code) + " [" + summary + "]"
+		}
+		step := domain.StepEvidenceVerifying
+		for _, f := range failures {
+			if f.Stage == "pinecone_query" {
+				step = domain.StepEvidenceSearching
+				break
+			}
+		}
 		switch {
+		case errors.Is(err, app.ErrEvidenceCheckUnavailable) || unavailable:
+			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, step, domain.BlockedEvidenceCheckUnavailable, detailFor(domain.BlockedEvidenceCheckUnavailable))
 		case errors.Is(err, app.ErrNoEvidenceCandidate):
-			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepEvidenceSearching, domain.BlockedPineconeNoCandidate)
+			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepEvidenceSearching, domain.BlockedPineconeNoCandidate, "")
 		case errors.Is(err, app.ErrEvidenceUnverifiable):
-			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepEvidenceSearching, domain.BlockedBoxUnverifiable)
+			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepEvidenceVerifying, domain.BlockedBoxUnverifiable, detailFor(domain.BlockedBoxUnverifiable))
 		}
 		writeErr(w, statusForError(err), err)
 		return
@@ -577,13 +595,24 @@ func (h *Host) handleAgentEvidenceSearch(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, app.EvidenceSearchOutput{Candidates: refs})
 }
 
-func (h *Host) persistRunFailure(ctx context.Context, tenant, runID, step, code string) {
-	_ = store.InTenantTx(ctx, h.Pool, tenant, func(db store.DB) error {
-		if _, err := store.FailRun(ctx, db, tenant, runID, code); err != nil {
+// persistRunFailure records a terminal run failure outside any rolled-back
+// evidence transaction, on a detached bounded context so a cancelling
+// client cannot lose the failure record. detail carries only safe
+// classification codes; empty detail uses the public blocked message.
+func (h *Host) persistRunFailure(ctx context.Context, tenant, runID, step, code, detail string) {
+	if detail == "" {
+		detail = domain.BlockedMessage(code)
+	}
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := store.InTenantTx(dctx, h.Pool, tenant, func(db store.DB) error {
+		if _, err := store.FailRun(dctx, db, tenant, runID, code); err != nil {
 			return err
 		}
-		return store.AddRunEvent(ctx, db, tenant, runID, step, "blocked", domain.BlockedMessage(code))
-	})
+		return store.AddRunEvent(dctx, db, tenant, runID, step, "blocked", detail)
+	}); err != nil {
+		slog.Error("persist run failure failed", "run_id", runID, "step", step, "code", code, "error", err)
+	}
 }
 
 func (h *Host) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
@@ -693,11 +722,19 @@ func (h *Host) handleAgentProposal(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrNoGoverningSOW):
-			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedGoverningEvidenceMissing)
+			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedGoverningEvidenceMissing, "")
 		case errors.Is(err, domain.ErrAmbiguousGoverningSOW):
-			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedGoverningSOWAmbiguous)
+			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedGoverningSOWAmbiguous, "")
+		case errors.Is(err, app.ErrEvidenceCheckUnavailable):
+			failures, _ := app.EvidenceFailuresFromError(err)
+			summary := app.SummarizeEvidenceFailures(failures)
+			detail := ""
+			if summary != "" {
+				detail = domain.BlockedMessage(domain.BlockedEvidenceCheckUnavailable) + " [" + summary + "]"
+			}
+			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedEvidenceCheckUnavailable, detail)
 		case errors.Is(err, domain.ErrUnverifiedEvidence), errors.Is(err, app.ErrEvidenceUnverifiable):
-			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedBoxUnverifiable)
+			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedBoxUnverifiable, "")
 		}
 		writeErr(w, statusForError(err), err)
 		return
@@ -903,6 +940,8 @@ func statusForError(err error) int {
 		return http.StatusNotFound
 	case errors.Is(err, domain.ErrApprovalPayloadChanged), errors.Is(err, domain.ErrApprovalExpired), errors.Is(err, domain.ErrApprovalConsumed):
 		return http.StatusConflict
+	case errors.Is(err, app.ErrEvidenceCheckUnavailable):
+		return http.StatusBadGateway
 	case errors.Is(err, domain.ErrInvalidProposal), errors.Is(err, domain.ErrInvalidApprovalPayload),
 		errors.Is(err, domain.ErrEscalationReasonRequired), errors.Is(err, domain.ErrUnverifiedEvidence),
 		errors.Is(err, app.ErrEvidenceUnverifiable), errors.Is(err, domain.ErrCrossTenant):

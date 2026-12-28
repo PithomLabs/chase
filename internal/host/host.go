@@ -337,7 +337,7 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 		}
 	}
 	if h.Cfg.ProviderWorkerURL != "" {
-		conn, err := fx.NewConn(&http.Client{Timeout: 15 * time.Second}, h.Cfg.ProviderWorkerURL, 2<<20)
+		conn, err := fx.NewConn(&http.Client{Timeout: 20 * time.Second}, h.Cfg.ProviderWorkerURL, 2<<20)
 		if err != nil {
 			return fmt.Errorf("provider worker conn: %w", err)
 		}

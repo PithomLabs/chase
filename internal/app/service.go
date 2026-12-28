@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -16,12 +17,13 @@ import (
 )
 
 var (
-	ErrNoEvidenceCandidate   = errors.New("app: no pinecone candidate")
-	ErrEvidenceUnverifiable  = errors.New("app: box evidence unverifiable")
-	ErrInvalidDecision       = errors.New("app: invalid approval decision")
-	ErrRunNotActive          = errors.New("app: agent run not active")
-	ErrGmailUnavailable      = errors.New("app: gmail authorization unavailable")
-	ErrGmailNoCorrespondence = errors.New("app: no Gmail correspondence for case")
+	ErrNoEvidenceCandidate      = errors.New("app: no pinecone candidate")
+	ErrEvidenceUnverifiable     = errors.New("app: box evidence unverifiable")
+	ErrEvidenceCheckUnavailable = errors.New("app: evidence check unavailable")
+	ErrInvalidDecision          = errors.New("app: invalid approval decision")
+	ErrRunNotActive             = errors.New("app: agent run not active")
+	ErrGmailUnavailable         = errors.New("app: gmail authorization unavailable")
+	ErrGmailNoCorrespondence    = errors.New("app: no Gmail correspondence for case")
 )
 
 type Service struct {
@@ -306,6 +308,144 @@ func (s *Service) AgentContext(ctx context.Context, db store.DB, tenantID, runID
 	return out, nil
 }
 
+// EvidenceFailure is a safe, operator-visible classification of why one
+// evidence candidate (or the Pinecone query, Candidate 0) failed. Stage and
+// Code are fixed enums; no provider text, URLs, or document content appear.
+type EvidenceFailure struct {
+	Stage     string
+	Code      string
+	Candidate int
+	Transient bool
+}
+
+// evidenceFailureError carries safe per-candidate failures while matching
+// exactly one sentinel: deterministic mismatch (ErrEvidenceUnverifiable)
+// or transient provider unavailability (ErrEvidenceCheckUnavailable).
+type evidenceFailureError struct {
+	unavailable bool
+	failures    []EvidenceFailure
+}
+
+func newEvidenceFailureError(unavailable bool, failures []EvidenceFailure) error {
+	return &evidenceFailureError{unavailable: unavailable, failures: failures}
+}
+
+func (e *evidenceFailureError) Error() string {
+	return "evidence check failed: " + summarizeEvidenceFailures(e.failures)
+}
+
+func (e *evidenceFailureError) Is(target error) bool {
+	if e.unavailable {
+		return target == ErrEvidenceCheckUnavailable
+	}
+	return target == ErrEvidenceUnverifiable
+}
+
+// EvidenceFailuresFromError extracts safe failure codes from a typed
+// evidence error for persistence and logging.
+func EvidenceFailuresFromError(err error) ([]EvidenceFailure, bool) {
+	var efe *evidenceFailureError
+	if errors.As(err, &efe) {
+		return efe.failures, efe.unavailable
+	}
+	return nil, false
+}
+
+// SummarizeEvidenceFailures renders the bounded safe failure summary for
+// persistence in run events and logs.
+func SummarizeEvidenceFailures(failures []EvidenceFailure) string {
+	return summarizeEvidenceFailures(failures)
+}
+
+func summarizeEvidenceFailures(failures []EvidenceFailure) string {
+	n := len(failures)
+	if n > 8 {
+		n = 8
+	}
+	parts := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		f := failures[i]
+		parts = append(parts, fmt.Sprintf("c%d:%s/%s", f.Candidate, f.Stage, f.Code))
+	}
+	summary := strings.Join(parts, ",")
+	if len(summary) > 500 {
+		summary = summary[:500]
+	}
+	return summary
+}
+
+// classifyEvidenceErr maps a provider error to a safe enum code and whether
+// it is transient (retryable provider unavailability). Raw error text is
+// never propagated.
+func classifyEvidenceErr(err error) (string, bool) {
+	var ce *providers.ProviderCallError
+	if errors.As(err, &ce) {
+		switch ce.Code {
+		case "box_outside_root":
+			return "outside_root", false
+		case "box_root_required":
+			return "tenant_root_missing", false
+		case "box_metadata_mismatch":
+			return "metadata_mismatch", false
+		case "box_extraction_failed":
+			return "extraction_failed", false
+		case "token_rejected", "token_replay_rejected":
+			return "provider_auth", true
+		case "replay_unavailable":
+			return "replay_unavailable", true
+		case "timeout":
+			return "timeout", true
+		case "transport_error":
+			return "transport_error", true
+		case "upstream_http_429":
+			return "upstream_http_429", true
+		case "upstream_http_5xx", "internal_error":
+			return "upstream_http_5xx", true
+		case "upstream_http_4xx":
+			return "upstream_http_4xx", false
+		default:
+			return "transport_error", true
+		}
+	}
+	var he *providers.ProviderHTTPError
+	if errors.As(err, &he) {
+		switch {
+		case he.Status == 429:
+			return "upstream_http_429", true
+		case he.Status >= 500:
+			return "upstream_http_5xx", true
+		case he.Status == 401 || he.Status == 403:
+			return "provider_auth", true
+		default:
+			return "upstream_http_4xx", false
+		}
+	}
+	var pa *providers.ProviderAuthError
+	if errors.As(err, &pa) {
+		return "provider_auth", true
+	}
+	switch {
+	case errors.Is(err, providers.ErrBoxOutsideRoot):
+		return "outside_root", false
+	case errors.Is(err, providers.ErrBoxRootRequired):
+		return "tenant_root_missing", false
+	case errors.Is(err, providers.ErrBoxMetadataMismatch):
+		return "metadata_mismatch", false
+	case errors.Is(err, providers.ErrBoxExtractionFailed):
+		return "extraction_failed", false
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout", true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		if ne.Timeout() {
+			return "timeout", true
+		}
+		return "transport_error", true
+	}
+	return "transport_error", true
+}
+
 // SearchEvidence queries the Provider Worker, independently verifies every
 // candidate's passage/page/section against the exact Box version and content
 // hash, and creates server-issued evidence references only for verified sources.
@@ -338,12 +478,20 @@ func (s *Service) SearchEvidence(ctx context.Context, db store.DB, tenantID, run
 	if s.Providers == nil {
 		return nil, fmt.Errorf("%w: provider worker unavailable", ErrNoEvidenceCandidate)
 	}
+	// One overall evidence deadline shared by the Pinecone query, every
+	// candidate verification, and bounded read-only retries. The agent's
+	// 45s request budget remains the outer bound.
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
 	res, err := s.Providers.PineconeQuery(ctx, providers.PineconeQueryRequest{
 		TenantID: tenantID, Query: query, TopK: 4,
 	})
 	if err != nil {
-		store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceSearching, "blocked", err.Error())
-		return nil, fmt.Errorf("%w: %v", ErrNoEvidenceCandidate, err)
+		code, _ := classifyEvidenceErr(err)
+		_ = store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceSearching, "blocked", "pinecone query failed: "+code)
+		return nil, newEvidenceFailureError(true, []EvidenceFailure{{
+			Stage: "pinecone_query", Code: code, Candidate: 0, Transient: true,
+		}})
 	}
 	if len(res.Candidates) == 0 {
 		store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceSearching, "blocked", "no candidates")
@@ -357,18 +505,29 @@ func (s *Service) SearchEvidence(ctx context.Context, db store.DB, tenantID, run
 	}
 	docMap := store.DocumentMap(docs)
 	var verified []domain.EvidenceRef
-	for _, cand := range res.Candidates {
-		ref, ok, verr := s.verifyCandidateForRun(ctx, db, tenantID, runID, tenant.BoxRootID, docMap, cand)
+	var failures []EvidenceFailure
+	for i, cand := range res.Candidates {
+		ref, failure, verr := s.verifyCandidateForRun(ctx, db, tenantID, runID, tenant.BoxRootID, docMap, cand)
 		if verr != nil {
 			return nil, verr
 		}
-		if ok {
-			verified = append(verified, ref)
+		if failure != nil {
+			failure.Candidate = i + 1
+			failures = append(failures, *failure)
+			continue
 		}
+		verified = append(verified, ref)
 	}
 	if len(verified) == 0 {
-		store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceVerifying, "blocked", "no Box-verifiable evidence")
-		return nil, ErrEvidenceUnverifiable
+		_ = store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceVerifying, "blocked", "no Box-verifiable evidence")
+		unavailable := false
+		for _, f := range failures {
+			if f.Transient {
+				unavailable = true
+				break
+			}
+		}
+		return nil, newEvidenceFailureError(unavailable, failures)
 	}
 	if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceVerifying, "completed", fmt.Sprintf("%d verified", len(verified))); err != nil {
 		return nil, err
@@ -377,34 +536,55 @@ func (s *Service) SearchEvidence(ctx context.Context, db store.DB, tenantID, run
 }
 
 func (s *Service) verifyCandidate(ctx context.Context, db store.DB, tenantID, tenantRoot string, docs map[string]domain.Document, cand providers.PineconeCandidate) (domain.EvidenceRef, bool, error) {
-	return s.verifyCandidateForRun(ctx, db, tenantID, "", tenantRoot, docs, cand)
+	ref, failure, err := s.verifyCandidateForRun(ctx, db, tenantID, "", tenantRoot, docs, cand)
+	if err != nil {
+		return domain.EvidenceRef{}, false, err
+	}
+	return ref, failure == nil, nil
 }
 
-func (s *Service) verifyCandidateForRun(ctx context.Context, db store.DB, tenantID, runID, tenantRoot string, docs map[string]domain.Document, cand providers.PineconeCandidate) (domain.EvidenceRef, bool, error) {
+// verifyCandidateForRun returns a nil failure only for a verified
+// candidate. Every rejection carries a safe stage/code classification;
+// the caller assigns the candidate ordinal.
+func (s *Service) verifyCandidateForRun(ctx context.Context, db store.DB, tenantID, runID, tenantRoot string, docs map[string]domain.Document, cand providers.PineconeCandidate) (domain.EvidenceRef, *EvidenceFailure, error) {
+	fail := func(stage, code string, transient bool) (domain.EvidenceRef, *EvidenceFailure, error) {
+		return domain.EvidenceRef{}, &EvidenceFailure{Stage: stage, Code: code, Transient: transient}, nil
+	}
 	if tenantRoot == "" {
-		return domain.EvidenceRef{}, false, nil
+		return fail("box_validation", "tenant_root_missing", false)
 	}
 	doc, ok := docs[cand.DocumentID]
 	if !ok || doc.TenantID != tenantID || !doc.Verified {
-		return domain.EvidenceRef{}, false, nil
+		return fail("box_validation", "document_unregistered", false)
 	}
-	if cand.ContentHash == "" || cand.BoxFileID != doc.BoxFileID ||
-		cand.BoxVersionID != doc.BoxVersionID || cand.ContentHash != doc.ContentHash {
-		return domain.EvidenceRef{}, false, nil
+	if cand.BoxFileID != doc.BoxFileID || cand.BoxVersionID != doc.BoxVersionID {
+		return fail("box_validation", "version_mismatch", false)
+	}
+	if cand.ContentHash == "" || cand.ContentHash != doc.ContentHash {
+		return fail("box_validation", "hash_mismatch", false)
 	}
 	if cand.Page < 1 || strings.TrimSpace(cand.Text) == "" || strings.TrimSpace(cand.Section) == "" {
-		return domain.EvidenceRef{}, false, nil
+		return fail("passage_validation", "missing_metadata", false)
 	}
 	box, berr := s.Providers.BoxVerify(ctx, providers.BoxVerifyRequest{
 		TenantID: tenantID, TenantRootID: tenantRoot,
 		BoxFileID: doc.BoxFileID, BoxVersionID: doc.BoxVersionID,
 	})
-	if berr != nil || !box.Verified || box.FileID != doc.BoxFileID || box.VersionID != doc.BoxVersionID ||
-		box.SHA256 != doc.ContentHash || len(box.PageTexts) == 0 {
-		return domain.EvidenceRef{}, false, nil
+	if berr != nil {
+		code, transient := classifyEvidenceErr(berr)
+		return fail("box_fetch", code, transient)
+	}
+	if box.FileID != doc.BoxFileID || box.VersionID != doc.BoxVersionID {
+		return fail("box_validation", "version_mismatch", false)
+	}
+	if box.SHA256 != doc.ContentHash {
+		return fail("box_validation", "hash_mismatch", false)
+	}
+	if !box.Verified || len(box.PageTexts) == 0 {
+		return fail("box_validation", "box_validation_failed", false)
 	}
 	if err := pdftext.VerifyPassage(box.PageTexts, cand.Page, cand.Section, cand.Text); err != nil {
-		return domain.EvidenceRef{}, false, nil
+		return fail("passage_validation", "passage_mismatch", false)
 	}
 	ref := domain.EvidenceRef{
 		ID:           s.newID("ev_"),
@@ -420,9 +600,9 @@ func (s *Service) verifyCandidateForRun(ctx context.Context, db store.DB, tenant
 		Reason:       fmt.Sprintf("passage/page/section verified against Box %s@%s content hash", box.FileID, box.VersionID),
 	}
 	if err := store.InsertEvidenceRefForRun(ctx, db, ref, runID); err != nil {
-		return domain.EvidenceRef{}, false, err
+		return domain.EvidenceRef{}, nil, err
 	}
-	return ref, true, nil
+	return ref, nil, nil
 }
 
 // ResolveEvidenceForRun resolves server-issued evidence IDs for one run and
@@ -482,7 +662,23 @@ func (s *Service) ResolveEvidenceForRun(ctx context.Context, q store.Queryer, te
 			TenantID: tenantID, TenantRootID: tenant.BoxRootID,
 			BoxFileID: doc.BoxFileID, BoxVersionID: doc.BoxVersionID,
 		})
-		if berr != nil || !box.Verified || box.FileID != doc.BoxFileID ||
+		if berr != nil {
+			code, transient := classifyEvidenceErr(berr)
+			if transient {
+				idx := 0
+				for i, candidateID := range ids {
+					if candidateID == id {
+						idx = i + 1
+						break
+					}
+				}
+				return nil, newEvidenceFailureError(true, []EvidenceFailure{{
+					Stage: "box_fetch", Code: code, Candidate: idx, Transient: true,
+				}})
+			}
+			return nil, fmt.Errorf("%w: %s", ErrEvidenceUnverifiable, code)
+		}
+		if !box.Verified || box.FileID != doc.BoxFileID ||
 			box.VersionID != doc.BoxVersionID || box.SHA256 != doc.ContentHash ||
 			len(box.PageTexts) == 0 {
 			return nil, ErrEvidenceUnverifiable
