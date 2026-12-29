@@ -259,3 +259,54 @@ unregistered document) still fails closed immediately.
 - No Studio repository changes; consume `kernel/retry` and
   `t1/durable` v0.2.12 as-is. No always-on sprite changes.
 - No blind retries of mutations (uploads, sends) — read-only paths only.
+
+## Phase 2 Spike Outcome (Commit 3, test-only)
+
+Spike tests: `TestEvidenceDurableSpikeMemoryStoreParkResume` and
+`TestEvidenceDurableSpikePGStoreParkResumeAcrossRestart`
+(`internal/host/evidence_durable_spike_test.go`). Both pass: a
+four-step definition (discover -> verify-sources ->
+validate-passages -> persist-refs) parks on a timer at the transient
+step (`StepOut.Park{TimerAt}`), resumes via `DueWakeups` on a fresh
+Runtime (and fresh PGStore) instance, sees prior step results through
+`StepCtx.Prior`, executes persist exactly once, and PGStore lookups
+stay tenant-scoped.
+
+Verified runtime behaviors that shape any production wiring:
+
+- `Create` only records the workflow; `Resume` executes one claim
+  turn. A parked workflow's claim stays in flight until ClaimTTL
+  (Core default 5s) expires — `Resume` returns typed `*BusyError`
+  ("attempt in flight, retry after 5s") until then; River redelivery
+  absorbs this in production (spike driver retries on BusyError).
+- Claims must share one K6 authority across Runtime instances per
+  deployment (host already wires `KS.Idempotency()` + River
+  `EnqueueResume` for the Gmail flow; evidence would reuse both).
+- Long steps: Resume documents claim renewal as liveness-only, so a
+  Box-verification step exceeding ClaimTTL is expected to renew
+  rather than lose ownership — confirm with a slow-step spike before
+  wiring.
+- Permanent step-error semantics were NOT exercised: how a typed
+  permanent failure should fail the workflow terminally (vs. attempt
+  retries up to MaxAttempts) needs its own probe/design point.
+
+Recommended production shape (separate decision, not implemented):
+workflow id deterministic per run (`evsearch_<runID>`), kind
+`evidence-search` v1, steps executed in Core over the existing
+ProviderClient (no credential change). Agent integration must respect
+the one-shot run-token nonce — exactly one evidence operation call
+per claim cycle: `agent.evidence.start` (create-or-return-status) on
+first cycle, then `agent.evidence.status` once per reclaim cycle
+returning pending (parked/running; run event shows retry time from
+`WaitTimer`) or refs (completed) or a terminal code (failed). A River
+sweep worker (pattern: existing ops sweep workers) drives
+`DueWakeups -> Resume` independent of the agent and writes the
+dashboard run events on transitions. Persist step uses deterministic
+evidence IDs so crash-between-insert-and-checkpoint redelivery is
+idempotent. Phase 1's reclaim/K machinery remains the fallback if
+this wiring is not taken.
+
+Diagnostics completion: per-attempt provider slog (Commit 1) and
+handler transient-cycle slog (Commit 2) landed with their commits;
+agent stage/code logging already existed (prompt13). No further
+diagnostics work outstanding for Phase 1.
