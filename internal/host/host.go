@@ -60,6 +60,10 @@ type Host struct {
 	OIDC          security.OIDCVerifier
 	Vault         *security.GmailVault
 
+	// legacyReconciler, when set, overrides the sweep's legacy Gmail
+	// reconciler (same-package tests substitute a fake-transport one).
+	legacyReconciler *providers.LegacyGmailReconciler
+
 	startedRiver    bool
 	startedOpsRiver bool
 }

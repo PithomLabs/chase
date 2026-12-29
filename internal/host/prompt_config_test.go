@@ -125,7 +125,7 @@ func TestGmailSyncAndStripeHTTPRequireConvergentNonces(t *testing.T) {
 	}
 }
 
-func TestGmailSweepPromotesStalePendingAttemptToUnknown(t *testing.T) {
+func TestGmailSweepFinalizesProviderAppliedAttempt(t *testing.T) {
 	gw := newGoldenWorld(t)
 	h := gw.host
 	ctx := context.Background()
@@ -159,7 +159,7 @@ func TestGmailSweepPromotesStalePendingAttemptToUnknown(t *testing.T) {
 		PayloadDigest: approval.PayloadDigest, MessageID: domain.MessageIDFor(proposal.ID, "chase@chase.local"),
 		Owner: approval.Owner, InvoiceNumber: inv.Number, InvoiceRevision: inv.Revision,
 		Action: proposal.Action,
-		From: "chase@chase.local", Provider: "local", Mode: "local", ProviderVersion: "local:v1",
+		From:   "chase@chase.local", Provider: "local", Mode: "local", ProviderVersion: "local:v1",
 	}
 	if err := store.InTenantTx(ctx, h.Pool, DemoTenantID, func(db store.DB) error {
 		return h.Service.ApplyApprovalForWriter(ctx, db, in)
@@ -193,13 +193,21 @@ WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, in.ActionID)
 		DemoTenantID, in.ActionID).Scan(&status, &effectID); err != nil {
 		t.Fatal(err)
 	}
-	if status != domain.ActionUnknown || effectID != "eff-stale-1" {
-		t.Fatalf("sweep action = %s/%q, want unknown/eff-stale-1", status, effectID)
+	// E4: a provider-reported success finalizes to APPLIED through
+	// the receipt transaction (not promoted to UNKNOWN), preserving
+	// the recorded effect identity and provider evidence.
+	if status != domain.ActionApplied || effectID != "eff-stale-1" {
+		t.Fatalf("sweep action = %s/%q, want applied/eff-stale-1", status, effectID)
 	}
 	var audits int
 	if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM chase_audit_records
-WHERE tenant_id=$1 AND action='gmail.unknown' AND object=$2`, DemoTenantID, in.ActionID).Scan(&audits); err != nil || audits < 1 {
+WHERE tenant_id=$1 AND action='gmail.sent' AND object=$2`, DemoTenantID, in.ActionID).Scan(&audits); err != nil || audits < 1 {
 		t.Fatalf("sweep audit count = %d err=%v", audits, err)
+	}
+	var attemptProviderID string
+	if err := h.Pool.QueryRow(ctx, `SELECT provider_message_id FROM chase_gmail_send_attempts
+WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, in.ActionID).Scan(&attemptProviderID); err != nil || attemptProviderID != "gm-stale" {
+		t.Fatalf("attempt provider id = %q err=%v, want gm-stale preserved", attemptProviderID, err)
 	}
 }
 

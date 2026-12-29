@@ -33,8 +33,8 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,now())
 ON CONFLICT (tenant_id, action_id) DO UPDATE SET
   effect_id = EXCLUDED.effect_id,
   outcome = EXCLUDED.outcome,
-  provider_message_id = EXCLUDED.provider_message_id,
-  thread_id = EXCLUDED.thread_id,
+  provider_message_id = CASE WHEN EXCLUDED.provider_message_id <> '' THEN EXCLUDED.provider_message_id ELSE chase_gmail_send_attempts.provider_message_id END,
+  thread_id = CASE WHEN EXCLUDED.thread_id <> '' THEN EXCLUDED.thread_id ELSE chase_gmail_send_attempts.thread_id END,
   detail = EXCLUDED.detail,
   updated_at = now()`,
 		a.TenantID, a.ActionID, a.EffectID, a.Outcome, a.ProviderMessageID, a.ThreadID, a.Detail)

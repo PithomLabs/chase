@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/mail"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/pithomlabs/chase/internal/app"
 	"github.com/pithomlabs/chase/internal/domain"
 	"github.com/pithomlabs/chase/internal/providers"
 	"github.com/pithomlabs/chase/internal/security"
@@ -419,86 +421,327 @@ WHERE tenant_id = $1 AND id = $2`, tenantID, proposalID).Scan(&runID); err != ni
 	return runID, nil
 }
 
-// SweepStaleGmailAttempts is called by the Core recovery job on the existing
-// ops River client. A provider attempt recorded longer than olderThan without
-// a completed Flow receipt is promoted to UNKNOWN, preserving EffectID and
-// blocking blind retries.
+// legacyReconcilerForSweep builds the read-only legacy Gmail
+// reconciler (search only; it cannot send). The OAuth token function
+// is attached only when the vault is configured; otherwise searches
+// run unauthenticated (local fakes) or fail closed at Google.
+func (h *Host) legacyReconcilerForSweep() *providers.LegacyGmailReconciler {
+	if h.legacyReconciler != nil {
+		return h.legacyReconciler
+	}
+	base := strings.TrimSpace(h.Cfg.GmailBaseURL)
+	if base == "" {
+		base = "https://gmail.googleapis.com"
+	}
+	r := &providers.LegacyGmailReconciler{
+		Transport: providers.NewGmailTransport(base, &http.Client{Timeout: 15 * time.Second}),
+	}
+	if h.Vault != nil {
+		r.AccessToken = h.gmailAccessToken
+	}
+	return r
+}
+
+// sweepCancelWorkflow fences a stuck approval workflow so it can
+// never repeatedly attempt an ambiguous effect. Cancellation is
+// idempotent at the runtime; failures are logged, never fatal to
+// the sweep (the business action state remains authoritative).
+func (h *Host) sweepCancelWorkflow(ctx context.Context, tenantID, execRef, actionID string) {
+	if h.FlowRT == nil || strings.TrimSpace(execRef) == "" {
+		return
+	}
+	if err := h.FlowRT.Cancel(ctx, tenantID, execRef, "chase-core-sweep"); err != nil {
+		slog.Warn("sweep workflow cancel failed", "action_id", actionID, "flow_exec_ref", execRef, "error", err.Error())
+		return
+	}
+	slog.Info("sweep workflow canceled", "action_id", actionID, "flow_exec_ref", execRef)
+}
+
+type sweepActionContext struct {
+	provider        string
+	effectID        string
+	rfc822MessageID string
+	status          string
+	approvalID      string
+	proposalID      string
+	execRef         string
+	owner           string
+	propAction      string
+	subject         string
+	body            string
+	invoiceID       string
+	invoiceNumber   string
+	invoiceRevision int64
+	clientEmail     string
+	attemptOutcome  string
+	attemptProvID   string
+	attemptThreadID string
+	attemptDetail   string
+}
+
+func loadSweepActionContext(ctx context.Context, db store.DB, tenantID, actionID string) (*sweepActionContext, error) {
+	c := &sweepActionContext{}
+	var attemptProvID, attemptThreadID, attemptOutcome, attemptDetail *string
+	err := db.QueryRow(ctx, `
+SELECT x.provider, x.effect_id, x.rfc822_message_id, x.status,
+       ap.id, ap.proposal_id, ap.flow_exec_ref, ap.owner,
+       p.action, p.subject, p.body, p.invoice_id,
+       i.number, i.revision, cl.contact_email,
+       a.outcome, a.provider_message_id, a.thread_id, a.detail
+FROM chase_external_actions x
+JOIN chase_approvals ap ON ap.tenant_id = x.tenant_id AND ap.id = x.approval_id
+JOIN chase_proposals p ON p.tenant_id = x.tenant_id AND p.id = ap.proposal_id
+JOIN chase_invoices i ON i.tenant_id = x.tenant_id AND i.id = p.invoice_id
+JOIN chase_clients cl ON cl.tenant_id = x.tenant_id AND cl.id = i.client_id
+LEFT JOIN chase_gmail_send_attempts a ON a.tenant_id = x.tenant_id AND a.action_id = x.id
+WHERE x.tenant_id = $1 AND x.id = $2`, tenantID, actionID).Scan(
+		&c.provider, &c.effectID, &c.rfc822MessageID, &c.status,
+		&c.approvalID, &c.proposalID, &c.execRef, &c.owner,
+		&c.propAction, &c.subject, &c.body, &c.invoiceID,
+		&c.invoiceNumber, &c.invoiceRevision, &c.clientEmail,
+		&attemptOutcome, &attemptProvID, &attemptThreadID, &attemptDetail)
+	if err != nil {
+		return nil, err
+	}
+	if attemptOutcome != nil {
+		c.attemptOutcome = *attemptOutcome
+	}
+	if attemptProvID != nil {
+		c.attemptProvID = *attemptProvID
+	}
+	if attemptThreadID != nil {
+		c.attemptThreadID = *attemptThreadID
+	}
+	if attemptDetail != nil {
+		c.attemptDetail = *attemptDetail
+	}
+	return c, nil
+}
+
+func (c *sweepActionContext) messageID(actionID string) string {
+	if strings.TrimSpace(c.rfc822MessageID) != "" {
+		return c.rfc822MessageID
+	}
+	// Pre-E1 legacy sends derived Message-ID as act_<proposal>@chase.local
+	// (the action ID is act_<proposal>).
+	return actionID + "@chase.local"
+}
+
+func (c *sweepActionContext) sendInput(tenantID, actionID string) app.GmailSendInput {
+	return app.GmailSendInput{
+		TenantID: tenantID, InvoiceID: c.invoiceID, ProposalID: c.proposalID,
+		ApprovalID: c.approvalID, ActionID: actionID,
+		Recipient: c.clientEmail, Subject: c.subject, Body: c.body,
+		Owner: c.owner, InvoiceNumber: c.invoiceNumber, InvoiceRevision: c.invoiceRevision,
+		Action: c.propAction, MessageID: c.messageID(actionID),
+		Provider: c.provider,
+	}
+}
+
+// SweepStaleGmailAttempts is called by the Core recovery job on the
+// existing ops River client. Duties, in order:
+//  1. Finalize provider_applied attempts (provider reported success,
+//     Flow receipt lost) through the shared receipt transaction —
+//     never by calling the provider again.
+//  2. Promote aged pending actions whose attempt outcome is unknown
+//     to UNKNOWN (blocking blind retries).
+//  3. Reconcile-search legacy Gmail UNKNOWN effects that have no
+//     recorded provider ID (Step 0 shape) via the read-only legacy
+//     reconciler; found messages finalize as applied.
+//
+// Every touched action's workflow is canceled/fenced regardless of
+// reconciliation outcome, so no workflow can keep repeatedly
+// attempting an ambiguous effect. Actions stay UNKNOWN when
+// unresolved; the reconciler keeps retrying on later sweeps.
 func (h *Host) SweepStaleGmailAttempts(ctx context.Context, olderThan time.Time) (int, error) {
 	tenantID := h.Cfg.TenantID
 	if tenantID == "" {
 		tenantID = DemoTenantID
 	}
-	type stale struct {
-		actionID, effectID, detail string
-		proposalID                 string
-	}
-	var candidates []stale
-	if err := store.InTenantTx(ctx, h.Pool, tenantID, func(db store.DB) error {
+	updated := 0
+
+	// Phase 1+2: pending actions with aged attempts.
+	var pendingIDs []string
+	if err := store.InTenantReadTx(ctx, h.Pool, tenantID, func(db store.DB) error {
 		rows, err := db.Query(ctx, `
-SELECT a.action_id, a.effect_id, a.detail, p.id
-FROM chase_gmail_send_attempts a
-JOIN chase_external_actions x ON x.tenant_id = a.tenant_id AND x.id = a.action_id
-LEFT JOIN chase_proposals p ON p.tenant_id = x.tenant_id AND p.id = substr(x.id, 5)
-WHERE a.tenant_id = $1 AND a.outcome IN ('provider_applied','unknown')
-  AND a.updated_at < $2 AND x.status = 'pending'
+SELECT x.id FROM chase_external_actions x
+JOIN chase_gmail_send_attempts a ON a.tenant_id = x.tenant_id AND a.action_id = x.id
+WHERE x.tenant_id = $1 AND x.status = 'pending'
+  AND a.outcome IN ('provider_applied','unknown') AND a.updated_at < $2
 ORDER BY a.updated_at LIMIT 100`, tenantID, olderThan.UTC())
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var s stale
-			var proposalID *string
-			if err := rows.Scan(&s.actionID, &s.effectID, &s.detail, &proposalID); err != nil {
+			var id string
+			if err := rows.Scan(&id); err != nil {
 				return err
 			}
-			if proposalID != nil {
-				s.proposalID = *proposalID
-			}
-			candidates = append(candidates, s)
+			pendingIDs = append(pendingIDs, id)
 		}
 		return rows.Err()
 	}); err != nil {
 		return 0, err
 	}
-	updated := 0
-	for _, c := range candidates {
-		detail := "provider attempt recorded without completed Flow receipt; outcome requires reconciliation"
-		if c.detail != "" {
-			detail = c.detail
-		}
-		err := store.InTenantTx(ctx, h.Pool, tenantID, func(db store.DB) error {
-			n, err := db.Exec(ctx, `UPDATE chase_external_actions
-SET status='unknown', effect_id=$1, evidence=$2, updated_at=now()
-WHERE tenant_id=$3 AND id=$4 AND status='pending'`, c.effectID, detail, tenantID, c.actionID)
-			if err != nil || n != 1 {
-				return err
-			}
-			if err := store.UpsertGmailSendAttempt(ctx, db, store.GmailSendAttempt{
-				TenantID: tenantID, ActionID: c.actionID, EffectID: c.effectID,
-				Outcome: "unknown", Detail: detail,
-			}); err != nil {
-				return err
-			}
-			var runID string
-			if c.proposalID != "" {
-				_ = db.QueryRow(ctx, `SELECT run_id FROM chase_proposals WHERE tenant_id=$1 AND id=$2`,
-					tenantID, c.proposalID).Scan(&runID)
-			}
-			if runID != "" {
-				if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepGmailSend, "blocked", detail); err != nil {
-					return err
-				}
-			}
-			return store.AddAudit(ctx, db, tenantID, "chase-core", "gmail.unknown", c.actionID,
-				map[string]any{"detail": detail, "effect_id": c.effectID, "source": "recovery_sweep"})
-		})
+	for _, actionID := range pendingIDs {
+		n, err := h.sweepPendingAttempt(ctx, tenantID, actionID)
 		if err != nil {
-			return updated, err
+			slog.Warn("sweep pending attempt failed", "action_id", actionID, "error", err.Error())
+			continue
 		}
-		updated++
+		updated += n
+	}
+
+	// Phase 3: legacy Gmail UNKNOWNs without recorded provider IDs.
+	var legacyIDs []string
+	if err := store.InTenantReadTx(ctx, h.Pool, tenantID, func(db store.DB) error {
+		rows, err := db.Query(ctx, `
+SELECT x.id FROM chase_external_actions x
+WHERE x.tenant_id = $1 AND x.provider = 'gmail' AND x.status = 'unknown' AND x.effect_id <> ''
+  AND NOT EXISTS (SELECT 1 FROM chase_gmail_send_attempts a
+                  WHERE a.tenant_id = x.tenant_id AND a.action_id = x.id AND a.provider_message_id <> '')
+ORDER BY x.updated_at LIMIT 100`, tenantID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			legacyIDs = append(legacyIDs, id)
+		}
+		return rows.Err()
+	}); err != nil {
+		return updated, err
+	}
+	if len(legacyIDs) > 0 {
+		reconciler := h.legacyReconcilerForSweep()
+		for _, actionID := range legacyIDs {
+			n, err := h.sweepLegacyUnknown(ctx, tenantID, actionID, reconciler)
+			if err != nil {
+				slog.Warn("sweep legacy reconcile failed", "action_id", actionID, "error", err.Error())
+				continue
+			}
+			updated += n
+		}
 	}
 	return updated, nil
+}
+
+func (h *Host) sweepPendingAttempt(ctx context.Context, tenantID, actionID string) (int, error) {
+	var ac *sweepActionContext
+	if err := store.InTenantReadTx(ctx, h.Pool, tenantID, func(db store.DB) error {
+		var err error
+		ac, err = loadSweepActionContext(ctx, db, tenantID, actionID)
+		return err
+	}); err != nil {
+		return 0, err
+	}
+	if ac == nil || ac.status != "pending" {
+		return 0, nil
+	}
+	if ac.attemptOutcome == "provider_applied" && strings.TrimSpace(ac.attemptProvID) != "" {
+		// Finalize through the shared receipt transaction without
+		// any new provider call.
+		resp := providers.EmailDeliveryResponse{
+			Outcome: providers.EmailApplied, Provider: ac.provider,
+			ProviderMessageID: ac.attemptProvID, ProviderThreadID: ac.attemptThreadID,
+			MessageID: ac.messageID(actionID), EffectID: ac.effectID,
+		}
+		if resp.EffectID == "" {
+			resp.EffectID = ac.effectID
+		}
+		in := ac.sendInput(tenantID, actionID)
+		if err := store.InTenantTx(ctx, h.Pool, tenantID, func(db store.DB) error {
+			return h.Service.RecordEmailResult(ctx, db, in, resp)
+		}); err != nil {
+			return 0, err
+		}
+		slog.Info("sweep finalized provider-applied attempt", "action_id", actionID, "provider", ac.provider)
+		h.sweepCancelWorkflow(ctx, tenantID, ac.execRef, actionID)
+		return 1, nil
+	}
+	// Aged ambiguous attempt without usable provider evidence:
+	// promote to UNKNOWN (preserving IDs) and fence the workflow.
+	detail := "provider attempt recorded without completed Flow receipt; outcome requires reconciliation"
+	if ac.attemptDetail != "" {
+		detail = ac.attemptDetail
+	}
+	err := store.InTenantTx(ctx, h.Pool, tenantID, func(db store.DB) error {
+		n, err := db.Exec(ctx, `UPDATE chase_external_actions
+SET status='unknown', effect_id=$1, evidence=$2, updated_at=now()
+WHERE tenant_id=$3 AND id=$4 AND status='pending'`, ac.effectID, detail, tenantID, actionID)
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return nil
+		}
+		if err := store.UpsertGmailSendAttempt(ctx, db, store.GmailSendAttempt{
+			TenantID: tenantID, ActionID: actionID, EffectID: ac.effectID,
+			Outcome: "unknown", Detail: detail,
+		}); err != nil {
+			return err
+		}
+		var runID string
+		_ = db.QueryRow(ctx, `SELECT run_id FROM chase_proposals WHERE tenant_id=$1 AND id=$2`,
+			tenantID, ac.proposalID).Scan(&runID)
+		if runID != "" {
+			if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepGmailSend, "blocked", detail); err != nil {
+				return err
+			}
+		}
+		return store.AddAudit(ctx, db, tenantID, "chase-core", "gmail.unknown", actionID,
+			map[string]any{"detail": detail, "effect_id": ac.effectID, "source": "recovery_sweep"})
+	})
+	if err != nil {
+		return 0, err
+	}
+	h.sweepCancelWorkflow(ctx, tenantID, ac.execRef, actionID)
+	return 1, nil
+}
+
+func (h *Host) sweepLegacyUnknown(ctx context.Context, tenantID, actionID string, reconciler *providers.LegacyGmailReconciler) (int, error) {
+	var ac *sweepActionContext
+	if err := store.InTenantReadTx(ctx, h.Pool, tenantID, func(db store.DB) error {
+		var err error
+		ac, err = loadSweepActionContext(ctx, db, tenantID, actionID)
+		return err
+	}); err != nil {
+		return 0, err
+	}
+	if ac == nil || ac.status != "unknown" {
+		return 0, nil
+	}
+	// Fence first, regardless of outcome: the stuck workflow must
+	// never keep attempting the ambiguous effect while the
+	// independent reconciler searches.
+	h.sweepCancelWorkflow(ctx, tenantID, ac.execRef, actionID)
+	providerRef, threadID, found, err := reconciler.SearchByMessageID(ctx, tenantID, ac.messageID(actionID))
+	if err != nil {
+		return 0, err
+	}
+	if !found {
+		// Inconclusive (including eventual-consistency absence):
+		// remains UNKNOWN; a later sweep searches again.
+		return 0, nil
+	}
+	resp := providers.EmailDeliveryResponse{
+		Outcome: providers.EmailApplied, Provider: "gmail",
+		ProviderMessageID: providerRef, ProviderThreadID: threadID,
+		MessageID: ac.messageID(actionID), EffectID: ac.effectID, Reconciled: true,
+	}
+	in := ac.sendInput(tenantID, actionID)
+	if err := store.InTenantTx(ctx, h.Pool, tenantID, func(db store.DB) error {
+		return h.Service.RecordEmailResult(ctx, db, in, resp)
+	}); err != nil {
+		return 0, err
+	}
+	slog.Info("sweep legacy reconciled unknown send", "action_id", actionID, "provider_message_id", providerRef)
+	return 1, nil
 }
 
 func boundedNoRedirectClient(timeout time.Duration) *http.Client {
