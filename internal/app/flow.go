@@ -61,8 +61,7 @@ func BindApproval(r sdk.ApprovalReader, in GmailSendInput) (sdk.ApprovalSubject[
 	if err != nil {
 		return sdk.ApprovalSubject[ApprovalView]{}, err
 	}
-	payload := domain.ApprovalPayloadFor(in.TenantID, approval.Owner, inv, client,
-		proposal.Action, proposal.Subject, proposal.Body)
+	payload := payloadFromSendInput(in, approval.Owner, proposal.Action, inv, client)
 	if err := domain.ValidateApprovalForSend(*approval, payload, r.Now()); err != nil {
 		return sdk.ApprovalSubject[ApprovalView]{}, err
 	}
@@ -70,6 +69,7 @@ func BindApproval(r sdk.ApprovalReader, in GmailSendInput) (sdk.ApprovalSubject[
 		ApprovalID: approval.ID, InvoiceID: inv.ID, InvoiceNumber: inv.Number,
 		Recipient: payload.Recipient, Subject: payload.Subject, Body: payload.Body,
 		PayloadDigest: approval.PayloadDigest, ExpiresAt: approval.ExpiresAt.Format(time.RFC3339),
+		From: payload.From, Provider: payload.Provider, Mode: payload.Mode,
 	}
 	return sdk.ApprovalSubject[ApprovalView]{
 		ID: approval.ID, Revision: uint64(approval.InvoiceRevision), View: view,

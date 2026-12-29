@@ -82,7 +82,8 @@ func TestApprovalDigestBindsExactPayloadAndTTL(t *testing.T) {
 	now := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
 	invoice := Invoice{ID: "inv1", TenantID: "t1", ClientID: "c1", Number: "INV-001", Revision: 3}
 	client := Client{ID: "c1", TenantID: "t1", ContactEmail: "billing@acme.test"}
-	payload := ApprovalPayloadFor("t1", "owner@chase.test", invoice, client, "send_gmail_reply", "Re: Invoice INV-001", "Hello Acme")
+	binding := DeliveryBinding{From: "CHASE <onboarding@resend.dev>", Provider: "resend", Mode: "resend", ProviderVersion: "resend:v1"}
+	payload := ApprovalPayloadFor("t1", "owner@chase.test", invoice, client, "send_gmail_reply", "Re: Invoice INV-001", "Hello Acme", binding, MessageIDFor("prop1", binding.From), "", "")
 	approval, err := NewApproval("t1", "owner@chase.test", "prop1", payload, now)
 	if err != nil {
 		t.Fatal(err)
@@ -181,5 +182,80 @@ func TestBlockedMessagesAreSpecific(t *testing.T) {
 		if got := BlockedMessage(reason); !strings.Contains(got, fragment) {
 			t.Errorf("BlockedMessage(%q) = %q, want contains %q", reason, got, fragment)
 		}
+	}
+}
+
+func TestApprovalDigestBindsCompleteDeliveryIntent(t *testing.T) {
+	invoice := Invoice{ID: "inv1", TenantID: "t1", ClientID: "c1", Number: "INV-001", Revision: 3}
+	client := Client{ID: "c1", TenantID: "t1", ContactEmail: "billing@acme.test"}
+	binding := DeliveryBinding{From: "CHASE <onboarding@resend.dev>", Provider: "resend", Mode: "resend", ProviderVersion: "resend:v1"}
+	mk := func(b DeliveryBinding, msgID, irt, refs string) ApprovalPayload {
+		return ApprovalPayloadFor("t1", "owner@chase.test", invoice, client, "send_email", "Re: INV-001", "Body", b, msgID, irt, refs)
+	}
+	base := mk(binding, MessageIDFor("prop9", binding.From), "", "")
+	baseDigest, err := ComputeApprovalDigest(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutations := map[string]ApprovalPayload{}
+	m := binding
+	m.From = "CHASE <other@pithomlabs.com>"
+	mutations["from"] = mk(m, base.MessageID, "", "")
+	m = binding
+	m.Provider = "gmail"
+	mutations["provider"] = mk(m, base.MessageID, "", "")
+	m = binding
+	m.Mode = "local"
+	mutations["mode"] = mk(m, base.MessageID, "", "")
+	m = binding
+	m.ProviderVersion = "resend:v2"
+	mutations["provider_version"] = mk(m, base.MessageID, "", "")
+	mutations["message_id"] = mk(binding, MessageIDFor("prop10", binding.From), "", "")
+	mutations["in_reply_to"] = mk(binding, base.MessageID, "<a@x.test>", "")
+	mutations["references"] = mk(binding, base.MessageID, "", "<a@x.test>")
+	p := base
+	p.Cc = []string{"cc@acme.test"}
+	mutations["cc"] = p
+	p = base
+	p.Bcc = []string{"bcc@acme.test"}
+	mutations["bcc"] = p
+	p = base
+	p.HtmlBody = "<p>Body</p>"
+	mutations["html_body"] = p
+	for name, mutated := range mutations {
+		d, err := ComputeApprovalDigest(mutated)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if d == baseDigest {
+			t.Errorf("%s drift did not change digest", name)
+		}
+	}
+	// nil and empty recipient lists canonicalize identically.
+	p = base
+	p.Cc, p.Bcc = nil, nil
+	d, err := ComputeApprovalDigest(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d != baseDigest {
+		t.Errorf("nil cc/bcc digest differs from empty-list digest")
+	}
+	// Missing binding identity is invalid, never silently unbound.
+	p = base
+	p.From = ""
+	if _, err := ComputeApprovalDigest(p); err == nil {
+		t.Error("empty From accepted into digest")
+	}
+	// Message-ID derivation: sender domain, display name stripped.
+	if got := MessageIDFor("prop9", "CHASE <onboarding@resend.dev>"); got != "chase-prop9@resend.dev" {
+		t.Errorf("MessageIDFor = %q", got)
+	}
+	if got := MessageIDFor("prop9", "plain"); got != "chase-prop9@chase.local" {
+		t.Errorf("MessageIDFor fallback = %q", got)
+	}
+	// Distinct cycles get distinct Message-IDs; same cycle stable.
+	if MessageIDFor("prop9", binding.From) != MessageIDFor("prop9", binding.From) {
+		t.Error("same-cycle Message-ID unstable")
 	}
 }

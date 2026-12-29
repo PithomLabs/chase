@@ -37,8 +37,7 @@ func applyApprovalTx(ctx context.Context, db store.DB, in GmailSendInput) (strin
 	if err != nil {
 		return "", err
 	}
-	payload := domain.ApprovalPayloadFor(in.TenantID, approval.Owner, inv, client,
-		proposal.Action, proposal.Subject, proposal.Body)
+	payload := payloadFromSendInput(in, approval.Owner, proposal.Action, inv, client)
 	if err := domain.ValidateApprovalForSend(*approval, payload, time.Now().UTC()); err != nil {
 		return "", err
 	}
@@ -67,9 +66,9 @@ WHERE tenant_id = $1 AND id = $2 AND status = 'pending'`,
 		return "", fmt.Errorf("proposal state transition refused (approved row already changed)")
 	}
 	rows, err = db.Exec(ctx, `INSERT INTO chase_external_actions
-(id, tenant_id, approval_id, effect_id, provider, status)
-VALUES ($1, $2, $3, '', 'gmail', 'pending')
-ON CONFLICT (id) DO NOTHING`, in.ActionID, in.TenantID, in.ApprovalID)
+(id, tenant_id, approval_id, effect_id, provider, status, rfc822_message_id)
+VALUES ($1, $2, $3, '', $4, 'pending', $5)
+ON CONFLICT (id) DO NOTHING`, in.ActionID, in.TenantID, in.ApprovalID, in.Provider, in.MessageID)
 	if err != nil {
 		return "", err
 	}

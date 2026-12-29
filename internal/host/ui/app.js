@@ -220,6 +220,8 @@ function render(d) {
     const card = el('div');
     card.appendChild(el('h3', '', 'Message awaiting approval'));
     card.appendChild(el('div', '', `To: ${approval.recipient || ''}`));
+    card.appendChild(el('div', '', `From: ${d.delivery_from || ''}`));
+    card.appendChild(el('div', '', `Via: ${d.delivery_provider || ''}${d.delivery_mode ? ' · ' + d.delivery_mode : ''}`));
     card.appendChild(el('div', '', `Subject: ${approval.subject || ''}`));
     const msg = el('pre', 'msg', d.proposal ? d.proposal.body : '');
     card.appendChild(msg);
@@ -249,8 +251,10 @@ function render(d) {
   if (d.ui_state === 'completed') {
     root.appendChild(el('h3', '', 'Completed'));
     const c = el('div');
-    c.appendChild(el('div', '', `Gmail receipt: ${d.action?.provider_ref || ''}`));
-    c.appendChild(el('div', '', `Thread: ${d.action?.thread_id || ''}`));
+    c.appendChild(el('div', '', `Email receipt: ${d.action?.provider_ref || ''}`));
+    if (d.action?.provider) c.appendChild(el('div', '', `Provider: ${d.action.provider}`));
+    if (d.action?.thread_id) c.appendChild(el('div', '', `Thread: ${d.action.thread_id}`));
+    if (d.action?.rfc822_message_id) c.appendChild(el('div', '', `Message-ID: ${d.action.rfc822_message_id}`));
     c.appendChild(el('div', 'muted', `Recorded: ${d.action?.updated_at || ''}`));
     root.appendChild(c);
     root.appendChild(el('p', 'muted', 'The page reflects the latest saved case state. Refresh to reload it.'));

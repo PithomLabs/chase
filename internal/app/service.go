@@ -38,8 +38,76 @@ type Service struct {
 	FetchGmail       func(ctx context.Context, tenantID, clientID, invoiceID string) (int, error)
 	SyncGmail        func(ctx context.Context, tenantID string) (int, error)
 	GmailSendEnabled bool
-	Clock            func() time.Time
-	NewID            func(prefix string) string
+	// Delivery is the validated sender/provider binding derived from
+	// host configuration; every approval-payload derivation uses it
+	// so post-approval configuration drift invalidates the approval.
+	Delivery domain.DeliveryBinding
+	Clock    func() time.Time
+	NewID    func(prefix string) string
+}
+
+// buildApprovalPayload is the single canonical derivation used at
+// creation, dashboard, bind, and apply time.
+func (s *Service) buildApprovalPayload(tenantID, owner string, inv domain.Invoice, client domain.Client, action, subject, body, proposalID, inReplyTo, references string) domain.ApprovalPayload {
+	return domain.ApprovalPayloadFor(tenantID, owner, inv, client, action, subject, body,
+		s.Delivery, domain.MessageIDFor(proposalID, s.Delivery.From), inReplyTo, references)
+}
+
+// payloadFromSendInput rebuilds the canonical payload from the
+// durable flow-input snapshot (BindApproval and applyApprovalTx run
+// without a Service current-config view; the svc-method validation at
+// bind time enforces current-config drift).
+func payloadFromSendInput(in GmailSendInput, owner, action string, inv domain.Invoice, client domain.Client) domain.ApprovalPayload {
+	return domain.ApprovalPayload{
+		TenantID: in.TenantID, Owner: owner, Action: action,
+		Recipient: client.ContactEmail, Subject: in.Subject, Body: in.Body,
+		InvoiceID: inv.ID, InvoiceNumber: inv.Number, InvoiceRevision: inv.Revision,
+		From: in.From, Provider: in.Provider, Mode: in.Mode,
+		ProviderVersion: in.ProviderVersion, Cc: in.Cc, Bcc: in.Bcc,
+		HtmlBody: in.HtmlBody, MessageID: in.MessageID,
+		InReplyTo: in.InReplyTo, References: in.References,
+	}
+}
+
+// sendInputFromPayload snapshots the approved delivery intent into the
+// durable flow input.
+func sendInputFromPayload(tenantID string, inv domain.Invoice, proposalID, approvalID string, p domain.ApprovalPayload, digest string) GmailSendInput {
+	return GmailSendInput{
+		TenantID: tenantID, InvoiceID: inv.ID, ProposalID: proposalID,
+		ApprovalID: approvalID, ActionID: "act_" + proposalID,
+		Recipient: p.Recipient, Subject: p.Subject, Body: p.Body,
+		PayloadDigest: digest, MessageID: p.MessageID,
+		From: p.From, Provider: p.Provider, Mode: p.Mode,
+		ProviderVersion: p.ProviderVersion, Cc: p.Cc, Bcc: p.Bcc,
+		HtmlBody: p.HtmlBody, InReplyTo: p.InReplyTo, References: p.References,
+	}
+}
+
+func angleMessageID(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	if strings.HasPrefix(id, "<") && strings.HasSuffix(id, ">") {
+		return id
+	}
+	return "<" + id + ">"
+}
+
+// latestThreadingHeaders derives In-Reply-To/References from the
+// latest case message carrying an RFC Message-ID (empty until ingest
+// populates it; never fabricated).
+func (s *Service) latestThreadingHeaders(ctx context.Context, q store.Queryer, tenantID, clientID, invoiceID string) (string, string) {
+	msgs, err := store.ListGmailMessagesForCase(ctx, q, tenantID, clientID, invoiceID, 10)
+	if err != nil {
+		return "", ""
+	}
+	for _, m := range msgs {
+		if id := angleMessageID(m.RFC822MessageID); id != "" {
+			return id, id
+		}
+	}
+	return "", ""
 }
 
 func NewService() *Service {
@@ -100,6 +168,9 @@ func (s *Service) Dashboard(ctx context.Context, q store.Queryer, tenantID, invo
 		gmailConn = domain.GmailConnection{TenantID: tenantID, Status: "disconnected"}
 	}
 	out.GmailConnection = gmailConn
+	out.DeliveryFrom = s.Delivery.From
+	out.DeliveryProvider = s.Delivery.Provider
+	out.DeliveryMode = s.Delivery.Mode
 
 	run, err := store.LatestRunForInvoice(ctx, q, tenantID, inv.ID)
 	if err != nil {
@@ -200,8 +271,9 @@ func (s *Service) Dashboard(ctx context.Context, q store.Queryer, tenantID, invo
 		return out, nil
 	}
 	if proposal != nil && out.Approval != nil && out.Approval.Status == domain.ApprovalPending {
-		payload := domain.ApprovalPayloadFor(tenantID, out.Approval.Owner, inv, client,
-			proposal.Action, proposal.Subject, proposal.Body)
+		payload := s.buildApprovalPayload(tenantID, out.Approval.Owner, inv, client,
+			proposal.Action, proposal.Subject, proposal.Body, proposal.ID,
+			out.Approval.InReplyTo, out.Approval.References)
 		digest, derr := domain.ComputeApprovalDigest(payload)
 		if derr != nil {
 			return out, derr
@@ -934,12 +1006,13 @@ func (s *Service) SubmitProposal(ctx context.Context, q store.Queryer, e store.E
 			if approval != nil {
 				out.ApprovalID = approval.ID
 				out.ExecRef = approval.FlowExecRef
-				out.SendInput = GmailSendInput{
-					TenantID: tenantID, InvoiceID: existing.InvoiceID,
-					ProposalID: existing.ID, ApprovalID: approval.ID,
-					ActionID: "act_" + existing.ID, Recipient: existing.ClientEmail,
-					Subject: existing.Subject, Body: existing.Body,
-					PayloadDigest: existing.Digest, MessageID: "act_" + existing.ID + "@chase.local",
+				if inv2, ierr := store.GetInvoice(ctx, q, tenantID, existing.InvoiceID); ierr == nil {
+					if client2, cerr := store.GetClient(ctx, q, tenantID, inv2.ClientID); cerr == nil {
+						payload := s.buildApprovalPayload(tenantID, approval.Owner, inv2, client2,
+							existing.Action, existing.Subject, existing.Body, existing.ID,
+							approval.InReplyTo, approval.References)
+						out.SendInput = sendInputFromPayload(tenantID, inv2, existing.ID, approval.ID, payload, existing.Digest)
+					}
 				}
 			}
 			return out, nil
@@ -1033,14 +1106,15 @@ func (s *Service) SubmitProposal(ctx context.Context, q store.Queryer, e store.E
 		box.VersionID != sowDoc.BoxVersionID || box.SHA256 != sowDoc.ContentHash {
 		return zero, ErrEvidenceUnverifiable
 	}
-	payload := domain.ApprovalPayloadFor(tenantID, tenant.OwnerEmail, inv, client,
-		p.Action, p.Subject, p.Body)
+	proposalID := s.newID("prop_")
+	inReplyTo, references := s.latestThreadingHeaders(ctx, q, tenantID, client.ID, inv.ID)
+	payload := s.buildApprovalPayload(tenantID, tenant.OwnerEmail, inv, client,
+		p.Action, p.Subject, p.Body, proposalID, inReplyTo, references)
 	digest, err := domain.ComputeApprovalDigest(payload)
 	if err != nil {
 		return zero, err
 	}
 	now := s.now()
-	proposalID := s.newID("prop_")
 	proposal := domain.Proposal{
 		ID: proposalID, TenantID: tenantID, RunID: runID, InvoiceID: inv.ID,
 		BaseRevision: p.BaseRevision, ClientEmail: client.ContactEmail,
@@ -1071,16 +1145,10 @@ func (s *Service) SubmitProposal(ctx context.Context, q store.Queryer, e store.E
 	}); err != nil {
 		return zero, err
 	}
-	actionID := "act_" + proposalID
 	return ProposalSubmitOutput{
 		ProposalID: proposalID, ApprovalID: approval.ID,
 		PayloadDigest: digest, ShortDigest: domain.ShortDigest(digest),
-		SendInput: GmailSendInput{
-			TenantID: tenantID, InvoiceID: inv.ID, ProposalID: proposalID,
-			ApprovalID: approval.ID, ActionID: actionID,
-			Recipient: client.ContactEmail, Subject: p.Subject, Body: p.Body,
-			PayloadDigest: digest, MessageID: actionID + "@chase.local",
-		},
+		SendInput: sendInputFromPayload(tenantID, inv, proposalID, approval.ID, payload, digest),
 	}, nil
 }
 

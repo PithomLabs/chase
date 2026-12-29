@@ -193,13 +193,14 @@ type GmailConnection struct {
 }
 
 type GmailMessageRef struct {
-	ID         string    `json:"id"`
-	ThreadID   string    `json:"thread_id"`
-	From       string    `json:"from"`
-	To         string    `json:"to"`
-	Subject    string    `json:"subject"`
-	Snippet    string    `json:"snippet"`
-	ReceivedAt time.Time `json:"received_at"`
+	ID              string    `json:"id"`
+	ThreadID        string    `json:"thread_id"`
+	From            string    `json:"from"`
+	To              string    `json:"to"`
+	Subject         string    `json:"subject"`
+	Snippet         string    `json:"snippet"`
+	RFC822MessageID string    `json:"rfc822_message_id,omitempty"`
+	ReceivedAt      time.Time `json:"received_at"`
 }
 
 type AgentRun struct {
@@ -264,16 +265,37 @@ type AgentProposal struct {
 	Limitations  string        `json:"limitations"`
 }
 
+// DeliveryBinding is the validated sender/provider configuration the
+// approval digest binds. It is derived once from host configuration at
+// every derivation site (creation, dashboard, bind, apply) so any
+// post-approval drift invalidates the approval.
+type DeliveryBinding struct {
+	From            string `json:"from"`
+	Provider        string `json:"provider"`
+	Mode            string `json:"mode"`
+	ProviderVersion string `json:"provider_version"`
+}
+
 type ApprovalPayload struct {
-	TenantID        string `json:"tenant_id"`
-	Owner           string `json:"owner"`
-	Action          string `json:"action"`
-	Recipient       string `json:"recipient"`
-	Subject         string `json:"subject"`
-	Body            string `json:"body"`
-	InvoiceID       string `json:"invoice_id"`
-	InvoiceNumber   string `json:"invoice_number"`
-	InvoiceRevision int64  `json:"invoice_revision"`
+	TenantID        string   `json:"tenant_id"`
+	Owner           string   `json:"owner"`
+	Action          string   `json:"action"`
+	Recipient       string   `json:"recipient"`
+	Subject         string   `json:"subject"`
+	Body            string   `json:"body"`
+	InvoiceID       string   `json:"invoice_id"`
+	InvoiceNumber   string   `json:"invoice_number"`
+	InvoiceRevision int64    `json:"invoice_revision"`
+	From            string   `json:"from"`
+	Provider        string   `json:"provider"`
+	Mode            string   `json:"mode"`
+	ProviderVersion string   `json:"provider_version"`
+	Cc              []string `json:"cc"`
+	Bcc             []string `json:"bcc"`
+	HtmlBody        string   `json:"html_body"`
+	MessageID       string   `json:"message_id"`
+	InReplyTo       string   `json:"in_reply_to"`
+	References      string   `json:"references"`
 }
 
 type Approval struct {
@@ -287,6 +309,8 @@ type Approval struct {
 	BodyDigest      string     `json:"body_digest"`
 	PayloadDigest   string     `json:"payload_digest"`
 	FlowExecRef     string     `json:"flow_exec_ref,omitempty"`
+	InReplyTo       string     `json:"in_reply_to,omitempty"`
+	References      string     `json:"references,omitempty"`
 	InvoiceRevision int64      `json:"invoice_revision"`
 	Status          string     `json:"status"`
 	ExpiresAt       time.Time  `json:"expires_at"`
@@ -295,16 +319,19 @@ type Approval struct {
 }
 
 type ExternalAction struct {
-	ID          string    `json:"id"`
-	TenantID    string    `json:"tenant_id"`
-	ApprovalID  string    `json:"approval_id"`
-	EffectID    string    `json:"effect_id"`
-	Provider    string    `json:"provider"`
-	Status      string    `json:"status"`
-	ProviderRef string    `json:"provider_ref"`
-	ThreadID    string    `json:"thread_id"`
-	Evidence    string    `json:"evidence"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID          string `json:"id"`
+	TenantID    string `json:"tenant_id"`
+	ApprovalID  string `json:"approval_id"`
+	EffectID    string `json:"effect_id"`
+	Provider    string `json:"provider"`
+	Status      string `json:"status"`
+	ProviderRef string `json:"provider_ref"`
+	ThreadID    string `json:"thread_id"`
+	// RFC822MessageID is the RFC Message-ID identity, distinct from
+	// the provider-native ThreadID above.
+	RFC822MessageID string    `json:"rfc822_message_id,omitempty"`
+	Evidence        string    `json:"evidence"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 type UnboundGmailThread struct {
@@ -317,22 +344,25 @@ type UnboundGmailThread struct {
 }
 
 type DashboardState struct {
-	Tenant          Tenant               `json:"tenant"`
-	Client          Client               `json:"client"`
-	Invoice         Invoice              `json:"invoice"`
-	Run             *AgentRun            `json:"run,omitempty"`
-	Events          []AgentRunEvent      `json:"events,omitempty"`
-	Proposal        *Proposal            `json:"proposal,omitempty"`
-	Approval        *Approval            `json:"approval,omitempty"`
-	Action          *ExternalAction      `json:"action,omitempty"`
-	GmailConnection GmailConnection      `json:"gmail_connection"`
-	DisputeMessages []GmailMessageRef    `json:"dispute_messages,omitempty"`
-	UnboundThreads  []UnboundGmailThread `json:"unbound_threads,omitempty"`
-	BlockedReason   string               `json:"blocked_reason,omitempty"`
-	BlockedMessage  string               `json:"blocked_message,omitempty"`
-	UIState         string               `json:"ui_state"`
-	CSRFToken       string               `json:"csrf_token,omitempty"`
-	Corpus          *CorpusDashboard     `json:"corpus,omitempty"`
+	Tenant           Tenant               `json:"tenant"`
+	Client           Client               `json:"client"`
+	Invoice          Invoice              `json:"invoice"`
+	Run              *AgentRun            `json:"run,omitempty"`
+	Events           []AgentRunEvent      `json:"events,omitempty"`
+	Proposal         *Proposal            `json:"proposal,omitempty"`
+	Approval         *Approval            `json:"approval,omitempty"`
+	Action           *ExternalAction      `json:"action,omitempty"`
+	GmailConnection  GmailConnection      `json:"gmail_connection"`
+	DisputeMessages  []GmailMessageRef    `json:"dispute_messages,omitempty"`
+	UnboundThreads   []UnboundGmailThread `json:"unbound_threads,omitempty"`
+	BlockedReason    string               `json:"blocked_reason,omitempty"`
+	BlockedMessage   string               `json:"blocked_message,omitempty"`
+	DeliveryFrom     string               `json:"delivery_from,omitempty"`
+	DeliveryProvider string               `json:"delivery_provider,omitempty"`
+	DeliveryMode     string               `json:"delivery_mode,omitempty"`
+	UIState          string               `json:"ui_state"`
+	CSRFToken        string               `json:"csrf_token,omitempty"`
+	Corpus           *CorpusDashboard     `json:"corpus,omitempty"`
 }
 
 // ScenarioIdentity is the canonical immutable identity of one scenario

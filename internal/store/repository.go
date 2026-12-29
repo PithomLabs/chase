@@ -201,13 +201,14 @@ type GmailMessageFull struct {
 func InsertGmailMessage(ctx context.Context, e Execer, tenantID string, m GmailMessageFull) error {
 	_, err := e.Exec(ctx, `
 INSERT INTO chase_gmail_messages
-(tenant_id, id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at, client_id, invoice_id)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+(tenant_id, id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at, client_id, invoice_id, rfc822_message_id)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 ON CONFLICT (tenant_id, id) DO UPDATE SET
   client_id = CASE WHEN EXCLUDED.client_id <> '' THEN EXCLUDED.client_id ELSE chase_gmail_messages.client_id END,
-  invoice_id = CASE WHEN EXCLUDED.invoice_id <> '' THEN EXCLUDED.invoice_id ELSE chase_gmail_messages.invoice_id END`,
+  invoice_id = CASE WHEN EXCLUDED.invoice_id <> '' THEN EXCLUDED.invoice_id ELSE chase_gmail_messages.invoice_id END,
+  rfc822_message_id = CASE WHEN EXCLUDED.rfc822_message_id <> '' THEN EXCLUDED.rfc822_message_id ELSE chase_gmail_messages.rfc822_message_id END`,
 		tenantID, m.ID, m.ThreadID, m.From, m.To, m.Subject, m.Snippet, m.BodyText,
-		m.ReceivedAt, m.ClientID, m.InvoiceID)
+		m.ReceivedAt, m.ClientID, m.InvoiceID, m.RFC822MessageID)
 	return err
 }
 
@@ -216,7 +217,7 @@ func ListGmailMessagesForCase(ctx context.Context, q Queryer, tenantID, clientID
 		limit = 50
 	}
 	rows, err := q.Query(ctx, `
-SELECT id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at
+SELECT id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at, rfc822_message_id
 FROM chase_gmail_messages
 WHERE tenant_id = $1 AND client_id = $2 AND (invoice_id = $3 OR invoice_id = '')
 ORDER BY received_at DESC LIMIT $4`, tenantID, clientID, invoiceID, limit)
@@ -228,7 +229,7 @@ ORDER BY received_at DESC LIMIT $4`, tenantID, clientID, invoiceID, limit)
 	for rows.Next() {
 		var m GmailMessageFull
 		if err := rows.Scan(&m.ID, &m.ThreadID, &m.From, &m.To, &m.Subject, &m.Snippet,
-			&m.BodyText, &m.ReceivedAt); err != nil {
+			&m.BodyText, &m.ReceivedAt, &m.RFC822MessageID); err != nil {
 			return nil, err
 		}
 		m.ClientID, m.InvoiceID = clientID, invoiceID
@@ -242,7 +243,7 @@ func ListGmailMessages(ctx context.Context, q Queryer, tenantID string, limit in
 		limit = 50
 	}
 	rows, err := q.Query(ctx, `
-SELECT id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at
+SELECT id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at, rfc822_message_id
 FROM chase_gmail_messages WHERE tenant_id = $1 ORDER BY received_at DESC LIMIT $2`, tenantID, limit)
 	if err != nil {
 		return nil, err
@@ -252,7 +253,7 @@ FROM chase_gmail_messages WHERE tenant_id = $1 ORDER BY received_at DESC LIMIT $
 	for rows.Next() {
 		var m GmailMessageFull
 		if err := rows.Scan(&m.ID, &m.ThreadID, &m.From, &m.To, &m.Subject,
-			&m.Snippet, &m.BodyText, &m.ReceivedAt); err != nil {
+			&m.Snippet, &m.BodyText, &m.ReceivedAt, &m.RFC822MessageID); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -488,16 +489,18 @@ func InsertApproval(ctx context.Context, e Execer, a domain.Approval) error {
 	_, err := e.Exec(ctx, `
 INSERT INTO chase_approvals
 (id, tenant_id, proposal_id, owner, action, recipient, subject, body_digest,
- payload_digest, flow_exec_ref, invoice_revision, status, expires_at, consumed_at, created_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+ payload_digest, flow_exec_ref, invoice_revision, status, expires_at, consumed_at, created_at,
+ in_reply_to, "references")
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
 		a.ID, a.TenantID, a.ProposalID, a.Owner, a.Action, a.Recipient, a.Subject,
 		a.BodyDigest, a.PayloadDigest, a.FlowExecRef, a.InvoiceRevision, a.Status,
-		a.ExpiresAt, a.ConsumedAt, a.CreatedAt)
+		a.ExpiresAt, a.ConsumedAt, a.CreatedAt, a.InReplyTo, a.References)
 	return err
 }
 
 const approvalCols = `id, tenant_id, proposal_id, owner, action, recipient, subject,
-body_digest, payload_digest, flow_exec_ref, invoice_revision, status, expires_at, consumed_at, created_at`
+body_digest, payload_digest, flow_exec_ref, invoice_revision, status, expires_at, consumed_at, created_at,
+in_reply_to, "references"`
 
 func scanApproval(row Row) (domain.Approval, error) {
 	var a domain.Approval
@@ -505,7 +508,7 @@ func scanApproval(row Row) (domain.Approval, error) {
 	err := row.Scan(&a.ID, &a.TenantID, &a.ProposalID, &a.Owner, &a.Action,
 		&a.Recipient, &a.Subject, &a.BodyDigest, &a.PayloadDigest,
 		&a.FlowExecRef, &a.InvoiceRevision, &a.Status, &a.ExpiresAt,
-		&consumed, &a.CreatedAt)
+		&consumed, &a.CreatedAt, &a.InReplyTo, &a.References)
 	if consumed != nil {
 		a.ConsumedAt = consumed
 	}
@@ -560,11 +563,11 @@ func SetApprovalFlowExecRef(ctx context.Context, e Execer, tenantID, approvalID,
 func InsertExternalAction(ctx context.Context, e Execer, a domain.ExternalAction) error {
 	_, err := e.Exec(ctx, `
 INSERT INTO chase_external_actions
-(id, tenant_id, approval_id, effect_id, provider, status, provider_ref, thread_id, evidence, updated_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,now())
+(id, tenant_id, approval_id, effect_id, provider, status, provider_ref, thread_id, evidence, updated_at, rfc822_message_id)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),$10)
 ON CONFLICT (id) DO NOTHING`,
 		a.ID, a.TenantID, a.ApprovalID, a.EffectID, a.Provider, a.Status,
-		a.ProviderRef, a.ThreadID, a.Evidence)
+		a.ProviderRef, a.ThreadID, a.Evidence, a.RFC822MessageID)
 	return err
 }
 
@@ -580,11 +583,11 @@ func GetActionByApproval(ctx context.Context, q Queryer, tenantID, approvalID st
 	var a domain.ExternalAction
 	err := q.QueryRow(ctx, `
 SELECT id, tenant_id, approval_id, effect_id, provider, status, provider_ref,
-       thread_id, evidence, updated_at
+       thread_id, evidence, updated_at, rfc822_message_id
 FROM chase_external_actions WHERE tenant_id = $1 AND approval_id = $2
 ORDER BY updated_at DESC LIMIT 1`, tenantID, approvalID).Scan(
 		&a.ID, &a.TenantID, &a.ApprovalID, &a.EffectID, &a.Provider,
-		&a.Status, &a.ProviderRef, &a.ThreadID, &a.Evidence, &a.UpdatedAt)
+		&a.Status, &a.ProviderRef, &a.ThreadID, &a.Evidence, &a.UpdatedAt, &a.RFC822MessageID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -645,14 +648,14 @@ func GetLatestActionForInvoice(ctx context.Context, q Queryer, tenantID, invoice
 	var a domain.ExternalAction
 	err := q.QueryRow(ctx, `
 SELECT a.id, a.tenant_id, a.approval_id, a.effect_id, a.provider, a.status,
-       a.provider_ref, a.thread_id, a.evidence, a.updated_at
+       a.provider_ref, a.thread_id, a.evidence, a.updated_at, a.rfc822_message_id
 FROM chase_external_actions a
 JOIN chase_approvals ap ON ap.tenant_id = a.tenant_id AND ap.id = a.approval_id
 JOIN chase_proposals p ON p.tenant_id = ap.tenant_id AND p.id = ap.proposal_id
 WHERE a.tenant_id = $1 AND p.invoice_id = $2
 ORDER BY a.updated_at DESC LIMIT 1`, tenantID, invoiceID).Scan(
 		&a.ID, &a.TenantID, &a.ApprovalID, &a.EffectID, &a.Provider,
-		&a.Status, &a.ProviderRef, &a.ThreadID, &a.Evidence, &a.UpdatedAt)
+		&a.Status, &a.ProviderRef, &a.ThreadID, &a.Evidence, &a.UpdatedAt, &a.RFC822MessageID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

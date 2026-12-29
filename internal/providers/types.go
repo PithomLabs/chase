@@ -16,6 +16,15 @@ const (
 	ServiceHeader       = "X-Chase-Service-Token"
 )
 
+// Adapter configuration versions bound into the approval digest.
+// Changing an adapter's declared version invalidates approvals
+// created under the previous version (provider configuration drift).
+const (
+	ResendAdapterVersion = "resend:v1"
+	LocalAdapterVersion  = "local:v1"
+	GmailAdapterVersion  = "gmail:v1"
+)
+
 type BoxVerifyRequest struct {
 	TenantID     string `json:"tenant_id"`
 	TenantRootID string `json:"tenant_root_id"`

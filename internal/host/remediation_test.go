@@ -373,8 +373,10 @@ func TestFlowApplyHelperSingleUseAndIncompleteReceipt(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		binding := domain.DeliveryBinding{From: "chase@chase.local", Provider: "local", Mode: "local", ProviderVersion: "local:v1"}
 		payload := domain.ApprovalPayloadFor(tenantID, owner, inv, client,
-			"respond_to_dispute", "Re: Invoice INV-001", "Response body")
+			"respond_to_dispute", "Re: Invoice INV-001", "Response body", binding,
+			domain.MessageIDFor("prop-apply-test", binding.From), "", "")
 		approval, err := domain.NewApproval(tenantID, owner, "prop-apply-test", payload, time.Now().UTC())
 		if err != nil {
 			return err
@@ -388,6 +390,8 @@ func TestFlowApplyHelperSingleUseAndIncompleteReceipt(t *testing.T) {
 		TenantID: tenantID, InvoiceID: DemoInvoiceID, ProposalID: "prop-apply-test",
 		ApprovalID: "appr-apply-test", ActionID: "act_apply_test",
 		Recipient: "billing@acme.test", Subject: "Re: Invoice INV-001", Body: "Response body",
+		From: "chase@chase.local", Provider: "local", Mode: "local", ProviderVersion: "local:v1",
+		MessageID: domain.MessageIDFor("prop-apply-test", "chase@chase.local"),
 	}
 	var digest string
 	if err := store.InTenantReadTx(ctx, h.Pool, tenantID, func(db store.DB) error {

@@ -26,6 +26,10 @@ type Config struct {
 	InferenceWorkerURL    string
 	GmailBaseURL          string
 	GmailSendMode         string
+	// DeliveryFrom is the configured sender identity bound into
+	// approvals in resend mode (must equal the Notification Worker's
+	// RESEND_FROM; the worker op enforces equality).
+	DeliveryFrom          string
 	CoreSigningKey        string
 	CoreSigningKID        string
 	CorePublicKeys        string
@@ -75,6 +79,7 @@ func LoadConfig() Config {
 		InferenceWorkerURL:    os.Getenv("CHASE_INFERENCE_WORKER_URL"),
 		GmailBaseURL:          getenv("CHASE_GMAIL_BASE_URL", "https://gmail.googleapis.com"),
 		GmailSendMode:         getenv("CHASE_GMAIL_SEND_MODE", "disabled"),
+		DeliveryFrom:          os.Getenv("CHASE_DELIVERY_FROM"),
 		CoreSigningKey:        os.Getenv("CHASE_CORE_SIGNING_KEY"),
 		CoreSigningKID:        getenv("CHASE_CORE_SIGNING_KID", "core-v1"),
 		CorePublicKeys:        os.Getenv("CHASE_CORE_PUBLIC_KEYS"),

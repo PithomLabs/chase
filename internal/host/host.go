@@ -28,6 +28,7 @@ import (
 	"github.com/riverqueue/river/rivertype"
 
 	"github.com/pithomlabs/chase/internal/app"
+	"github.com/pithomlabs/chase/internal/domain"
 	"github.com/pithomlabs/chase/internal/providers"
 	"github.com/pithomlabs/chase/internal/security"
 	"github.com/pithomlabs/chase/internal/store"
@@ -199,6 +200,35 @@ func Build(ctx context.Context, cfg Config) (*Host, error) {
 	return h, nil
 }
 
+// deliveryBinding derives the validated sender/provider binding for
+// the configured send mode. Every approval-payload derivation uses
+// it, so changing sender, provider, mode, or adapter version after
+// approval invalidates the approval digest.
+func (h *Host) deliveryBinding() domain.DeliveryBinding {
+	switch h.Cfg.GmailSendMode {
+	case "resend":
+		return domain.DeliveryBinding{
+			From: h.Cfg.DeliveryFrom, Provider: "resend", Mode: "resend",
+			ProviderVersion: providers.ResendAdapterVersion,
+		}
+	case "local":
+		return domain.DeliveryBinding{
+			From: "chase@chase.local", Provider: "local", Mode: "local",
+			ProviderVersion: providers.LocalAdapterVersion,
+		}
+	case "option-a":
+		return domain.DeliveryBinding{
+			From: h.Cfg.OwnerEmail, Provider: "gmail", Mode: "option-a",
+			ProviderVersion: providers.GmailAdapterVersion,
+		}
+	default:
+		return domain.DeliveryBinding{
+			From: "chase@chase.local", Provider: "local", Mode: h.Cfg.GmailSendMode,
+			ProviderVersion: providers.LocalAdapterVersion,
+		}
+	}
+}
+
 func (h *Host) migrate(ctx context.Context, endpointPolicy dbenv.EndpointPolicy, migrationPool *pgxpool.Pool, migrationURL string) error {
 	ks, err := pgstore.OpenWithPool(ctx, migrationPool)
 	if err != nil {
@@ -321,6 +351,7 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 		return n, nil
 	}
 	svc.GmailSendEnabled = h.Cfg.GmailSendMode == "local" || h.Cfg.GmailSendMode == "option-a"
+	svc.Delivery = h.deliveryBinding()
 	tokenFor := func(audience, subject string) providers.TokenResolver {
 		return func(ctx context.Context, tenant, operation string) (string, error) {
 			if tenant == "" {

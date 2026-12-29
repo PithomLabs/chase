@@ -139,8 +139,29 @@ func ValidateProposal(p AgentProposal, tenantID string, invoice Invoice, docs ma
 	return nil
 }
 
+// MessageIDFor derives the deterministic RFC Message-ID for one
+// approval cycle from its proposal ID and the sender domain:
+// chase-<proposalID>@<from-domain>. Stable across every retry of the
+// same approved send; distinct for every new cycle.
+func MessageIDFor(proposalID, from string) string {
+	domainPart := "chase.local"
+	if addr, err := mail.ParseAddress(strings.TrimSpace(from)); err == nil {
+		from = addr.Address
+	}
+	if at := strings.LastIndex(from, "@"); at >= 0 && at+1 < len(from) {
+		domainPart = strings.TrimSpace(from[at+1:])
+	}
+	return "chase-" + proposalID + "@" + domainPart
+}
+
 // ApprovalPayloadFor builds the canonical payload bound to an approval.
-func ApprovalPayloadFor(tenantID, owner string, invoice Invoice, client Client, action, subject, body string) ApprovalPayload {
+// The delivery binding and threading identity are part of the approved
+// intent: every derivation site (creation, dashboard, bind, apply)
+// passes the same validated binding and the approval-persisted
+// threading headers.
+func ApprovalPayloadFor(tenantID, owner string, invoice Invoice, client Client, action, subject, body string, binding DeliveryBinding, messageID, inReplyTo, references string) ApprovalPayload {
+	cc := []string{}
+	bcc := []string{}
 	return ApprovalPayload{
 		TenantID:        tenantID,
 		Owner:           owner,
@@ -151,6 +172,15 @@ func ApprovalPayloadFor(tenantID, owner string, invoice Invoice, client Client, 
 		InvoiceID:       invoice.ID,
 		InvoiceNumber:   invoice.Number,
 		InvoiceRevision: invoice.Revision,
+		From:            binding.From,
+		Provider:        binding.Provider,
+		Mode:            binding.Mode,
+		ProviderVersion: binding.ProviderVersion,
+		Cc:              cc,
+		Bcc:             bcc,
+		MessageID:       messageID,
+		InReplyTo:       inReplyTo,
+		References:      references,
 	}
 }
 
@@ -171,6 +201,13 @@ func (p ApprovalPayload) Validate() error {
 	if p.InvoiceRevision < 1 {
 		return fmt.Errorf("%w: invoice revision must be positive", ErrInvalidApprovalPayload)
 	}
+	if strings.TrimSpace(p.From) == "" || strings.TrimSpace(p.Provider) == "" ||
+		strings.TrimSpace(p.Mode) == "" || strings.TrimSpace(p.ProviderVersion) == "" {
+		return fmt.Errorf("%w: delivery binding (from/provider/mode/version) required", ErrInvalidApprovalPayload)
+	}
+	if strings.TrimSpace(p.MessageID) == "" {
+		return fmt.Errorf("%w: message-id required", ErrInvalidApprovalPayload)
+	}
 	return nil
 }
 
@@ -179,6 +216,13 @@ func (p ApprovalPayload) Validate() error {
 func ComputeApprovalDigest(p ApprovalPayload) (string, error) {
 	if err := p.Validate(); err != nil {
 		return "", err
+	}
+	// Canonicalize empty recipient lists so nil and [] digest alike.
+	if p.Cc == nil {
+		p.Cc = []string{}
+	}
+	if p.Bcc == nil {
+		p.Bcc = []string{}
 	}
 	raw, err := json.Marshal(p)
 	if err != nil {
@@ -215,6 +259,8 @@ func NewApproval(tenantID, owner, proposalID string, p ApprovalPayload, now time
 		Subject:         p.Subject,
 		BodyDigest:      hex.EncodeToString(bodySum[:]),
 		PayloadDigest:   digest,
+		InReplyTo:       p.InReplyTo,
+		References:      p.References,
 		InvoiceRevision: p.InvoiceRevision,
 		Status:          ApprovalPending,
 		ExpiresAt:       now.UTC().Add(ApprovalTTL),

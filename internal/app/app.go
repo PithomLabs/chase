@@ -178,7 +178,7 @@ func Build(svc *Service) (*Bundle, error) {
 			if in.PayloadDigest != "" && in.PayloadDigest != approval.PayloadDigest {
 				return ApprovalDecisionOutput{}, domain.ErrApprovalPayloadChanged
 			}
-			if err := validateCurrentApproval(ctx.Context(), db, tenant, approval); err != nil {
+			if err := svc.validateCurrentApproval(ctx.Context(), db, tenant, approval); err != nil {
 				return ApprovalDecisionOutput{}, err
 			}
 			if approval.FlowExecRef == "" {
@@ -313,7 +313,7 @@ func Build(svc *Service) (*Bundle, error) {
 	return b, nil
 }
 
-func validateCurrentApproval(ctx context.Context, q store.Queryer, tenantID string, approval *domain.Approval) error {
+func (s *Service) validateCurrentApproval(ctx context.Context, q store.Queryer, tenantID string, approval *domain.Approval) error {
 	if approval == nil {
 		return store.ErrNotFound
 	}
@@ -329,8 +329,9 @@ func validateCurrentApproval(ctx context.Context, q store.Queryer, tenantID stri
 	if err != nil {
 		return err
 	}
-	payload := domain.ApprovalPayloadFor(tenantID, approval.Owner, inv, client,
-		proposal.Action, proposal.Subject, proposal.Body)
+	payload := s.buildApprovalPayload(tenantID, approval.Owner, inv, client,
+		proposal.Action, proposal.Subject, proposal.Body, proposal.ID,
+		approval.InReplyTo, approval.References)
 	return domain.ValidateApprovalForSend(*approval, payload, flowNow())
 }
 

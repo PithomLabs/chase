@@ -85,6 +85,9 @@ type ApprovalView struct {
 	Body          string `json:"body"`
 	PayloadDigest string `json:"payload_digest"`
 	ExpiresAt     string `json:"expires_at"`
+	From          string `json:"from,omitempty"`
+	Provider      string `json:"provider,omitempty"`
+	Mode          string `json:"mode,omitempty"`
 }
 
 type ApprovalDecisionInput struct {
@@ -122,6 +125,18 @@ type GmailSendInput struct {
 	Body          string `json:"body"`
 	PayloadDigest string `json:"payload_digest"`
 	MessageID     string `json:"message_id"`
+	// Approved delivery intent snapshot (E1): populated from the
+	// canonical approval payload at flow start and re-validated
+	// against the stored digest inside the flow.
+	From            string   `json:"from"`
+	Provider        string   `json:"provider"`
+	Mode            string   `json:"mode"`
+	ProviderVersion string   `json:"provider_version"`
+	Cc              []string `json:"cc,omitempty"`
+	Bcc             []string `json:"bcc,omitempty"`
+	HtmlBody        string   `json:"html_body,omitempty"`
+	InReplyTo       string   `json:"in_reply_to,omitempty"`
+	References      string   `json:"references,omitempty"`
 }
 
 type GmailSendOutput struct {
