@@ -416,8 +416,9 @@ func TestFlowApplyHelperSingleUseAndIncompleteReceipt(t *testing.T) {
 		t.Fatalf("second apply err = %v, want ErrApprovalConsumed", err)
 	}
 	if err := store.InTenantTx(ctx, h.Pool, tenantID, func(db store.DB) error {
-		return h.Service.RecordGmailResult(ctx, db, in, providers.GmailSendResponse{
-			ProviderMessageID: "gm-1", ThreadID: "th-1", Status: "applied", EffectID: "effect-1",
+		return h.Service.RecordEmailResult(ctx, db, in, providers.EmailDeliveryResponse{
+			Outcome: providers.EmailApplied, Provider: "local",
+			ProviderMessageID: "gm-1", ProviderThreadID: "th-1", EffectID: "effect-1", MessageID: in.MessageID,
 		})
 	}); err != nil {
 		t.Fatalf("record valid result: %v", err)
@@ -431,8 +432,8 @@ func TestFlowApplyHelperSingleUseAndIncompleteReceipt(t *testing.T) {
 	}
 	// A malformed/incomplete receipt is refused before any success state.
 	if err := store.InTenantTx(ctx, h.Pool, tenantID, func(db store.DB) error {
-		return h.Service.RecordGmailResult(ctx, db, in, providers.GmailSendResponse{
-			ProviderMessageID: "", ThreadID: "", Status: "applied",
+		return h.Service.RecordEmailResult(ctx, db, in, providers.EmailDeliveryResponse{
+			Outcome: providers.EmailApplied, ProviderMessageID: "",
 		})
 	}); err == nil {
 		t.Fatal("incomplete Gmail receipt accepted")

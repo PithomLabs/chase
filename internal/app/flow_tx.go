@@ -92,18 +92,25 @@ WHERE tenant_id = $1 AND id = $2`, in.TenantID, in.ActionID).Scan(&existingAppro
 	return in.ActionID, nil
 }
 
-// recordGmailResultTx validates the complete provider result and persists the
-// applied action, receipt, and audit relationship.
-func recordGmailResultTx(ctx context.Context, db store.DB, in GmailSendInput, resp providers.GmailSendResponse) (GmailSendOutput, error) {
-	if resp.Status != "applied" || resp.ProviderMessageID == "" || resp.ThreadID == "" || resp.EffectID == "" {
-		return GmailSendOutput{}, fmt.Errorf("incomplete Gmail success result (provider_message_id/thread_id/effect_id required)")
+// recordEmailResultTx validates the complete provider result and persists the
+// applied receipt. Provider-aware gate: provider message ID + effect ID +
+// the approved RFC Message-ID are required; the provider-native thread ID
+// is optional metadata (legacy Gmail only) and never conflated with the
+// RFC Message-ID.
+func recordEmailResultTx(ctx context.Context, db store.DB, in GmailSendInput, resp providers.EmailDeliveryResponse) (GmailSendOutput, error) {
+	if resp.Outcome != providers.EmailApplied || resp.ProviderMessageID == "" || resp.EffectID == "" || in.MessageID == "" {
+		return GmailSendOutput{}, fmt.Errorf("incomplete email success result (provider_message_id/effect_id/message_id required)")
+	}
+	messageID := resp.MessageID
+	if messageID == "" {
+		messageID = in.MessageID
 	}
 	rows, err := db.Exec(ctx, `UPDATE chase_external_actions
 SET status = 'applied', provider_ref = $1, thread_id = $2, effect_id = $3,
-    evidence = 'gmail:applied', updated_at = now()
+    rfc822_message_id = $7, evidence = 'email:applied', updated_at = now()
 WHERE tenant_id = $4 AND id = $5
   AND (status IN ('pending','applied') OR (status = 'unknown' AND $6::boolean))`,
-		resp.ProviderMessageID, resp.ThreadID, resp.EffectID, in.TenantID, in.ActionID, resp.Reconciled)
+		resp.ProviderMessageID, resp.ProviderThreadID, resp.EffectID, in.TenantID, in.ActionID, resp.Reconciled, messageID)
 	if err != nil {
 		return GmailSendOutput{}, err
 	}
@@ -118,7 +125,7 @@ WHERE tenant_id = $4 AND id = $5
 (id, tenant_id, effect_id, provider_message_id, thread_id, raw_evidence)
 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING`,
 		"rcpt_"+in.ActionID, in.TenantID, resp.EffectID,
-		resp.ProviderMessageID, resp.ThreadID, raw)
+		resp.ProviderMessageID, resp.ProviderThreadID, raw)
 	if err != nil {
 		return GmailSendOutput{}, err
 	}
@@ -128,16 +135,17 @@ VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING`,
 FROM chase_send_receipts WHERE tenant_id = $1 AND id = $2`, in.TenantID, "rcpt_"+in.ActionID).Scan(&pid, &tid, &eid); err != nil {
 			return GmailSendOutput{}, fmt.Errorf("existing send receipt unreadable: %w", err)
 		}
-		if pid != resp.ProviderMessageID || tid != resp.ThreadID || eid != resp.EffectID {
+		if pid != resp.ProviderMessageID || tid != resp.ProviderThreadID || eid != resp.EffectID {
 			return GmailSendOutput{}, fmt.Errorf("existing send receipt conflicts with provider result")
 		}
 	}
 	if err := store.AddAudit(ctx, db, in.TenantID, "chase-core", "gmail.sent", in.ActionID,
-		map[string]any{"provider_message_id": resp.ProviderMessageID, "thread_id": resp.ThreadID}); err != nil {
+		map[string]any{"provider": resp.Provider, "provider_message_id": resp.ProviderMessageID, "message_id": messageID}); err != nil {
 		return GmailSendOutput{}, err
 	}
 	return GmailSendOutput{
 		Status: "applied", ProviderMessageID: resp.ProviderMessageID,
-		ThreadID: resp.ThreadID, ActionID: in.ActionID, EffectID: resp.EffectID,
+		ThreadID: resp.ProviderThreadID, MessageID: messageID, Provider: resp.Provider,
+		ActionID: in.ActionID, EffectID: resp.EffectID,
 	}, nil
 }

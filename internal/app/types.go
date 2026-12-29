@@ -115,16 +115,20 @@ type EscalationOutput struct {
 }
 
 type GmailSendInput struct {
-	TenantID      string `json:"tenant_id"`
-	InvoiceID     string `json:"invoice_id"`
-	ProposalID    string `json:"proposal_id"`
-	ApprovalID    string `json:"approval_id"`
-	ActionID      string `json:"action_id"`
-	Recipient     string `json:"recipient"`
-	Subject       string `json:"subject"`
-	Body          string `json:"body"`
-	PayloadDigest string `json:"payload_digest"`
-	MessageID     string `json:"message_id"`
+	TenantID        string `json:"tenant_id"`
+	InvoiceID       string `json:"invoice_id"`
+	ProposalID      string `json:"proposal_id"`
+	ApprovalID      string `json:"approval_id"`
+	ActionID        string `json:"action_id"`
+	Recipient       string `json:"recipient"`
+	Subject         string `json:"subject"`
+	Body            string `json:"body"`
+	PayloadDigest   string `json:"payload_digest"`
+	MessageID       string `json:"message_id"`
+	Owner           string `json:"owner"`
+	InvoiceNumber   string `json:"invoice_number"`
+	InvoiceRevision int64  `json:"invoice_revision"`
+	Action          string `json:"action"`
 	// Approved delivery intent snapshot (E1): populated from the
 	// canonical approval payload at flow start and re-validated
 	// against the stored digest inside the flow.
@@ -143,6 +147,8 @@ type GmailSendOutput struct {
 	Status            string `json:"status"`
 	ProviderMessageID string `json:"provider_message_id,omitempty"`
 	ThreadID          string `json:"thread_id,omitempty"`
+	MessageID         string `json:"message_id,omitempty"`
+	Provider          string `json:"provider,omitempty"`
 	ActionID          string `json:"action_id,omitempty"`
 	EffectID          string `json:"effect_id,omitempty"`
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -12,8 +11,6 @@ import (
 	"github.com/pithomlabs/chase/internal/app"
 	"github.com/pithomlabs/chase/internal/domain"
 	"github.com/pithomlabs/chase/internal/providers"
-	"github.com/pithomlabs/chase/internal/security"
-	"github.com/pithomlabs/chase/internal/store"
 )
 
 func waitDashboardState(t *testing.T, gw *goldenWorld, sess, wantState, wantReason string) domain.DashboardState {
@@ -204,64 +201,59 @@ WHERE tenant_id=$1 AND effect_id=$2`, DemoTenantID, state.Action.EffectID).
 	}
 }
 
-func TestOptionAGmailSendInjectsCoreOwnedAuthorizationHeader(t *testing.T) {
+// Resend mode: the approved send executes only inside the
+// Notification Worker (never a direct Gmail call from Core), under
+// the sender-bound approval digest.
+func TestResendModeSendExecutesInNotificationWorker(t *testing.T) {
 	gw := newGoldenWorldWithConfig(t, func(c *Config) {
-		c.GmailSendMode = "option-a"
+		c.GmailSendMode = "resend"
+		c.DeliveryFrom = "CHASE <onboarding@resend.dev>"
 	})
 	sess, approval := gw.driveRole2AToApproval(t)
-	setupConnectedGmailForTest(t, gw)
 	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
 		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
 	}, nil); code != http.StatusOK {
 		t.Fatalf("approve HTTP %d", code)
 	}
 	state := waitDashboardState(t, gw, sess, "completed", "")
-	if state.Action == nil || state.Action.Status != domain.ActionApplied {
-		t.Fatalf("option-a action = %+v", state.Action)
+	if state.Action == nil || state.Action.Status != domain.ActionApplied || state.Action.Provider != "resend" {
+		t.Fatalf("resend action = %+v", state.Action)
 	}
-	if gw.gmailHits.Load() != 1 {
-		t.Fatalf("Gmail send hits = %d, want 1", gw.gmailHits.Load())
+	if gw.gmailHits.Load() != 0 {
+		t.Fatalf("Gmail provider called %d times in resend mode, want 0", gw.gmailHits.Load())
 	}
-	gw.gmailMu.Lock()
-	defer gw.gmailMu.Unlock()
-	if len(gw.gmailSendAuth) != 1 || gw.gmailSendAuth[0] != "Bearer test-access-token" {
-		t.Fatalf("Option A send Authorization header = %q, want Bearer test-access-token", gw.gmailSendAuth)
+	sent := gw.resend.CustomerSends()
+	if len(sent) != 1 {
+		t.Fatalf("worker customer sends = %d, want 1", len(sent))
+	}
+	req := sent[0]
+	if req.From != "CHASE <onboarding@resend.dev>" || req.PayloadDigest != approval.PayloadDigest ||
+		req.IdempotencyKey != providers.IdempotencyKeyFor(req.ActionID, approval.PayloadDigest) {
+		t.Fatalf("worker send binding = %+v", req)
+	}
+	if state.Action.ProviderRef == "" || state.Action.RFC822MessageID != req.MessageID {
+		t.Fatalf("action refs = %+v, want provider ref + approved message-id", state.Action)
 	}
 }
 
-func TestOptionAGmailTokenRefreshFailureIsNotApplied(t *testing.T) {
+// A sender mismatch is rejected by the Notification Worker before
+// any provider call and surfaces as UNKNOWN (never NOT_APPLIED, never
+// a silent provider send).
+func TestResendFromMismatchIsUnknownAndWorkerNeverSends(t *testing.T) {
 	gw := newGoldenWorldWithConfig(t, func(c *Config) {
-		c.GmailSendMode = "option-a"
+		c.GmailSendMode = "resend"
+		c.DeliveryFrom = "CHASE <wrong-identity@resend.dev>"
 	})
-	h := gw.host
-	ctx := context.Background()
 	sess, approval := gw.driveRole2AToApproval(t)
-	// A failing token endpoint must prevent any provider send attempt.
-	failToken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
-	}))
-	defer failToken.Close()
-	h.Cfg.GoogleTokenURL = failToken.URL
-	enc, ver, err := h.Vault.Encrypt([]byte("bad-refresh-token"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.InTenantTx(ctx, h.Pool, DemoTenantID, func(db store.DB) error {
-		return store.UpsertGmailConnection(ctx, db, DemoTenantID, h.Cfg.OwnerEmail,
-			security.EncodeCiphertext(enc), ver, "connected")
-	}); err != nil {
-		t.Fatal(err)
-	}
 	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
 		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
 	}, nil); code != http.StatusOK {
 		t.Fatalf("approve HTTP %d", code)
 	}
-	waitActionStatus(t, gw, approval.ID, domain.ActionFailed)
-	waitDashboardState(t, gw, sess, "blocked", domain.BlockedGmailNotApplied)
-	if gw.gmailHits.Load() != 0 {
-		t.Fatalf("Gmail provider called after token refresh failure: hits=%d", gw.gmailHits.Load())
+	waitActionStatus(t, gw, approval.ID, domain.ActionUnknown)
+	waitDashboardState(t, gw, sess, "blocked", domain.BlockedGmailOutcomeUnknown)
+	if n := len(gw.resend.CustomerSends()); n != 0 {
+		t.Fatalf("worker invoked provider %d times after From mismatch, want 0", n)
 	}
 }
 

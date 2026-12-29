@@ -77,7 +77,9 @@ func sendInputFromPayload(tenantID string, inv domain.Invoice, proposalID, appro
 		ApprovalID: approvalID, ActionID: "act_" + proposalID,
 		Recipient: p.Recipient, Subject: p.Subject, Body: p.Body,
 		PayloadDigest: digest, MessageID: p.MessageID,
-		From: p.From, Provider: p.Provider, Mode: p.Mode,
+		Owner: p.Owner, InvoiceNumber: p.InvoiceNumber, InvoiceRevision: p.InvoiceRevision,
+		Action: p.Action,
+		From:   p.From, Provider: p.Provider, Mode: p.Mode,
 		ProviderVersion: p.ProviderVersion, Cc: p.Cc, Bcc: p.Bcc,
 		HtmlBody: p.HtmlBody, InReplyTo: p.InReplyTo, References: p.References,
 	}
@@ -1207,10 +1209,10 @@ func (s *Service) ApplyApprovalForWriter(ctx context.Context, db store.DB, in Gm
 	return err
 }
 
-// RecordGmailResult records a complete provider result and receipt through the
+// RecordEmailResult records a complete provider result and receipt through the
 // single hardened transaction implementation.
-func (s *Service) RecordGmailResult(ctx context.Context, db store.DB, in GmailSendInput, resp providers.GmailSendResponse) error {
-	_, err := recordGmailResultTx(ctx, db, in, resp)
+func (s *Service) RecordEmailResult(ctx context.Context, db store.DB, in GmailSendInput, resp providers.EmailDeliveryResponse) error {
+	_, err := recordEmailResultTx(ctx, db, in, resp)
 	return err
 }
 

@@ -307,7 +307,10 @@ func (h *Host) handleGmailConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	setOAuthCookie(w, browser, int(oauthStateTTL.Seconds()))
 	scope := "openid email https://www.googleapis.com/auth/gmail.readonly"
-	if h.Cfg.GmailSendMode == "option-a" || h.Cfg.GmailSendMode == "local" {
+	// Customer sends no longer use Gmail (EmailDelivery/Resend), but
+	// the corpus fixture sender still generates demo correspondence
+	// from Owner-controlled accounts in local and resend modes.
+	if h.Cfg.GmailSendMode == "local" || h.Cfg.GmailSendMode == "resend" {
 		scope += " https://www.googleapis.com/auth/gmail.send"
 	}
 	q := url.Values{

@@ -328,6 +328,87 @@ func (c *NotificationClient) SendApprovalNeeded(ctx context.Context, req ResendR
 	return out, nil
 }
 
+// SendCustomerEmail executes one approved customer email through
+// the Notification Worker. Worker rejections before any provider
+// call (digest/from/idempotency mismatch, auth) surface as an
+// UNKNOWN outcome plus the transport error: CHASE never treats an
+// unconfirmed refusal as proof of non-send.
+func (c *NotificationClient) SendCustomerEmail(ctx context.Context, req EmailDeliveryRequest) (EmailDeliveryResponse, error) {
+	var out EmailDeliveryResponse
+	if c == nil || c.conn == nil || c.tokenFor == nil {
+		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: "worker_client_unavailable"}, fmt.Errorf("notification client unavailable")
+	}
+	token, err := c.tokenFor(ctx, req.TenantID, "customer.send")
+	if err != nil {
+		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: "worker_token_error"}, err
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: "encode_error"}, err
+	}
+	resp, err := c.conn.Do(ctx, sdk.ProviderRequest{
+		Method: "POST", Path: "/v1/resend/customer-send",
+		Header: map[string]string{"Content-Type": "application/json", ServiceHeader: token},
+		Body:   raw,
+	})
+	if err != nil {
+		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: "worker_transport_error"}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: workerEnvelopeCode(resp.Body)},
+			&ProviderHTTPError{Op: "customer.send", Status: resp.StatusCode, Body: string(resp.Body)}
+	}
+	if err := json.Unmarshal(resp.Body, &out); err != nil {
+		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: "malformed_worker_response"}, err
+	}
+	return out, nil
+}
+
+// RetrieveCustomerEmail looks up a previously accepted message by
+// provider ID through the Notification Worker (never sends).
+func (c *NotificationClient) RetrieveCustomerEmail(ctx context.Context, tenantID, providerMessageID string) (EmailDeliveryResponse, error) {
+	if c == nil || c.conn == nil || c.tokenFor == nil {
+		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: "worker_client_unavailable"}, fmt.Errorf("notification client unavailable")
+	}
+	token, err := c.tokenFor(ctx, tenantID, "customer.reconcile")
+	if err != nil {
+		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: "worker_token_error"}, err
+	}
+	raw, err := json.Marshal(map[string]string{"tenant_id": tenantID, "provider_message_id": providerMessageID})
+	if err != nil {
+		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: "encode_error"}, err
+	}
+	resp, err := c.conn.Do(ctx, sdk.ProviderRequest{
+		Method: "POST", Path: "/v1/resend/customer-reconcile",
+		Header: map[string]string{"Content-Type": "application/json", ServiceHeader: token},
+		Body:   raw,
+	})
+	if err != nil {
+		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: "worker_transport_error"}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: workerEnvelopeCode(resp.Body)},
+			&ProviderHTTPError{Op: "customer.reconcile", Status: resp.StatusCode, Body: string(resp.Body)}
+	}
+	var out EmailDeliveryResponse
+	if err := json.Unmarshal(resp.Body, &out); err != nil {
+		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: "malformed_worker_response"}, err
+	}
+	return out, nil
+}
+
+// workerEnvelopeCode extracts the safe structured error code from a
+// worker error envelope (never raw provider text).
+func workerEnvelopeCode(body []byte) string {
+	var env struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(body, &env); err == nil && env.Code != "" {
+		return env.Code
+	}
+	return "worker_http_error"
+}
+
 // InferenceClient talks to the model-only Inference Worker.
 type InferenceClient struct {
 	conn     sdk.Connection

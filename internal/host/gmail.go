@@ -298,11 +298,12 @@ func (h *Host) matchCaseThread(msgs []providers.GmailMessage, candidates []store
 func domainGmailRef(m providers.GmailMessage) (ref domain.GmailMessageRef) {
 	ref.ID, ref.ThreadID = m.ID, m.ThreadID
 	ref.From, ref.To, ref.Subject = m.From, m.To, m.Subject
+	ref.RFC822MessageID = m.RFC822MessageID
 	ref.Snippet, ref.ReceivedAt = m.Snippet, m.ReceivedAt
 	return ref
 }
 
-func (h *Host) recordGmailNotApplied(ctx context.Context, req providers.GmailSendRequest, detail, effectID string) error {
+func (h *Host) recordDeliveryNotApplied(ctx context.Context, req providers.EmailDeliveryRequest, detail, effectID string) error {
 	if len(detail) > 500 {
 		detail = detail[:500]
 	}
@@ -338,11 +339,11 @@ WHERE tenant_id = $3 AND id = $4 AND status = 'pending'`, detail, effectID, req.
 	})
 }
 
-// recordGmailUnknown persists the ambiguous-send business state and evidence.
+// recordDeliveryUnknown persists the ambiguous-send business state and evidence.
 // It is invoked by the Gmail provider extension or the recovery sweep and
 // never receives token material. Persistence failures are returned so the
 // caller cannot silently leave an action pending.
-func (h *Host) recordGmailUnknown(ctx context.Context, req providers.GmailSendRequest, detail, effectID string) error {
+func (h *Host) recordDeliveryUnknown(ctx context.Context, req providers.EmailDeliveryRequest, detail, effectID string) error {
 	if len(detail) > 500 {
 		detail = detail[:500]
 	}
@@ -378,22 +379,23 @@ WHERE tenant_id = $3 AND id = $4 AND status IN ('pending','unknown')`, detail, e
 	})
 }
 
-// recordGmailProviderApplied records a complete provider success before the
+// recordDeliveryProviderApplied records a complete provider success before the
 // Flow receipt transaction. If the framework fails after the provider call,
 // the action stays pending only until the recovery sweep promotes it to
 // UNKNOWN; it never silently looks healthy.
-func (h *Host) recordGmailProviderApplied(ctx context.Context, req providers.GmailSendRequest, resp providers.GmailSendResponse) error {
-	if strings.TrimSpace(resp.EffectID) == "" || strings.TrimSpace(resp.ProviderMessageID) == "" || strings.TrimSpace(resp.ThreadID) == "" {
-		return fmt.Errorf("gmail: incomplete provider attempt evidence")
+func (h *Host) recordDeliveryProviderApplied(ctx context.Context, req providers.EmailDeliveryRequest, resp providers.EmailDeliveryResponse, effectID string) error {
+	if strings.TrimSpace(effectID) == "" || strings.TrimSpace(resp.ProviderMessageID) == "" {
+		return fmt.Errorf("emaildelivery: incomplete provider attempt evidence")
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	return store.InTenantTx(cleanupCtx, h.Pool, req.TenantID, func(db store.DB) error {
 		actionID := "act_" + req.ProposalID
 		n, err := db.Exec(cleanupCtx, `UPDATE chase_external_actions
-SET effect_id = $1, updated_at = now()
+SET effect_id = $1, updated_at = now(),
+    rfc822_message_id = CASE WHEN $4 <> '' THEN $4 ELSE rfc822_message_id END
 WHERE tenant_id = $2 AND id = $3 AND status IN ('pending','unknown','applied')`,
-			resp.EffectID, req.TenantID, actionID)
+			effectID, req.TenantID, actionID, resp.MessageID)
 		if err != nil {
 			return err
 		}
@@ -401,9 +403,9 @@ WHERE tenant_id = $2 AND id = $3 AND status IN ('pending','unknown','applied')`,
 			return fmt.Errorf("provider-attempt Gmail action row not found")
 		}
 		return store.UpsertGmailSendAttempt(cleanupCtx, db, store.GmailSendAttempt{
-			TenantID: req.TenantID, ActionID: actionID, EffectID: resp.EffectID,
+			TenantID: req.TenantID, ActionID: actionID, EffectID: effectID,
 			Outcome: "provider_applied", ProviderMessageID: resp.ProviderMessageID,
-			ThreadID: resp.ThreadID, Detail: "provider reported applied; awaiting Flow receipt",
+			ThreadID: resp.ProviderThreadID, Detail: "provider reported applied; awaiting Flow receipt",
 		})
 	})
 }

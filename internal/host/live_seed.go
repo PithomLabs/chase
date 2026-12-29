@@ -158,7 +158,7 @@ ON CONFLICT (id) DO UPDATE SET
 			return fmt.Errorf("seed grant %s/%s: %w", g.principal, g.op, err)
 		}
 	}
-	if err := broker.SetBudget(ctx, h.Pool, tenant, providers.CapabilityGmailSend, 100000); err != nil {
+	if err := broker.SetBudget(ctx, h.Pool, tenant, providers.CapabilityEmailDelivery, 100000); err != nil {
 		return fmt.Errorf("seed gmail budget: %w", err)
 	}
 	return nil

@@ -206,10 +206,10 @@ func TestGmailCapabilityCallAndClassify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cap := NewGmailSendCapability()
-	resp, err := cap.Call(context.Background(), conn, GmailSendRequest{
-		TenantID: "t1", InvoiceID: "i1", ApprovalID: "a1", ProposalID: "p1",
-		Recipient: "billing@acme.test", Subject: "Re: Invoice", Body: "Hello Acme",
+	cap := NewEmailDeliveryCapability(NewLocalEmailAdapter())
+	resp, err := cap.Call(context.Background(), conn, EmailDeliveryRequest{
+		TenantID: "t1", InvoiceID: "i1", ApprovalID: "a1", ProposalID: "p1", ActionID: "act_p1",
+		To: "billing@acme.test", Subject: "Re: Invoice", TextBody: "Hello Acme",
 		PayloadDigest: "digest", MessageID: "m1@chase.local",
 	}, "effect-1")
 	if err != nil {
@@ -223,11 +223,11 @@ func TestGmailCapabilityCallAndClassify(t *testing.T) {
 	if len(rawBody) == 0 || !strings.Contains(string(rawBody), "raw") {
 		t.Fatalf("send body = %q", rawBody)
 	}
-	if resp.ProviderMessageID != "gm-1" || resp.ThreadID != "th-1" || resp.EffectID != "effect-1" || resp.Status != "applied" {
+	if resp.ProviderMessageID != "gm-1" || resp.ProviderThreadID != "th-1" || resp.EffectID != "effect-1" || resp.Outcome != EmailApplied {
 		t.Fatalf("response = %+v", resp)
 	}
-	if got := cap.Classify(&ProviderHTTPError{Op: "x", Status: 400}); got != sdk.OutcomeNotApplied {
-		t.Fatalf("classify 400 = %v", got)
+	if got := cap.Classify(ErrEmailOutcomeNotApplied); got != sdk.OutcomeNotApplied {
+		t.Fatalf("classify not-applied sentinel = %v", got)
 	}
 	if got := cap.Classify(errors.New("network")); got != sdk.OutcomeUnknown {
 		t.Fatalf("classify network = %v", got)
@@ -318,7 +318,7 @@ func TestLiveInferenceRejectsMalformedModelOutput(t *testing.T) {
 	}
 }
 
-func TestGmailCapabilityOptionAUsesAuthorizationHeaderAndSurfacesRecorderFailure(t *testing.T) {
+func TestCorpusFixtureSenderUsesAuthorizationHeaderAndSurfacesRecorderFailure(t *testing.T) {
 	var sendAuth, reconcileAuth string
 	var mu sync.Mutex
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -337,36 +337,32 @@ func TestGmailCapabilityOptionAUsesAuthorizationHeaderAndSurfacesRecorderFailure
 		_, _ = w.Write([]byte(`{"id":"gm-1","threadId":"th-1"}`))
 	}))
 	defer ts.Close()
-	conn, err := fxConnForTest(ts.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cap := NewGmailSendCapability()
-	cap.AccessToken = func(context.Context, string) (string, error) { return "option-a-token", nil }
+	cap := &CorpusFixtureSender{Scope: CorpusFixtureScope}
+	cap.AccessToken = func(context.Context, string) (string, error) { return "fixture-token", nil }
 	cap.Transport = NewGmailTransport(ts.URL, &http.Client{Timeout: 5 * time.Second})
 	req := GmailSendRequest{
 		TenantID: "t1", InvoiceID: "i1", ApprovalID: "a1", ProposalID: "p1",
 		Recipient: "billing@acme.test", Subject: "Re: Invoice", Body: "Hello",
 		MessageID: "m1@chase.local",
 	}
-	resp, err := cap.Call(context.Background(), conn, req, "effect-1")
+	resp, err := cap.Send(context.Background(), req, "effect-1")
 	if err != nil || resp.Status != "applied" {
-		t.Fatalf("Option A send = %+v, %v", resp, err)
+		t.Fatalf("fixture send = %+v, %v", resp, err)
 	}
-	if _, outcome, err := cap.Reconcile(context.Background(), conn, req, "effect-1"); err != nil || outcome != sdk.OutcomeApplied {
-		t.Fatalf("Option A reconcile outcome=%v err=%v", outcome, err)
+	if _, outcome, err := cap.Reconcile(context.Background(), req, "effect-1"); err != nil || outcome != sdk.OutcomeApplied {
+		t.Fatalf("fixture reconcile outcome=%v err=%v", outcome, err)
 	}
 	mu.Lock()
-	if sendAuth != "Bearer option-a-token" || reconcileAuth != "Bearer option-a-token" {
+	if sendAuth != "Bearer fixture-token" || reconcileAuth != "Bearer fixture-token" {
 		t.Fatalf("auth headers send=%q reconcile=%q", sendAuth, reconcileAuth)
 	}
 	mu.Unlock()
 	// Missing token is a definite not-applied auth failure, not an unknown send.
-	capBad := NewGmailSendCapability()
+	capBad := &CorpusFixtureSender{Scope: CorpusFixtureScope}
 	capBad.AccessToken = func(context.Context, string) (string, error) { return "", errors.New("vault unavailable") }
 	capBad.Transport = NewGmailTransport(ts.URL, &http.Client{Timeout: 5 * time.Second})
-	if _, err := capBad.Call(context.Background(), conn, req, "effect-2"); err == nil || capBad.Classify(err) != sdk.OutcomeNotApplied {
-		t.Fatalf("missing token err=%v classify=%v", err, capBad.Classify(err))
+	if _, err := capBad.Send(context.Background(), req, "effect-2"); err == nil || ClassifyProviderError(err) != sdk.OutcomeNotApplied {
+		t.Fatalf("missing token err=%v classify=%v", err, ClassifyProviderError(err))
 	}
 	// Recorder persistence failures must be surfaced, not silently discarded.
 	badJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -375,20 +371,23 @@ func TestGmailCapabilityOptionAUsesAuthorizationHeaderAndSurfacesRecorderFailure
 	}))
 	defer badJSON.Close()
 	badConn, _ := fxConnForTest(badJSON.URL)
-	capRec := NewGmailSendCapability()
+	capRec := &CorpusFixtureSender{Scope: CorpusFixtureScope}
+	capRec.Transport = NewGmailTransport(badJSON.URL, &http.Client{Timeout: 5 * time.Second})
 	capRec.UnknownRecorder = func(context.Context, GmailSendRequest, string, string) error {
 		return errors.New("db unavailable")
 	}
-	if _, err := capRec.Call(context.Background(), badConn, req, "effect-3"); err == nil || !strings.Contains(err.Error(), "outcome persistence failed") {
+	_ = badConn
+	if _, err := capRec.Send(context.Background(), req, "effect-3"); err == nil || !strings.Contains(err.Error(), "outcome persistence failed") {
 		t.Fatalf("recorder failure not surfaced: %v", err)
 	}
 	// A post-call attempt-recorder failure is surfaced as an error (so Flow
 	// cannot treat the send as silently confirmed).
-	capAppliedRec := NewGmailSendCapability()
-	capAppliedRec.AppliedAttemptRecorder = func(context.Context, GmailSendRequest, GmailSendResponse) error {
+	capAppliedRec := &CorpusFixtureSender{Scope: CorpusFixtureScope}
+	capAppliedRec.Transport = NewGmailTransport(ts.URL, &http.Client{Timeout: 5 * time.Second})
+	capAppliedRec.AppliedRecorder = func(context.Context, GmailSendRequest, GmailSendResponse) error {
 		return errors.New("attempt db unavailable")
 	}
-	if _, err := capAppliedRec.Call(context.Background(), conn, req, "effect-4"); err == nil || !strings.Contains(err.Error(), "persist provider attempt") {
+	if _, err := capAppliedRec.Send(context.Background(), req, "effect-4"); err == nil || !strings.Contains(err.Error(), "persist provider attempt") {
 		t.Fatalf("post-call attempt persistence failure not surfaced: %v", err)
 	}
 }
@@ -422,10 +421,11 @@ func TestGmailOutcomeClassificationAndTransportSafety(t *testing.T) {
 	}))
 	defer redirSrv.Close()
 	conn, _ := fxConnForTest(redirSrv.URL)
-	cap := NewGmailSendCapability()
-	cap.AccessToken = func(context.Context, string) (string, error) { return "secret-token", nil }
+	_ = conn
+	cap := &CorpusFixtureSender{Scope: CorpusFixtureScope}
+	cap.AccessToken = func(context.Context, string) (string, error) { return "fixture-token", nil }
 	cap.Transport = NewGmailTransport(redirSrv.URL, &http.Client{Timeout: 5 * time.Second})
-	if _, err := cap.Call(context.Background(), conn, GmailSendRequest{
+	if _, err := cap.Send(context.Background(), GmailSendRequest{
 		TenantID: "t1", Recipient: "billing@acme.test", Subject: "s", Body: "b",
 	}, "eff-redirect"); err == nil || !strings.Contains(err.Error(), "redirect") {
 		t.Fatalf("redirect not rejected: %v", err)
@@ -452,12 +452,12 @@ func TestGmailCapabilityRejectsHeaderInjection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cap := NewGmailSendCapability()
-	cases := []GmailSendRequest{
-		{Recipient: "billing@acme.test\r\nBcc: evil@example.test", Subject: "s", Body: "b"},
-		{Recipient: "not-an-email", Subject: "s", Body: "b"},
-		{Recipient: "billing@acme.test", Subject: "s\r\nX-Evil: 1", Body: "b"},
-		{Recipient: "billing@acme.test", Subject: "s", Body: "b", MessageID: "m@test\r\nBcc: evil@example.test"},
+	cap := NewEmailDeliveryCapability(NewLocalEmailAdapter())
+	cases := []EmailDeliveryRequest{
+		{To: "billing@acme.test\r\nBcc: evil@example.test", Subject: "s", TextBody: "b"},
+		{To: "not-an-email", Subject: "s", TextBody: "b"},
+		{To: "billing@acme.test", Subject: "s\r\nX-Evil: 1", TextBody: "b"},
+		{To: "billing@acme.test", Subject: "s", TextBody: "b", MessageID: "m@test\r\nBcc: evil@example.test"},
 	}
 	for _, req := range cases {
 		if _, err := cap.Call(context.Background(), conn, req, "eff-1"); err == nil {

@@ -156,21 +156,25 @@ func TestGmailSweepPromotesStalePendingAttemptToUnknown(t *testing.T) {
 		TenantID: DemoTenantID, InvoiceID: inv.ID, ProposalID: proposal.ID,
 		ApprovalID: approval.ID, ActionID: "act_" + proposal.ID,
 		Recipient: client.ContactEmail, Subject: proposal.Subject, Body: proposal.Body,
-		PayloadDigest: approval.PayloadDigest, MessageID: "act_" + proposal.ID + "@chase.local",
+		PayloadDigest: approval.PayloadDigest, MessageID: domain.MessageIDFor(proposal.ID, "chase@chase.local"),
+		Owner: approval.Owner, InvoiceNumber: inv.Number, InvoiceRevision: inv.Revision,
+		Action: proposal.Action,
+		From: "chase@chase.local", Provider: "local", Mode: "local", ProviderVersion: "local:v1",
 	}
 	if err := store.InTenantTx(ctx, h.Pool, DemoTenantID, func(db store.DB) error {
 		return h.Service.ApplyApprovalForWriter(ctx, db, in)
 	}); err != nil {
 		t.Fatalf("apply helper: %v", err)
 	}
-	if err := h.recordGmailProviderApplied(ctx, providers.GmailSendRequest{
+	if err := h.recordDeliveryProviderApplied(ctx, providers.EmailDeliveryRequest{
 		TenantID: DemoTenantID, InvoiceID: inv.ID, ProposalID: proposal.ID, ApprovalID: approval.ID,
-		Recipient: client.ContactEmail, Subject: proposal.Subject, Body: proposal.Body,
+		To: client.ContactEmail, Subject: proposal.Subject, TextBody: proposal.Body,
 		MessageID: in.MessageID,
-	}, providers.GmailSendResponse{
-		ProviderMessageID: "gm-stale", ThreadID: "th-stale", Status: "applied",
-		EffectID: "eff-stale-1",
-	}); err != nil {
+	}, providers.EmailDeliveryResponse{
+		Outcome: providers.EmailApplied, Provider: "local",
+		ProviderMessageID: "gm-stale", ProviderThreadID: "th-stale",
+		MessageID: in.MessageID,
+	}, "eff-stale-1"); err != nil {
 		t.Fatalf("record provider-applied attempt: %v", err)
 	}
 	if err := store.InTenantTx(ctx, h.Pool, DemoTenantID, func(db store.DB) error {

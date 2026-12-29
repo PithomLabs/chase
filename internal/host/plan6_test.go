@@ -169,7 +169,18 @@ func TestGmailConnectScopesFollowSendMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := u.Query().Get("scope"); !strings.Contains(got, "gmail.send") {
-		t.Fatalf("explicit send mode Gmail scope = %q, want send scope for Option A", got)
+		t.Fatalf("local mode Gmail scope = %q, want send scope (corpus fixture sender)", got)
+	}
+	// Resend mode: customer sends use EmailDelivery, but the corpus
+	// fixture sender still needs the send scope for Owner accounts.
+	h.Cfg.GmailSendMode = "resend"
+	_, _, loc = startOAuth(t, gw, "/gmail/connect", owner)
+	u, err = url.Parse(loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := u.Query().Get("scope"); !strings.Contains(got, "gmail.send") {
+		t.Fatalf("resend mode Gmail scope = %q, want send scope for corpus fixture sender", got)
 	}
 }
 

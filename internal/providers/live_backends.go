@@ -635,6 +635,168 @@ func (r *LiveResendOps) SendApprovalNeeded(ctx context.Context, req ResendMessag
 	return ResendResponse{ProviderID: out.ID}, nil
 }
 
+// classifyResendStatus maps Resend HTTP responses to neutral
+// outcomes using Resend's documented semantics: known rejections
+// (the request was not processed) are not_applied; 409 idempotency
+// conflicts (concurrent send or key reuse) and everything
+// unclassified stay unknown.
+func classifyResendStatus(status int) (EmailOutcome, string) {
+	switch {
+	case status >= 200 && status < 300:
+		return EmailApplied, ""
+	case status == 409:
+		return EmailUnknown, "resend_idempotency_conflict_409"
+	case status == 400 || status == 401 || status == 403 || status == 404 || status == 422 || status == 429:
+		return EmailNotApplied, fmt.Sprintf("resend_rejected_%d", status)
+	default:
+		return EmailUnknown, fmt.Sprintf("resend_http_%d", status)
+	}
+}
+
+func (r *LiveResendOps) resendDo(ctx context.Context, method, path string, body []byte, idempotencyKey string) (int, []byte, http.Header, error) {
+	base := r.baseURL
+	if base == "" {
+		base = "https://api.resend.com"
+	}
+	bearer := r.APIKey
+	if r.gateway {
+		bearer = ""
+	}
+	httpReq, err := newLiveRequest(ctx, method, base+path, bearer, bytes.NewReader(body), "application/json")
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if idempotencyKey != "" {
+		httpReq.Header.Set("Idempotency-Key", idempotencyKey)
+	}
+	resp, err := liveClient().Do(httpReq)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	return resp.StatusCode, raw, resp.Header, nil
+}
+
+// scanResendMessageID best-effort extracts an RFC Message-ID from a
+// Resend retrieve response. Resend generates its own Message-ID;
+// when none is exposed the caller-supplied ID remains the record.
+func scanResendMessageID(raw []byte) string {
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return ""
+	}
+	for _, k := range []string{"message_id", "Message-ID", "messageId"} {
+		if v, ok := doc[k].(string); ok && v != "" {
+			return v
+		}
+	}
+	if hdrs, ok := doc["headers"].(map[string]any); ok {
+		for _, k := range []string{"Message-ID", "message-id"} {
+			if v, ok := hdrs[k].(string); ok && v != "" {
+				return v
+			}
+		}
+	}
+	if hdrs, ok := doc["headers"].([]any); ok {
+		for _, h := range hdrs {
+			m, ok := h.(map[string]any)
+			if !ok {
+				continue
+			}
+			k, _ := m["key"].(string)
+			v, _ := m["value"].(string)
+			if strings.EqualFold(k, "Message-ID") && v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func (r *LiveResendOps) SendCustomerEmail(ctx context.Context, req EmailDeliveryRequest) (EmailDeliveryResponse, error) {
+	headers := map[string]string{}
+	if req.InReplyTo != "" {
+		headers["In-Reply-To"] = req.InReplyTo
+	}
+	if req.References != "" {
+		headers["References"] = req.References
+	}
+	if req.MessageID != "" {
+		mid := req.MessageID
+		if !strings.HasPrefix(mid, "<") {
+			mid = "<" + mid + ">"
+		}
+		headers["Message-ID"] = mid
+	}
+	payload := map[string]any{
+		"from": r.From, "to": []string{req.To},
+		"subject": req.Subject, "text": req.TextBody,
+	}
+	if len(req.Cc) > 0 {
+		payload["cc"] = req.Cc
+	}
+	if len(req.Bcc) > 0 {
+		payload["bcc"] = req.Bcc
+	}
+	if req.HtmlBody != "" {
+		payload["html"] = req.HtmlBody
+	}
+	if len(headers) > 0 {
+		payload["headers"] = headers
+	}
+	body, _ := json.Marshal(payload)
+	status, raw, respHeaders, err := r.resendDo(ctx, http.MethodPost, "/emails", body, req.IdempotencyKey)
+	if err != nil {
+		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: "transport_error"}, err
+	}
+	outcome, diag := classifyResendStatus(status)
+	resp := EmailDeliveryResponse{Outcome: outcome, Provider: "resend", Diagnostic: diag}
+	if respHeaders != nil {
+		resp.ProviderRequestID = respHeaders.Get("x-request-id")
+	}
+	if outcome != EmailApplied {
+		return resp, nil
+	}
+	var parsed struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &parsed)
+	if strings.TrimSpace(parsed.ID) == "" {
+		resp.Outcome = EmailUnknown
+		resp.Diagnostic = "malformed_success"
+		return resp, nil
+	}
+	resp.ProviderMessageID = parsed.ID
+	resp.MessageID = req.MessageID
+	// Best-effort retrieve for the provider-generated Message-ID.
+	if _, raw2, _, rerr := r.resendDo(ctx, http.MethodGet, "/emails/"+parsed.ID, nil, ""); rerr == nil {
+		if mid := scanResendMessageID(raw2); mid != "" {
+			resp.MessageID = mid
+		}
+	}
+	return resp, nil
+}
+
+func (r *LiveResendOps) RetrieveCustomerEmail(ctx context.Context, providerMessageID string) (EmailDeliveryResponse, error) {
+	status, raw, respHeaders, err := r.resendDo(ctx, http.MethodGet, "/emails/"+providerMessageID, nil, "")
+	if err != nil {
+		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: "transport_error"}, err
+	}
+	resp := EmailDeliveryResponse{Provider: "resend", ProviderMessageID: providerMessageID}
+	if respHeaders != nil {
+		resp.ProviderRequestID = respHeaders.Get("x-request-id")
+	}
+	outcome, diag := classifyResendStatus(status)
+	resp.Outcome = outcome
+	resp.Diagnostic = diag
+	if outcome == EmailApplied {
+		resp.MessageID = scanResendMessageID(raw)
+		resp.Reconciled = true
+	}
+	return resp, nil
+}
+
 // --- Inference ---
 
 type LiveInferenceOps struct {

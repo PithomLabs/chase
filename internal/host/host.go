@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -350,7 +351,7 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 		}
 		return n, nil
 	}
-	svc.GmailSendEnabled = h.Cfg.GmailSendMode == "local" || h.Cfg.GmailSendMode == "option-a"
+	svc.GmailSendEnabled = h.Cfg.GmailSendMode == "local" || h.Cfg.GmailSendMode == "resend"
 	svc.Delivery = h.deliveryBinding()
 	tokenFor := func(audience, subject string) providers.TokenResolver {
 		return func(ctx context.Context, tenant, operation string) (string, error) {
@@ -412,27 +413,35 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 		return fmt.Errorf("bind approval signal: %w", err)
 	}
 
-	// Gmail send capability. In local mode this points at a local HTTP double;
-	// live Gmail requires an approved OAuth credential mechanism.
-	gmailBase := h.Cfg.GmailBaseURL
-	if gmailBase == "" {
-		gmailBase = "https://gmail.googleapis.com"
+	// EmailDelivery capability: one provider-neutral mutating effect.
+	// Resend executes only in the Notification Worker; local mode
+	// uses the in-process fake adapter. Gmail is never a customer
+	// send adapter (legacy reconciliation + corpus fixture only).
+	var emailAdapter providers.EmailAdapter
+	capConnBase := h.Cfg.GmailBaseURL
+	if h.Cfg.GmailSendMode == "resend" {
+		emailAdapter = providers.NewResendEmailAdapter(svc.Notifications)
+		capConnBase = h.Cfg.NotificationWorkerURL
+	} else {
+		emailAdapter = providers.NewLocalEmailAdapter()
 	}
-	gmailConn, err := fx.NewConn(&http.Client{Timeout: 15 * time.Second}, gmailBase, 2<<20)
+	if capConnBase == "" {
+		capConnBase = "https://gmail.googleapis.com"
+	}
+	capConn, err := fx.NewConn(&http.Client{Timeout: 15 * time.Second}, capConnBase, 2<<20)
 	if err != nil {
-		return fmt.Errorf("gmail conn: %w", err)
+		return fmt.Errorf("emaildelivery conn: %w", err)
 	}
-	gmailCap := providers.NewGmailSendCapability()
-	gmailCap.UnknownRecorder = h.recordGmailUnknown
-	gmailCap.NotAppliedRecorder = h.recordGmailNotApplied
-	gmailCap.AppliedAttemptRecorder = h.recordGmailProviderApplied
-	if h.Cfg.GmailSendMode != "local" {
-		gmailCap.AccessToken = h.gmailAccessToken
-		gmailCap.Transport = providers.NewGmailTransport(gmailBase, &http.Client{Timeout: 15 * time.Second})
-	}
-	if err := execb.BindCapability(host, gmailCap,
-		app.GmailSendDeclaration(), gmailConn); err != nil {
-		return fmt.Errorf("bind gmail capability: %w", err)
+	emailCap := providers.NewEmailDeliveryCapability(emailAdapter)
+	emailCap.UnknownRecorder = h.recordDeliveryUnknown
+	emailCap.NotAppliedRecorder = h.recordDeliveryNotApplied
+	emailCap.AppliedAttemptRecorder = h.recordDeliveryProviderApplied
+	emailCap.FirstAttemptAt = h.deliveryFirstAttemptAt
+	emailCap.ProviderIDFor = h.deliveryProviderIDFor
+	emailCap.Log = func(msg string, args ...any) { slog.Info(msg, args...) }
+	if err := execb.BindCapability(host, emailCap,
+		app.EmailDeliveryDeclaration(h.Cfg.GmailSendMode), capConn); err != nil {
+		return fmt.Errorf("bind emaildelivery capability: %w", err)
 	}
 
 	// River client for starting/running approval Flows.
@@ -537,9 +546,20 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 		}
 		h.Vault = vault
 	}
-	if h.Cfg.GmailSendMode == "option-a" {
-		if h.Vault == nil || strings.TrimSpace(h.Cfg.GoogleClientID) == "" || strings.TrimSpace(h.Cfg.GoogleClientSecret) == "" {
-			return fmt.Errorf("CHASE_GMAIL_SEND_MODE=option-a requires CHASE_GMAIL_KEY plus GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET")
+	// Send-mode allowlist: option-a (direct Gmail customer sends) is
+	// removed. Gmail OAuth remains only for reading correspondence,
+	// legacy reconciliation, and corpus fixture generation.
+	switch h.Cfg.GmailSendMode {
+	case "resend", "local", "disabled":
+	default:
+		return fmt.Errorf("CHASE_GMAIL_SEND_MODE %q is not a supported send mode (use resend, local, or disabled)", h.Cfg.GmailSendMode)
+	}
+	if h.Cfg.GmailSendMode == "resend" {
+		if strings.TrimSpace(h.Cfg.DeliveryFrom) == "" {
+			return fmt.Errorf("CHASE_GMAIL_SEND_MODE=resend requires CHASE_DELIVERY_FROM")
+		}
+		if strings.TrimSpace(h.Cfg.NotificationWorkerURL) == "" {
+			return fmt.Errorf("CHASE_GMAIL_SEND_MODE=resend requires CHASE_NOTIFICATION_WORKER_URL")
 		}
 	}
 	h.HTTP = httpbound.NewServer(httpbound.Config{

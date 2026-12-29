@@ -22,13 +22,9 @@ func TestGmailSendThreadingHeadersAndThreadID(t *testing.T) {
 		_, _ = w.Write([]byte(`{"id":"gm-2","threadId":"th-9"}`))
 	}))
 	defer ts.Close()
-	conn, err := fxConnForTest(ts.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cap := NewGmailSendCapability()
-	cap.Transport = NewGmailTransport(ts.URL, ts.Client())
-	resp, err := cap.Call(context.Background(), conn, GmailSendRequest{
+	sender := &CorpusFixtureSender{Scope: CorpusFixtureScope}
+	sender.Transport = NewGmailTransport(ts.URL, ts.Client())
+	resp, err := sender.Send(context.Background(), GmailSendRequest{
 		TenantID: "t1", Recipient: "ask@pithomlabs.com",
 		Subject: "Re: Question about invoice INV-001", Body: "Follow-up",
 		MessageID: "chase-corpus-x-2@chase.local",
@@ -60,5 +56,31 @@ func TestGmailSendThreadingHeadersAndThreadID(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "References: <chase-corpus-x-1@chase.local>\r\n") {
 		t.Fatalf("raw missing References header:\n%s", raw)
+	}
+}
+
+func TestGmailReaderExtractsRFCMessageIDHeader(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id":"gm-7","threadId":"th-7","snippet":"hi",
+			"payload":{"headers":[
+				{"name":"From","value":"Client <billing@acme.test>"},
+				{"name":"Message-ID","value":"<abc123@acme.test>"},
+				{"name":"Subject","value":"Re: Invoice INV-001"}
+			],"body":{"data":"aGVsbG8"}}
+		}`))
+	}))
+	defer ts.Close()
+	reader := &HTTPGmailReader{BaseURL: ts.URL, Client: ts.Client(), Token: func(context.Context) (string, error) { return "test-token", nil }}
+	msg, err := reader.Get(context.Background(), "gm-7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.RFC822MessageID != "<abc123@acme.test>" {
+		t.Fatalf("RFC822MessageID = %q, want <abc123@acme.test>", msg.RFC822MessageID)
+	}
+	if msg.ThreadID != "th-7" || msg.ID != "gm-7" {
+		t.Fatalf("gmail ids conflated: %+v", msg)
 	}
 }

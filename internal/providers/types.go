@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	CapabilityGmailSend = "chase.gmail.send"
-	ServiceHeader       = "X-Chase-Service-Token"
+	CapabilityEmailDelivery = "chase.email.delivery"
+	ServiceHeader           = "X-Chase-Service-Token"
 )
 
 // Adapter configuration versions bound into the approval digest.

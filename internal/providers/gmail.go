@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/mail"
 	"net/url"
 	"strings"
 	"sync"
@@ -18,34 +17,10 @@ import (
 	sdk "github.com/PithomLabs/miniapp-studio/sdk"
 )
 
-// GmailSendCapability implements sdk.Capability for one approved Gmail send.
-// In Option A Core injects a short-lived OAuth access token through the
-// bounded AccessToken callback; tokens are never stored here or logged.
-type GmailSendCapability struct {
-	ID string
-	// UnknownRecorder durably marks an approved send action UNKNOWN when a
-	// provider error leaves application state ambiguous. It receives the
-	// framework EffectID and never receives token material.
-	UnknownRecorder func(ctx context.Context, req GmailSendRequest, detail, effectID string) error
-	// NotAppliedRecorder durably marks a definite not-applied provider
-	// rejection (e.g. HTTP 400/401/403/404) without claiming UNKNOWN.
-	NotAppliedRecorder func(ctx context.Context, req GmailSendRequest, detail, effectID string) error
-	// AppliedAttemptRecorder durably records that the provider reported a
-	// complete success so a later framework failure cannot leave the action
-	// silently pending without reconciliation evidence.
-	AppliedAttemptRecorder func(ctx context.Context, req GmailSendRequest, resp GmailSendResponse) error
-	// AccessToken returns a short-lived Core-owned Gmail OAuth access token.
-	AccessToken func(ctx context.Context, tenantID string) (string, error)
-	// Transport is the bounded Core-owned Option A transport. The framework
-	// fx.Conn deliberately rejects caller-supplied Authorization headers, so
-	// Option A stays inside this one isolated adapter (pinned origin, no
-	// redirects, bounded time/body) rather than modifying Miniapp Studio.
-	Transport *GmailTransport
-}
-
-// GmailTransport is the bounded Core-owned Gmail HTTP transport used by the
-// approved send Effect when Option A is enabled. It never logs or stores the
-// access token and never follows redirects.
+// GmailTransport is the bounded Core-owned Gmail HTTP transport used
+// by the legacy Gmail reconciliation interface and the corpus
+// fixture sender. It never logs or stores the access token and
+// never follows redirects.
 type GmailTransport struct {
 	BaseURL string
 	Client  *http.Client
@@ -109,227 +84,66 @@ func (t *GmailTransport) do(ctx context.Context, method, path, query string, hea
 	return sdk.ProviderResponse{StatusCode: resp.StatusCode, Body: raw, Header: map[string]string{}}, nil
 }
 
-func NewGmailSendCapability() *GmailSendCapability {
-	return &GmailSendCapability{ID: CapabilityGmailSend}
+// LegacyGmailReconciler resolves pre-existing Gmail send effects
+// (historical sends made before EmailDelivery) by searching the
+// sender mailbox for the RFC Message-ID. It is read-only: it cannot
+// send. It is NOT an EmailDelivery adapter. Zero search results are
+// inconclusive (eventual consistency), never proof of non-send.
+type LegacyGmailReconciler struct {
+	// AccessToken returns a short-lived Core-owned Gmail OAuth token.
+	AccessToken func(ctx context.Context, tenantID string) (string, error)
+	Transport   *GmailTransport
 }
 
-func (c *GmailSendCapability) Ref() sdk.CapabilityRef {
-	id := c.ID
-	if id == "" {
-		id = CapabilityGmailSend
+func (r *LegacyGmailReconciler) SearchByMessageID(ctx context.Context, tenantID, messageID string) (providerRef, threadID string, found bool, err error) {
+	if r == nil || r.Transport == nil {
+		return "", "", false, fmt.Errorf("legacy gmail reconciler: transport unavailable")
 	}
-	return sdk.CapabilityRef{ID: id}
+	if strings.TrimSpace(messageID) == "" {
+		return "", "", false, fmt.Errorf("legacy gmail reconciler: message-id required")
+	}
+	headers, err := gmailAuthHeaders(ctx, r.AccessToken, tenantID)
+	if err != nil {
+		return "", "", false, err
+	}
+	return gmailSearchByMessageID(ctx, r.Transport, headers, messageID)
 }
 
-func (c *GmailSendCapability) Call(ctx any, conn sdk.Connection, req GmailSendRequest, id sdk.EffectID) (GmailSendResponse, error) {
-	if conn == nil {
-		return GmailSendResponse{}, fmt.Errorf("gmail: connection required")
-	}
-	cctx, ok := ctx.(context.Context)
-	if !ok || cctx == nil {
-		cctx = context.Background()
-	}
-	if strings.TrimSpace(req.Subject) == "" || strings.TrimSpace(req.Body) == "" {
-		return GmailSendResponse{}, fmt.Errorf("gmail: recipient, subject, and body required")
-	}
-	if err := validateHeaderField("recipient", req.Recipient); err != nil {
-		return GmailSendResponse{}, err
-	}
-	if err := validateHeaderField("subject", req.Subject); err != nil {
-		return GmailSendResponse{}, err
-	}
-	addr, err := mail.ParseAddress(strings.TrimSpace(req.Recipient))
-	if err != nil || addr.Address != strings.TrimSpace(req.Recipient) {
-		return GmailSendResponse{}, fmt.Errorf("gmail: recipient is not a valid mailbox")
-	}
-	msgID := req.MessageID
-	if msgID == "" {
-		msgID = fmt.Sprintf("chase-%s@chase.local", id)
-	}
-	if err := validateHeaderField("message_id", msgID); err != nil {
-		return GmailSendResponse{}, err
-	}
-	if req.InReplyTo != "" {
-		if err := validateHeaderField("in_reply_to", req.InReplyTo); err != nil {
-			return GmailSendResponse{}, err
-		}
-	}
-	if req.References != "" {
-		if err := validateHeaderField("references", req.References); err != nil {
-			return GmailSendResponse{}, err
-		}
-	}
-	var raw bytes.Buffer
-	raw.WriteString("To: " + addr.Address + "\r\n")
-	raw.WriteString("Subject: " + sanitizeHeader(req.Subject) + "\r\n")
-	raw.WriteString("Message-ID: <" + sanitizeHeader(msgID) + ">\r\n")
-	if req.InReplyTo != "" {
-		raw.WriteString("In-Reply-To: " + sanitizeHeader(req.InReplyTo) + "\r\n")
-	}
-	if req.References != "" {
-		raw.WriteString("References: " + sanitizeHeader(req.References) + "\r\n")
-	}
-	raw.WriteString("Content-Type: text/plain; charset=UTF-8\r\n\r\n")
-	raw.WriteString(req.Body)
-	wireBody := map[string]string{
-		"raw": base64.RawURLEncoding.EncodeToString(raw.Bytes()),
-	}
-	if req.ThreadID != "" {
-		wireBody["threadId"] = req.ThreadID
-	}
-	body, err := json.Marshal(wireBody)
+// gmailSearchByMessageID runs the documented rfc822msgid: search and
+// returns the single matching message's Gmail IDs when present.
+func gmailSearchByMessageID(ctx context.Context, transport *GmailTransport, headers map[string]string, messageID string) (providerRef, threadID string, found bool, err error) {
+	resp, err := transport.do(ctx, http.MethodGet, "/gmail/v1/users/me/messages",
+		"q="+url.QueryEscape("rfc822msgid:"+messageID), headers, nil)
 	if err != nil {
-		return GmailSendResponse{}, err
-	}
-	headers, err := c.authHeaders(cctx, req.TenantID)
-	if err != nil {
-		if recErr := c.recordNotApplied(cctx, req, err.Error(), string(id)); recErr != nil {
-			return GmailSendResponse{}, fmt.Errorf("%w; outcome persistence failed: %v", err, recErr)
-		}
-		return GmailSendResponse{}, err
-	}
-	headers["Content-Type"] = "application/json"
-	var resp sdk.ProviderResponse
-	if c.Transport != nil {
-		resp, err = c.Transport.do(cctx, http.MethodPost, "/gmail/v1/users/me/messages/send", "", headers, body)
-	} else {
-		resp, err = conn.Do(cctx, sdk.ProviderRequest{
-			Method: "POST", Path: "/gmail/v1/users/me/messages/send",
-			Header: headers,
-			Body:   body,
-		})
-	}
-	if err != nil {
-		switch c.Classify(err) {
-		case sdk.OutcomeUnknown:
-			if recErr := c.recordUnknown(cctx, req, "Gmail transport error after send attempt", string(id)); recErr != nil {
-				return GmailSendResponse{}, fmt.Errorf("%w; outcome persistence failed: %v", err, recErr)
-			}
-		case sdk.OutcomeNotApplied:
-			if recErr := c.recordNotApplied(cctx, req, "Gmail send was rejected before application: "+err.Error(), string(id)); recErr != nil {
-				return GmailSendResponse{}, fmt.Errorf("%w; outcome persistence failed: %v", err, recErr)
-			}
-		}
-		return GmailSendResponse{}, err
+		return "", "", false, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		pe := &ProviderHTTPError{Op: "gmail.send", Status: resp.StatusCode, Body: truncateBody(resp.Body)}
-		switch c.Classify(pe) {
-		case sdk.OutcomeUnknown:
-			if recErr := c.recordUnknown(cctx, req, fmt.Sprintf("Gmail send returned HTTP %d", resp.StatusCode), string(id)); recErr != nil {
-				return GmailSendResponse{}, fmt.Errorf("%w; outcome persistence failed: %v", pe, recErr)
-			}
-		case sdk.OutcomeNotApplied:
-			if recErr := c.recordNotApplied(cctx, req, fmt.Sprintf("Gmail send was rejected (HTTP %d); not applied", resp.StatusCode), string(id)); recErr != nil {
-				return GmailSendResponse{}, fmt.Errorf("%w; outcome persistence failed: %v", pe, recErr)
-			}
-		}
-		return GmailSendResponse{}, pe
+		return "", "", false, &ProviderHTTPError{Op: "gmail.reconcile", Status: resp.StatusCode, Body: truncateBody(resp.Body)}
 	}
-	var wire struct {
-		ID       string `json:"id"`
-		ThreadID string `json:"threadId"`
-	}
-	if err := json.Unmarshal(resp.Body, &wire); err != nil {
-		orig := fmt.Errorf("gmail: decode send response: %w", err)
-		if recErr := c.recordUnknown(cctx, req, "Gmail send response was malformed", string(id)); recErr != nil {
-			return GmailSendResponse{}, fmt.Errorf("%w; outcome persistence failed: %v", orig, recErr)
-		}
-		return GmailSendResponse{}, orig
-	}
-	if wire.ID == "" || wire.ThreadID == "" {
-		orig := fmt.Errorf("gmail: send response lacked message id or thread id")
-		if recErr := c.recordUnknown(cctx, req, "Gmail send response lacked message or thread id", string(id)); recErr != nil {
-			return GmailSendResponse{}, fmt.Errorf("%w; outcome persistence failed: %v", orig, recErr)
-		}
-		return GmailSendResponse{}, orig
-	}
-	out := GmailSendResponse{
-		ProviderMessageID: wire.ID,
-		ThreadID:          wire.ThreadID,
-		Status:            "applied",
-		EffectID:          string(id),
-	}
-	if c.AppliedAttemptRecorder != nil {
-		if recErr := c.AppliedAttemptRecorder(cctx, req, out); recErr != nil {
-			return GmailSendResponse{}, fmt.Errorf("gmail: persist provider attempt: %w", recErr)
-		}
-	}
-	return out, nil
-}
-
-func (c *GmailSendCapability) Reconcile(ctx any, conn sdk.Connection, req GmailSendRequest, id sdk.EffectID) (GmailSendResponse, sdk.Outcome, error) {
-	if conn == nil || req.MessageID == "" {
-		return GmailSendResponse{}, sdk.OutcomeUnknown,
-			fmt.Errorf("gmail: reconcile requires Message-ID evidence")
-	}
-	cctx, ok := ctx.(context.Context)
-	if !ok || cctx == nil {
-		cctx = context.Background()
-	}
-	headers, err := c.authHeaders(cctx, req.TenantID)
-	if err != nil {
-		return GmailSendResponse{}, sdk.OutcomeUnknown, err
-	}
-	var resp sdk.ProviderResponse
-	if c.Transport != nil {
-		resp, err = c.Transport.do(cctx, http.MethodGet, "/gmail/v1/users/me/messages",
-			"q="+url.QueryEscape("rfc822msgid:"+req.MessageID), headers, nil)
-	} else {
-		resp, err = conn.Do(cctx, sdk.ProviderRequest{
-			Method: "GET", Path: "/gmail/v1/users/me/messages",
-			Header: headers,
-			Query:  map[string]string{"q": "rfc822msgid:" + req.MessageID},
-		})
-	}
-	if err != nil {
-		return GmailSendResponse{}, sdk.OutcomeUnknown, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return GmailSendResponse{}, sdk.OutcomeUnknown,
-			&ProviderHTTPError{Op: "gmail.reconcile", Status: resp.StatusCode, Body: truncateBody(resp.Body)}
-	}
-	var found struct {
+	var parsed struct {
 		Messages []struct {
 			ID       string `json:"id"`
 			ThreadID string `json:"threadId"`
 		} `json:"messages"`
 	}
-	if err := json.Unmarshal(resp.Body, &found); err != nil {
-		return GmailSendResponse{}, sdk.OutcomeUnknown, err
+	if err := json.Unmarshal(resp.Body, &parsed); err != nil {
+		return "", "", false, err
 	}
-	if len(found.Messages) == 1 {
-		if found.Messages[0].ID == "" || found.Messages[0].ThreadID == "" {
-			return GmailSendResponse{}, sdk.OutcomeUnknown, fmt.Errorf("gmail: reconcile response missing message or thread id")
-		}
-		out := GmailSendResponse{
-			ProviderMessageID: found.Messages[0].ID,
-			ThreadID:          found.Messages[0].ThreadID,
-			Status:            "applied",
-			EffectID:          string(id),
-			Reconciled:        true,
-		}
-		if c.AppliedAttemptRecorder != nil {
-			if recErr := c.AppliedAttemptRecorder(cctx, req, out); recErr != nil {
-				return GmailSendResponse{}, sdk.OutcomeUnknown, fmt.Errorf("gmail: persist reconciled attempt: %w", recErr)
-			}
-		}
-		return out, sdk.OutcomeApplied, nil
+	if len(parsed.Messages) == 1 && parsed.Messages[0].ID != "" && parsed.Messages[0].ThreadID != "" {
+		return parsed.Messages[0].ID, parsed.Messages[0].ThreadID, true, nil
 	}
-	// Zero results may be eventual consistency; never assume NotApplied.
-	return GmailSendResponse{}, sdk.OutcomeUnknown, nil
+	if len(parsed.Messages) > 1 {
+		return "", "", false, fmt.Errorf("legacy gmail reconciler: ambiguous message-id search (%d hits)", len(parsed.Messages))
+	}
+	return "", "", false, nil
 }
 
-func (c *GmailSendCapability) Classify(err error) sdk.Outcome {
-	return ClassifyProviderError(err)
-}
-
-func (c *GmailSendCapability) authHeaders(ctx context.Context, tenantID string) (map[string]string, error) {
+func gmailAuthHeaders(ctx context.Context, accessToken func(context.Context, string) (string, error), tenantID string) (map[string]string, error) {
 	headers := map[string]string{}
-	if c.AccessToken == nil {
+	if accessToken == nil {
 		return headers, nil
 	}
-	token, err := c.AccessToken(ctx, tenantID)
+	token, err := accessToken(ctx, tenantID)
 	if err != nil {
 		return nil, &ProviderAuthError{Op: "gmail", Detail: err.Error()}
 	}
@@ -338,20 +152,6 @@ func (c *GmailSendCapability) authHeaders(ctx context.Context, tenantID string) 
 	}
 	headers["Authorization"] = "Bearer " + token
 	return headers, nil
-}
-
-func (c *GmailSendCapability) recordUnknown(ctx context.Context, req GmailSendRequest, detail, effectID string) error {
-	if c.UnknownRecorder != nil {
-		return c.UnknownRecorder(ctx, req, detail, effectID)
-	}
-	return nil
-}
-
-func (c *GmailSendCapability) recordNotApplied(ctx context.Context, req GmailSendRequest, detail, effectID string) error {
-	if c.NotAppliedRecorder != nil {
-		return c.NotAppliedRecorder(ctx, req, detail, effectID)
-	}
-	return nil
 }
 
 func validateHeaderField(name, value string) error {
@@ -383,14 +183,17 @@ func truncateBody(raw []byte) string {
 // --- Gmail reading ---
 
 type GmailMessage struct {
-	ID         string    `json:"id"`
-	ThreadID   string    `json:"threadId"`
-	From       string    `json:"from"`
-	To         string    `json:"to"`
-	Subject    string    `json:"subject"`
-	Snippet    string    `json:"snippet"`
-	Body       string    `json:"body"`
-	ReceivedAt time.Time `json:"received_at"`
+	ID       string `json:"id"`
+	ThreadID string `json:"threadId"`
+	From     string `json:"from"`
+	To       string `json:"to"`
+	Subject  string `json:"subject"`
+	Snippet  string `json:"snippet"`
+	Body     string `json:"body"`
+	// RFC822MessageID is the RFC Message-ID header value (distinct
+	// from the Gmail thread ID).
+	RFC822MessageID string    `json:"rfc822_message_id,omitempty"`
+	ReceivedAt      time.Time `json:"received_at"`
 }
 
 type GmailReader interface {
@@ -521,6 +324,8 @@ func (g *HTTPGmailReader) Get(ctx context.Context, id string) (GmailMessage, err
 			out.To = h.Value
 		case "subject":
 			out.Subject = h.Value
+		case "message-id":
+			out.RFC822MessageID = strings.TrimSpace(h.Value)
 		}
 	}
 	if doc.Payload.Body.Data != "" {

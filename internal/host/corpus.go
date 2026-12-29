@@ -625,44 +625,36 @@ func (h *Host) handleCorpusSend(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// corpusConnStub satisfies the capability connection contract in direct
-// transport mode, where all Gmail HTTP goes through GmailTransport and
-// the framework connection is never used.
-type corpusConnStub struct{}
-
-func (corpusConnStub) Do(_ any, _ sdk.ProviderRequest) (sdk.ProviderResponse, error) {
-	return sdk.ProviderResponse{}, fmt.Errorf("corpus sends use the direct Gmail transport")
-}
-
 func (h *Host) markCorpusOutcome(ctx context.Context, tenant, effectID, status, providerMessageID, providerThreadID, detail string) error {
 	return store.InTenantTx(ctx, h.Pool, tenant, func(db store.DB) error {
 		return store.MarkCorpusSendByEffect(ctx, db, tenant, effectID, status, providerMessageID, providerThreadID, detail)
 	})
 }
 
-// corpusSenderCapability builds the direct-transport Gmail send
-// capability for one sender role, with outcome recorders persisting
-// each attempt against its corpus delivery row.
-func (h *Host) corpusSenderCapability(tenant, role string) *providers.GmailSendCapability {
-	capability := providers.NewGmailSendCapability()
-	capability.AccessToken = func(ctx context.Context, tenantID string) (string, error) {
+// corpusSenderCapability builds the dedicated corpus fixture sender
+// for one sender role (Owner-controlled Gmail accounts only; never
+// the EmailDelivery/customer-send path), with outcome recorders
+// persisting each attempt against its corpus delivery row.
+func (h *Host) corpusSenderCapability(tenant, role string) *providers.CorpusFixtureSender {
+	sender := &providers.CorpusFixtureSender{Scope: providers.CorpusFixtureScope}
+	sender.AccessToken = func(ctx context.Context, tenantID string) (string, error) {
 		return h.gmailAccessTokenForRole(ctx, tenantID, role)
 	}
 	base := strings.TrimSpace(h.Cfg.GmailBaseURL)
 	if base == "" {
 		base = "https://gmail.googleapis.com"
 	}
-	capability.Transport = providers.NewGmailTransport(base, &http.Client{Timeout: 20 * time.Second})
-	capability.UnknownRecorder = func(ctx context.Context, _ providers.GmailSendRequest, detail, effectID string) error {
+	sender.Transport = providers.NewGmailTransport(base, &http.Client{Timeout: 20 * time.Second})
+	sender.UnknownRecorder = func(ctx context.Context, _ providers.GmailSendRequest, detail, effectID string) error {
 		return h.markCorpusOutcome(ctx, tenant, effectID, "unknown", "", "", detail)
 	}
-	capability.NotAppliedRecorder = func(ctx context.Context, _ providers.GmailSendRequest, detail, effectID string) error {
+	sender.NotAppliedRecorder = func(ctx context.Context, _ providers.GmailSendRequest, detail, effectID string) error {
 		return h.markCorpusOutcome(ctx, tenant, effectID, "not_applied", "", "", detail)
 	}
-	capability.AppliedAttemptRecorder = func(ctx context.Context, _ providers.GmailSendRequest, resp providers.GmailSendResponse) error {
+	sender.AppliedRecorder = func(ctx context.Context, _ providers.GmailSendRequest, resp providers.GmailSendResponse) error {
 		return h.markCorpusOutcome(ctx, tenant, resp.EffectID, "applied", resp.ProviderMessageID, resp.ThreadID, "")
 	}
-	return capability
+	return sender
 }
 
 // runCorpusDelivery executes one delivery generation sequentially in
@@ -755,8 +747,8 @@ func (h *Host) runCorpusDeliveryLocked(ctx context.Context, tenant, manifestHash
 		}
 		return req
 	}
-	caps := map[string]*providers.GmailSendCapability{}
-	capFor := func(role string) *providers.GmailSendCapability {
+	caps := map[string]*providers.CorpusFixtureSender{}
+	capFor := func(role string) *providers.CorpusFixtureSender {
 		if c, ok := caps[role]; ok {
 			return c
 		}
@@ -771,14 +763,14 @@ func (h *Host) runCorpusDeliveryLocked(ctx context.Context, tenant, manifestHash
 			applyThread(row.ThreadGroup, row.ProviderThreadID, row.MessageIDHeader)
 			continue
 		case "unknown":
-			resp, outcome, rerr := capability.Reconcile(ctx, corpusConnStub{}, buildRequest(row), sdk.EffectID(row.EffectID))
+			resp, outcome, rerr := capability.Reconcile(ctx, buildRequest(row), row.EffectID)
 			if rerr != nil || outcome != sdk.OutcomeApplied {
 				return fmt.Errorf("corpus seq %d reconcile outcome=%v: %v", row.Seq, outcome, rerr)
 			}
 			applyThread(row.ThreadGroup, resp.ThreadID, row.MessageIDHeader)
 			continue
 		case "pending", "not_applied":
-			resp, err := capability.Call(ctx, corpusConnStub{}, buildRequest(row), sdk.EffectID(row.EffectID))
+			resp, err := capability.Send(ctx, buildRequest(row), row.EffectID)
 			if err != nil {
 				return fmt.Errorf("corpus seq %d send: %w", row.Seq, err)
 			}

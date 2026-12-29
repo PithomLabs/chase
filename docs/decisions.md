@@ -31,6 +31,15 @@ and cannot send. RFC Message-ID is a typed identity distinct from
 provider-native thread IDs everywhere (`rfc822_message_id` columns,
 neutral contract fields).
 
+## Corpus fixture sender is separate fixture generation (2026-12-28)
+
+The 14-message demo corpus is synthetic correspondence generated
+from Owner-controlled Gmail accounts, not customer communication.
+It remains on a dedicated `CorpusFixtureSender` transport in Core,
+guarded by its own authorization scope (`chase.corpus.fixture`),
+never exposed through EmailDelivery or the customer-send workflow,
+with every attempt audited against its corpus delivery row.
+
 ## UNKNOWN discipline
 
 Ambiguous provider outcomes (timeouts, concurrent/duplicate
