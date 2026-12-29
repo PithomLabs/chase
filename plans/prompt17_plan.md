@@ -39,19 +39,31 @@ themselves were never the bottleneck; ceremony around them was.
    or material scope changes. Exact-payload approval for
    customer-facing sends unchanged.
 2. **Resumable provisioning operations (code, next deploy-tooling slot).**
-   Design sketch: deployment journal entries keyed by
-   (plan digest, service, stage) in existing state dir; `deploy`
-   records each sprite registration/core deploy completion as it
-   succeeds; re-running `deploy` under the same signed digest skips
-   journal-complete services (verifying sprite binary presence/hash
-   where cheap) and resumes from the failed step. Approval consumption
-   stays per-operation on the digest as a whole-of-intended-scope
-   record, but partial completion no longer burns the operation —
-   scope cannot expand because the journal only ever records subset
-   completion of the originally approved service list. Tests:
-   journal unit tests; fake-runner provisioning test simulating
-   mid-deploy failure (Sprite 409) then successful resume under the
-   same digest; consumed-op regression for migrate/secrets unchanged.
+   Design corrected per architect review (`plans/prompt17_review.md`):
+   today `RequireApprovedOperation()` calls `ConsumeApproval()`, an
+   exclusive one-time marker, so any partial deploy burns the operation
+   (round 9 → 9b). Replacement state machine per (digest, operation):
+   `unused → in_progress → completed`, persisted in existing state dir.
+   - Non-mutating preflight (Fly authentication, binary builds) runs
+     **before** consuming the deploy operation — today consumption
+     happens first, so even preflight failure burns it.
+   - Resume (`in_progress` re-entry) allowed only for the same signed
+     digest, same deployment scope, same source/artifact hashes, and
+     an unexpired approval. Scope cannot expand: the journal only ever
+     records subset completion of the originally approved service list.
+   - Reconcile uncertain remote outcomes before repeating any external
+     mutation (verify sprite binary/service state; never blindly
+     repeat an upload/restart whose outcome is unknown).
+   - Concurrent resume attempts prevented (exclusive state lock).
+   - A `completed` deployment cannot be replayed.
+   - `provision`, `migrate`, `secrets`, and `seed` remain one-shot and
+     unchanged.
+   Tests: state-machine unit tests (unused/in_progress/completed,
+   expired, hash/scope mismatch, concurrent resume); fake-runner
+   provisioning test simulating mid-deploy failure (Sprite 409) then
+   successful resume under the same digest; preflight-failure test
+   proving the operation is not consumed; consumed-op regression for
+   migrate/secrets unchanged.
 3. **Single-source timeout hierarchy (code, small).**
    One CHASE-owned budget definition (provider 30s < worker write 40s <
    Core→worker 45s < agent→Core 55s < Core write 60s < lease 120s)
@@ -97,9 +109,21 @@ themselves were never the bottleneck; ceremony around them was.
 ## Sequencing vs demo milestone
 
 Meta Start review acceptance (round 9b) and prompt15 Phase B
-(OpenRouter) come first. P0-1 (workflow) can apply immediately at no
-cost. P0-2/P0-3 land in the next tooling slot after the golden path
-passes. P1 spikes are post-demo. P2 is backlog for Studio maintainers.
+(OpenRouter) come first — ahead of code-level prompt17 work
+(architect review, `plans/prompt17_review.md`). P0-1 (workflow/RC
+batching) can apply immediately at no cost. P0-2/P0-3 land in the next
+tooling slot after the golden path passes. P1 spikes are post-demo.
+P2 is backlog for Studio maintainers.
+
+Outcome handling when the pending Start review lands (pre-applied per
+the approved sequencing):
+
+- Reaches approval screen → Phase A passes; prompt15 Phase B
+  (OpenRouter swap) is next, still ahead of prompt17 code work.
+- Drafting blocks with a typed class → diagnose from events/logs as
+  usual; no digest ceremony changes until the fix RC.
+- Evidence `replay_unavailable` terminal → fresh Start review (new
+  run); the P1 token-consume issue stays deferred per prompt16 review.
 
 ## Risks / open questions for architect review
 
