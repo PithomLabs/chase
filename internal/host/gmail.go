@@ -467,6 +467,16 @@ WHERE exec_ref = $1 AND tenant_id = $2`, execRef, tenantID).Scan(&workflowID)
 		return fmt.Errorf("sweep: resolve workflow for exec ref %s (action %s): %w", execRef, actionID, err)
 	}
 	if err := h.FlowRT.Cancel(ctx, tenantID, workflowID, "chase-core-sweep"); err != nil {
+		// CAS race: the workflow may have reached a terminal state
+		// between Cancel's check and its compare-and-swap. A
+		// re-read that confirms terminal is a confirmed fence;
+		// anything else propagates (abort + retry next sweep).
+		if h.FlowSt != nil {
+			if wf, gerr := h.FlowSt.GetWorkflow(ctx, tenantID, workflowID); gerr == nil && wf.Status.Terminal() {
+				slog.Info("sweep workflow already terminal", "action_id", actionID, "flow_exec_ref", execRef, "status", string(wf.Status))
+				return nil
+			}
+		}
 		slog.Warn("sweep workflow cancel failed", "action_id", actionID, "flow_exec_ref", execRef, "error", err.Error())
 		return fmt.Errorf("sweep: fence workflow %s for action %s: %w", execRef, actionID, err)
 	}
