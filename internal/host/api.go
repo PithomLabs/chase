@@ -514,15 +514,23 @@ func (h *Host) handleServiceTokenConsume(w http.ResponseWriter, r *http.Request)
 		Audience  string `json:"audience"`
 		Operation string `json:"operation"`
 		// InvocationKey + RequestFingerprint bind this consume to
-		// one immutable logical invocation: an exact retry after
-		// a lost response returns the stored receipt instead of a
-		// replay rejection; any mismatch stays rejected.
+		// one immutable logical invocation. They are accepted ONLY
+		// for replay-safe read operations (providers.ReplaySafeOperation):
+		// an exact retry after a lost response then returns the
+		// stored receipt. Mutating operations must not carry an
+		// invocation identity — receipt idempotency would let a
+		// replay re-execute a side effect — and consume strictly
+		// single-use instead.
 		InvocationKey      string `json:"invocation_key"`
 		RequestFingerprint string `json:"request_fingerprint"`
 	}
 	if err := decodeJSON(r, &in); err != nil || in.Audience == "" || in.Operation == "" ||
-		in.InvocationKey == "" || in.RequestFingerprint == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("audience, operation, invocation_key, and request_fingerprint required"))
+		(in.InvocationKey == "") != (in.RequestFingerprint == "") {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("audience and operation required; invocation fields must be both present or both absent"))
+		return
+	}
+	if in.InvocationKey != "" && !providers.ReplaySafeOperation(in.Operation) {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("invocation replay not allowed for operation %q", in.Operation))
 		return
 	}
 	raw := bearer(r)
@@ -535,10 +543,29 @@ func (h *Host) handleServiceTokenConsume(w http.ResponseWriter, r *http.Request)
 		writeErr(w, statusForError(err), err)
 		return
 	}
+	expiresAt := time.Unix(claims.ExpiresAt, 0)
+	if in.InvocationKey == "" {
+		// Strict single-use consumption (all mutating operations,
+		// and replay-safe operations from pre-identity workers):
+		// the first consume executes; every retry is rejected
+		// before the handler can run again.
+		fresh, err := store.ConsumeCoreTokenNonce(r.Context(), h.Pool, claims.Tenant, claims.TokenID,
+			claims.Audience, in.Operation, expiresAt)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		if !fresh {
+			writeErr(w, http.StatusUnauthorized, security.ErrCoreTokenReplay)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"consumed": true, "audience": in.Audience, "operation": in.Operation})
+		return
+	}
 	receiptID, fresh, err := store.ConsumeServiceTokenInvocation(r.Context(), h.Pool,
 		claims.Tenant, claims.TokenID, claims.RunID,
 		claims.Audience, in.Operation, in.InvocationKey, in.RequestFingerprint,
-		time.Unix(claims.ExpiresAt, 0))
+		expiresAt)
 	if err != nil {
 		if errors.Is(err, store.ErrTokenInvocationMismatch) {
 			writeErr(w, http.StatusUnauthorized, security.ErrCoreTokenReplay)

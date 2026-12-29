@@ -359,7 +359,13 @@ func serviceClaims(r *http.Request, verifier *security.CoreTokenVerifier, replay
 	if replay == nil {
 		return security.CoreTokenClaims{}, &workerAuthError{status: http.StatusServiceUnavailable, code: "replay_unavailable"}
 	}
-	invocationKey, fingerprint := invocationIdentity(audience, operation, rawBody)
+	// Only replay-safe (read-only) operations carry an invocation
+	// identity; mutating operations consume strictly single-use so
+	// a lost response can never re-execute a side effect.
+	invocationKey, fingerprint := "", ""
+	if ReplaySafeOperation(operation) {
+		invocationKey, fingerprint = invocationIdentity(audience, operation, rawBody)
+	}
 	if err := replay.Check(r.Context(), tok, audience, operation, invocationKey, fingerprint); err != nil {
 		switch {
 		case errors.Is(err, ErrReplayRejected):

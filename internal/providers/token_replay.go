@@ -21,11 +21,32 @@ var (
 	ErrReplayUnavailable = errors.New("providers: token replay authority unavailable")
 )
 
-// ReplayChecker consumes a Core-issued token at the durable Core authority
-// for one immutable logical invocation (invocationKey + fingerprint derived
-// from audience, operation, and the exact request body). It is implemented
-// by HTTPReplayChecker for deployed workers; tests may use AllowAllReplay
-// only when exercising unrelated worker behavior.
+// ReplaySafeOperation reports whether an exact retry may safely
+// re-execute the worker handler after receiving the stored
+// consumption receipt. Receipt idempotency alone does NOT make
+// operation execution idempotent: a replayed receipt must never
+// reach a mutating handler twice. Only pure read operations are
+// replay-safe; everything else (Box index upload, Pinecone upsert,
+// Stripe checkout creation, Resend sends, inference generation)
+// uses strict single-use consumption, where any retry — even an
+// exact one — is rejected before the handler runs and the caller
+// must mint a fresh token for a new attempt.
+func ReplaySafeOperation(operation string) bool {
+	switch operation {
+	case "box.verify", "pinecone.query", "customer.reconcile":
+		return true
+	}
+	return false
+}
+
+// ReplayChecker consumes a Core-issued token at the durable Core authority.
+// For replay-safe operations the invocation identity (invocationKey +
+// fingerprint derived from audience, operation, and the exact request
+// body) is required and exact retries return the stored receipt. For all
+// other operations the identity must be empty and consumption is strict
+// single-use. It is implemented by HTTPReplayChecker for deployed
+// workers; tests may use AllowAllReplay only when exercising unrelated
+// worker behavior.
 type ReplayChecker interface {
 	Check(ctx context.Context, token, audience, operation, invocationKey, fingerprint string) error
 }
@@ -48,25 +69,31 @@ func NewHTTPReplayChecker(coreURL string, client *http.Client) *HTTPReplayChecke
 	return &HTTPReplayChecker{CoreURL: strings.TrimRight(strings.TrimSpace(coreURL), "/"), Client: client}
 }
 
-// Check consumes the token for one invocation at Core. Transient
-// transport failures and retryable 5xx/429 responses are retried
-// at most twice (three attempts total) inside one overall 15s
-// deadline, always with the identical invocation identity — Core
-// returns the same stored receipt for an exact retry after a lost
-// response, so retrying cannot double-consume. 4xx responses are
-// never retried.
+// Check consumes the token at Core. Transient transport failures
+// and retryable 5xx/429 responses are retried at most twice (three
+// attempts total) inside one overall 15s deadline. For replay-safe
+// operations the identical invocation identity is resent — Core
+// returns the same stored receipt after a lost response, so
+// retrying cannot double-consume and re-execution is a safe read.
+// For mutating operations no identity is sent: if the first
+// response was lost after Core consumed the token, the retry is
+// rejected (401) before the handler runs — fail-closed, never a
+// duplicate side effect. 4xx responses are never retried.
 func (c *HTTPReplayChecker) Check(ctx context.Context, token, audience, operation, invocationKey, fingerprint string) error {
 	if c == nil || c.CoreURL == "" {
 		return fmt.Errorf("token replay checker: Core URL unavailable")
 	}
-	if invocationKey == "" || fingerprint == "" {
-		return fmt.Errorf("%w: invocation identity required", ErrReplayUnavailable)
+	if (invocationKey == "") != (fingerprint == "") {
+		return fmt.Errorf("%w: invocation identity must be complete or empty", ErrReplayUnavailable)
+	}
+	if invocationKey != "" && !ReplaySafeOperation(operation) {
+		return fmt.Errorf("%w: invocation replay not allowed for operation %q", ErrReplayUnavailable, operation)
 	}
 	raw, err := json.Marshal(struct {
 		Audience           string `json:"audience"`
 		Operation          string `json:"operation"`
-		InvocationKey      string `json:"invocation_key"`
-		RequestFingerprint string `json:"request_fingerprint"`
+		InvocationKey      string `json:"invocation_key,omitempty"`
+		RequestFingerprint string `json:"request_fingerprint,omitempty"`
 	}{Audience: audience, Operation: operation, InvocationKey: invocationKey, RequestFingerprint: fingerprint})
 	if err != nil {
 		return err

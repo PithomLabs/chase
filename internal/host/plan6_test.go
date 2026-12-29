@@ -854,6 +854,40 @@ func TestWorkerTokenReplayIdempotentRetryAndMismatchRejected(t *testing.T) {
 	if code := post(srv2, "/v1/box/verify", boxReq); code != http.StatusOK {
 		t.Fatalf("post-restart exact retry status = %d, want 200 (durable receipt)", code)
 	}
+	// Mutating operations are strict single-use even for exact
+	// retries: the receipt mechanism must never re-execute a side
+	// effect. A dedicated Stripe token proves duplicate delivery
+	// is rejected at the auth gate before the handler runs.
+	stripeTok, err := gw.host.Tokens.Sign(security.CoreTokenClaims{
+		Tenant: DemoTenantID, Subject: security.ComponentProvider,
+		Audience:   security.AudienceProviderWorker,
+		Operations: []string{"stripe.checkout"},
+		ExpiresAt:  time.Now().Add(time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	postStripe := func(srv *httptest.Server) int {
+		raw, _ := json.Marshal(providers.StripeCheckoutRequest{TenantID: DemoTenantID, ClientEmail: "owner@acme-demo.test", Plan: "standard"})
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/stripe/checkout", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(providers.ServiceHeader, stripeTok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := postStripe(srv2); code != http.StatusOK {
+		t.Fatalf("first stripe.checkout status = %d, want 200", code)
+	}
+	if code := postStripe(srv2); code != http.StatusUnauthorized {
+		t.Fatalf("exact-retry stripe.checkout status = %d, want 401 (strict single-use; no duplicate side effect)", code)
+	}
+	if code := postStripe(srv2); code != http.StatusUnauthorized {
+		t.Fatalf("second exact-retry stripe.checkout status = %d, want 401", code)
+	}
 }
 
 func TestOwnerDocsDoNotInstructOwnerCLI(t *testing.T) {

@@ -87,13 +87,29 @@ func TestHTTPReplayCheckerRetryPolicy(t *testing.T) {
 	if calls != 3 {
 		t.Fatalf("503 calls = %d, want exactly 3 attempts", calls)
 	}
-	// Missing invocation identity never reaches the network.
+	// Strict (mutating) operations send NO invocation identity.
+	var strictBody map[string]any
+	strictSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &strictBody)
+		_, _ = w.Write([]byte(`{"consumed":true}`))
+	}))
+	defer strictSrv.Close()
+	c = NewHTTPReplayChecker(strictSrv.URL, nil)
+	if err := c.Check(context.Background(), "tok", "provider", "stripe.checkout", "", ""); err != nil {
+		t.Fatalf("strict check err = %v, want nil", err)
+	}
+	if _, present := strictBody["invocation_key"]; present {
+		t.Fatalf("strict body carried invocation_key: %v", strictBody)
+	}
+	// Invocation identity on a mutating operation is a programming
+	// error and never reaches the network.
 	calls = 0
 	c = NewHTTPReplayChecker(counting(http.StatusOK, &calls).URL, nil)
-	if err := c.Check(context.Background(), "tok", "provider", "pinecone.query", "", ""); !errors.Is(err, ErrReplayUnavailable) {
-		t.Fatalf("missing identity err = %v, want ErrReplayUnavailable", err)
+	if err := c.Check(context.Background(), "tok", "provider", "stripe.checkout", "inv-1", "fp-1"); !errors.Is(err, ErrReplayUnavailable) {
+		t.Fatalf("mutating identity err = %v, want ErrReplayUnavailable", err)
 	}
 	if calls != 0 {
-		t.Fatalf("missing identity calls = %d, want 0", calls)
+		t.Fatalf("mutating identity calls = %d, want 0", calls)
 	}
 }
