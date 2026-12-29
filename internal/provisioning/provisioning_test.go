@@ -393,3 +393,71 @@ func TestDeployAppHonorsWorkingDirectory(t *testing.T) {
 		t.Fatalf("DeployApp without Dir: %v", err)
 	}
 }
+
+func TestMachineInventoryParsesImages(t *testing.T) {
+	r := &fakeRunner{out: `[{"id":"m1","state":"started","config":{"image":"registry/app:v1"}},{"id":"m2","config":{"image":"registry/app:v1"}}]`}
+	f := NewFlyClient(r, nil)
+	refs, err := f.MachineInventory(context.Background(), "chase-core")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) != 2 || refs[0].ID != "m1" || refs[0].Image != "registry/app:v1" {
+		t.Fatalf("refs = %+v", refs)
+	}
+	// Args carry no secrets and request JSON inventory.
+	found := false
+	for _, c := range r.calls {
+		if strings.Contains(c.args, "machine list") && strings.Contains(c.args, "--json") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("machine list call missing: %+v", r.calls)
+	}
+}
+
+func TestNeonRetentionFromProjectSettings(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want int64
+	}{
+		{"nested settings", `{"project":{"id":"p1","settings":{"history_retention_seconds":172800}}}`, 172800},
+		{"top level", `{"project":{"id":"p1","history_retention_seconds":86400}}`, 86400},
+	}
+	for _, tc := range cases {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !strings.HasSuffix(r.URL.Path, "/projects/p1") {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		n := NewNeonClient(srv.URL, "test-key", srv.Client())
+		got, err := n.ProjectRetentionSeconds(context.Background(), "p1")
+		srv.Close()
+		if err != nil || got != tc.want {
+			t.Fatalf("%s: retention = %d, %v; want %d", tc.name, got, err, tc.want)
+		}
+	}
+	// Missing field fails closed.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"project":{"id":"p1"}}`))
+	}))
+	defer srv.Close()
+	n := NewNeonClient(srv.URL, "test-key", srv.Client())
+	if _, err := n.ProjectRetentionSeconds(context.Background(), "p1"); err == nil {
+		t.Fatal("missing retention accepted")
+	}
+	// Branch identity read.
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"branch":{"id":"br-1","name":"chase","parent_id":"br-0"}}`))
+	}))
+	defer srv2.Close()
+	n2 := NewNeonClient(srv2.URL, "test-key", srv2.Client())
+	br, err := n2.BranchInfo(context.Background(), "p1", "br-1")
+	if err != nil || br.ID != "br-1" || br.Name != "chase" {
+		t.Fatalf("branch = %+v, %v", br, err)
+	}
+}

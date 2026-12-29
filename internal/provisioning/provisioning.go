@@ -367,6 +367,40 @@ func (f *FlyClient) SpriteExec(ctx context.Context, sprite, script, stdin string
 // `fly ssh console -C` and returns its stdout even when the command
 // exits non-zero, so callers can surface the precise failure line.
 // Used only for read-only diagnostics (the deployment canary).
+// MachineRef is one Fly Machine's identity prior to deployment:
+// the rollback journal records these so prior images are known
+// before any mutation replaces them.
+type MachineRef struct {
+	ID    string `json:"id"`
+	Image string `json:"image"`
+}
+
+// MachineInventory lists an app's machines with their current
+// image refs (read-only; fly machine list --json).
+func (f *FlyClient) MachineInventory(ctx context.Context, app string) ([]MachineRef, error) {
+	if app == "" {
+		return nil, fmt.Errorf("Fly app required")
+	}
+	out, _, err := f.Run.Run(ctx, f.Bin, []string{"machine", "list", "--app", app, "--json"}, "", f.Extra)
+	if err != nil {
+		return nil, fmt.Errorf("machine inventory failed for %s", app)
+	}
+	var raw []struct {
+		ID     string `json:"id"`
+		Config struct {
+			Image string `json:"image"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		return nil, fmt.Errorf("machine inventory malformed for %s", app)
+	}
+	refs := make([]MachineRef, 0, len(raw))
+	for _, m := range raw {
+		refs = append(refs, MachineRef{ID: m.ID, Image: m.Config.Image})
+	}
+	return refs, nil
+}
+
 func (f *FlyClient) MachineExec(ctx context.Context, app, command string) (string, error) {
 	if app == "" || command == "" {
 		return "", fmt.Errorf("app and command required")
@@ -527,6 +561,55 @@ func (n *NeonClient) listRoles(ctx context.Context, projectID, branchID string) 
 		out = append(out, r.Name)
 	}
 	return out, nil
+}
+
+// BranchInfo fetches one branch record (read-only) into the
+// shared NeonBranchInfo identity type.
+func (n *NeonClient) BranchInfo(ctx context.Context, projectID, branchID string) (NeonBranchInfo, error) {
+	var doc struct {
+		Branch struct {
+			ID        string `json:"id"`
+			Name      string `json:"name"`
+			ParentID  string `json:"parent_id"`
+			Protected bool   `json:"protected"`
+		} `json:"branch"`
+	}
+	path := fmt.Sprintf("/api/v2/projects/%s/branches/%s", url.PathEscape(projectID), url.PathEscape(branchID))
+	if err := n.request(ctx, http.MethodGet, path, nil, &doc); err != nil {
+		return NeonBranchInfo{}, err
+	}
+	if strings.TrimSpace(doc.Branch.ID) == "" {
+		return NeonBranchInfo{}, fmt.Errorf("Neon API returned no branch identity")
+	}
+	return NeonBranchInfo{
+		ID: doc.Branch.ID, Name: doc.Branch.Name,
+		ParentID: doc.Branch.ParentID, Protected: doc.Branch.Protected,
+	}, nil
+}
+
+// ProjectRetentionSeconds reads the project's point-in-time
+// recovery retention window (history_retention_seconds lives in
+// project settings, not on the branch record). Read-only.
+func (n *NeonClient) ProjectRetentionSeconds(ctx context.Context, projectID string) (int64, error) {
+	var doc struct {
+		Project struct {
+			HistoryRetentionSeconds *int64 `json:"history_retention_seconds"`
+			Settings                *struct {
+				HistoryRetentionSeconds *int64 `json:"history_retention_seconds"`
+			} `json:"settings"`
+		} `json:"project"`
+	}
+	path := fmt.Sprintf("/api/v2/projects/%s", url.PathEscape(projectID))
+	if err := n.request(ctx, http.MethodGet, path, nil, &doc); err != nil {
+		return 0, err
+	}
+	if v := doc.Project.HistoryRetentionSeconds; v != nil {
+		return *v, nil
+	}
+	if s := doc.Project.Settings; s != nil && s.HistoryRetentionSeconds != nil {
+		return *s.HistoryRetentionSeconds, nil
+	}
+	return 0, fmt.Errorf("Neon project settings carry no history_retention_seconds")
 }
 
 func (n *NeonClient) ensureRole(ctx context.Context, projectID, branchID, name string) error {

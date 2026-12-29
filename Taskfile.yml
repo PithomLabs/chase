@@ -188,6 +188,10 @@ tasks:
     desc: Provisioning of Neon roles and Fly apps/Sprites (NOT in current signed plan scope; fails closed)
     cmds:
       - go run ./cmd/chase-provision provision --profile live
+  owner:live:preflight:
+    desc: Read-only rollback preflight inventory (requires saved plan + Owner approval; consumes no approval, no external mutation)
+    cmds:
+      - go run ./cmd/chase-provision preflight --profile live
   owner:live:migrate:
     desc: Authorized migration using CHASE_MIGRATION_DATABASE_URL only (requires Owner authorization)
     cmds:

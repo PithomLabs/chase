@@ -367,7 +367,7 @@ func canaryPassed(out string) bool {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: chase-provision <fly-check|plan|provision|secrets|migrate|deploy|seed|verify|rollback> --profile live|local [--dir path] [--manifest path]")
+		fmt.Fprintln(os.Stderr, "usage: chase-provision <fly-check|plan|preflight|provision|secrets|migrate|deploy|seed|verify|rollback> --profile live|local [--dir path] [--manifest path]")
 		os.Exit(2)
 	}
 	cmd := os.Args[1]
@@ -560,7 +560,130 @@ func main() {
 		}
 		fmt.Printf("STRIPE PRICE READY: %s\n", priceID)
 		fmt.Printf("APP READY: %s\n", coreApp)
+	case "preflight":
+		// Read-only inventory + digest-bound marker. Verifies the
+		// Owner signature for every operation WITHOUT consuming any
+		// approval, and refuses to run after any operation consumed.
+		m, values, err := requireValid(*manifestPath, *dir, *profile)
+		_ = m
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		stateDir := filepath.Join(*dir, "state")
+		plan, err := ownerapproval.LoadPlan(stateDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision: BLOCKED: no saved deployment plan for preflight:", err)
+			os.Exit(1)
+		}
+		now := time.Now().UTC()
+		if !plan.ExpiresAt.After(now) {
+			fmt.Fprintln(os.Stderr, "chase-provision: BLOCKED: deployment plan expired; regenerate plan/approval")
+			os.Exit(1)
+		}
+		ops := []string{"migrate", "secrets", "deploy"}
+		if err := assertOpsUnconsumed(stateDir, plan.Digest, ops); err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		approval, err := ownerapproval.LoadApproval(stateDir, plan.Digest)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision: BLOCKED: no Owner approval for saved plan:", err)
+			os.Exit(1)
+		}
+		for _, op := range ops {
+			if err := ownerapproval.VerifyApproval(stateDir, plan, approval, op, now); err != nil {
+				fmt.Fprintln(os.Stderr, "chase-provision:", err)
+				os.Exit(1)
+			}
+		}
+		fly := flyClient(values)
+		if err := fly.AuthCheck(ctx); err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		coreApp, err := appName(values, "CHASE_CORE_APP")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		machines, err := fly.MachineInventory(ctx, coreApp)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		if len(machines) == 0 {
+			fmt.Fprintln(os.Stderr, "chase-provision: BLOCKED: Core app has no machines to inventory")
+			os.Exit(1)
+		}
+		spriteHashes := map[string]string{}
+		for _, pair := range [][2]string{
+			{"CHASE_AGENT_APP", "agent"},
+			{"CHASE_PROVIDER_WORKER_APP", "provider-worker"},
+			{"CHASE_NOTIFICATION_WORKER_APP", "notification-worker"},
+			{"CHASE_INFERENCE_WORKER_APP", "inference-worker"},
+		} {
+			name, err := appName(values, pair[0])
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "chase-provision:", err)
+				os.Exit(1)
+			}
+			out, err := fly.SpriteExec(ctx, name, "sha256sum /home/sprite/chase", "")
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "chase-provision:", err)
+				os.Exit(1)
+			}
+			hash, err := parseSpriteBinaryHash(out)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "chase-provision:", err)
+				os.Exit(1)
+			}
+			spriteHashes[pair[1]] = hash
+		}
+		neon := provisioning.NewNeonClient(strings.TrimSpace(values["NEON_API_BASE_URL"]), strings.TrimSpace(values["NEON_API_KEY"]), nil)
+		projectID := strings.TrimSpace(values["NEON_PROJECT_ID"])
+		branchID := strings.TrimSpace(values["NEON_BRANCH_ID"])
+		retention, err := neon.ProjectRetentionSeconds(ctx, projectID)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		if retention <= 0 {
+			fmt.Fprintln(os.Stderr, "chase-provision: BLOCKED: Neon history retention is not positive; PITR window unverified")
+			os.Exit(1)
+		}
+		branch, err := neon.BranchInfo(ctx, projectID, branchID)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		if err := journalReady(*dir); err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		inv := preflightInventory{
+			CapturedAt: now.Format(time.RFC3339), CoreMachines: machines, SpriteBinaries: spriteHashes,
+			Neon: neonInventory{
+				ProjectID: projectID, BranchID: branch.ID, BranchName: branch.Name, ParentID: branch.ParentID,
+				RetentionSeconds:  retention,
+				PreserveUnderName: branch.Name + "-pre-restore-" + plan.Digest[:min(8, len(plan.Digest))],
+			},
+		}
+		if err := writePreflightMarker(*dir, plan.Digest, inv); err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		if err := appendJournal(*dir, journalEntry{PlanDigest: plan.Digest, Op: "preflight", Target: "all", Phase: "done", Prior: inv, Result: "inventory captured; no external mutation"}); err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("PREFLIGHT READY: plan=%s core_machines=%d sprites=%d neon_retention_seconds=%d\n", plan.Digest, len(machines), len(spriteHashes), retention)
 	case "secrets":
+		gatePlan, _, err := preflightGate(*dir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
 		m, values, err := authorizeOperation(*manifestPath, *dir, *profile, "secrets")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
@@ -582,10 +705,12 @@ func main() {
 			os.Exit(1)
 		}
 		// Stage every service first; activate Core only after all staging succeeds.
+		mustJournalIntent(*dir, gatePlan.Digest, "secrets", "core", map[string]any{"destination": "core", "secret_key_names": gatePlan.SecretKeys["core"]})
 		if err := fly.ImportSecrets(ctx, coreApp, coreStream); err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
+		journalDone(*dir, gatePlan.Digest, "secrets", "core", "staged")
 		fmt.Printf("SECRETS STAGED: core (%s)\n", coreApp)
 		for _, pair := range [][2]string{
 			{"CHASE_AGENT_APP", "agent"},
@@ -603,10 +728,12 @@ func main() {
 				fmt.Fprintln(os.Stderr, "chase-provision:", err)
 				os.Exit(1)
 			}
+			mustJournalIntent(*dir, gatePlan.Digest, "secrets", pair[1], map[string]any{"destination": pair[1], "secret_key_names": gatePlan.SecretKeys[pair[1]]})
 			if err := fly.PushSpriteEnv(ctx, name, stream); err != nil {
 				fmt.Fprintln(os.Stderr, "chase-provision:", err)
 				os.Exit(1)
 			}
+			journalDone(*dir, gatePlan.Digest, "secrets", pair[1], "delivered")
 			fmt.Printf("SECRETS DELIVERED: %s (%s)\n", pair[1], name)
 		}
 		if err := writeStageMarker(*dir, "secrets-staged"); err != nil {
@@ -617,11 +744,26 @@ func main() {
 		// (fly deploy applies staged secrets); never activate before deploy.
 		fmt.Printf("SECRETS STAGED ALL: core and four sprites; run owner:live:deploy to activate\n")
 	case "migrate":
+		gatePlan, inv, err := preflightGate(*dir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
 		_, values, err := authorizeOperation(*manifestPath, *dir, *profile, "migrate")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
+		restoreTS := time.Now().UTC()
+		mustJournalIntent(*dir, gatePlan.Digest, "migrate", "database", map[string]any{
+			"migrations_in_plan":        gatePlan.Migrations,
+			"neon_project_id":           inv.Neon.ProjectID,
+			"neon_branch_id":            inv.Neon.BranchID,
+			"history_retention_seconds": inv.Neon.RetentionSeconds,
+			"pitr_restore_timestamp":    restoreTS.Format(time.RFC3339),
+			"pitr_window_start":         restoreTS.Add(-time.Duration(inv.Neon.RetentionSeconds) * time.Second).Format(time.RFC3339),
+			"preserve_under_name":       inv.Neon.PreserveUnderName,
+		})
 		applyProcessEnv(values)
 		if err := host.MigrateOnly(ctx, host.LoadConfig()); err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision migrate:", err)
@@ -631,8 +773,14 @@ func main() {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
+		journalDone(*dir, gatePlan.Digest, "migrate", "database", "applied")
 		fmt.Println("MIGRATIONS APPLIED")
 	case "deploy":
+		gatePlan, inv, err := preflightGate(*dir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
 		_, values, err := authorizeOperation(*manifestPath, *dir, *profile, "deploy")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
@@ -695,6 +843,7 @@ func main() {
 				fmt.Fprintln(os.Stderr, "chase-provision:", err)
 				os.Exit(1)
 			}
+			mustJournalIntent(*dir, gatePlan.Digest, "deploy", b.service, map[string]any{"prior_binary_sha256": inv.SpriteBinaries[b.service], "source_commit": boundCommit})
 			if err := fly.UploadFile(ctx, name, binaries[b.service], "/home/sprite/chase"); err != nil {
 				fmt.Fprintln(os.Stderr, "chase-provision:", err)
 				os.Exit(1)
@@ -704,8 +853,10 @@ func main() {
 				fmt.Fprintln(os.Stderr, "chase-provision:", err)
 				os.Exit(1)
 			}
+			journalDone(*dir, gatePlan.Digest, "deploy", b.service, "registered")
 			fmt.Printf("SERVICE REGISTERED: %s\n", name)
 		}
+		mustJournalIntent(*dir, gatePlan.Digest, "deploy", "core", map[string]any{"prior_machines": inv.CoreMachines, "source_commit": boundCommit})
 		if err := fly.DeployApp(ctx, coreApp, "deploy/fly/chase-core.toml"); err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
@@ -714,6 +865,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
+		journalDone(*dir, gatePlan.Digest, "deploy", "core", "deployed")
 		fmt.Printf("DEPLOYED: %s\n", coreApp)
 	case "seed":
 		_, values, err := authorizeOperation(*manifestPath, *dir, *profile, "seed")
@@ -839,7 +991,7 @@ func main() {
 			os.Exit(1)
 		}
 	case "rollback":
-		fmt.Println("ROLLBACK: BLOCKED: no automatic rollback snapshot is available; restore previous Fly release and external config from authorized platform history")
+		fmt.Println("ROLLBACK: BLOCKED: no automatic rollback is available; prior identities are recorded in state/deployment-journal.jsonl (write-ahead intents) and state/preflight-ready.json — restore previous Fly release / Sprite binaries / Neon PITR branch manually from those records")
 		os.Exit(1)
 	default:
 		fmt.Fprintln(os.Stderr, "chase-provision: unknown command", cmd)
