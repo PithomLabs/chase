@@ -10,6 +10,8 @@ import (
 	"github.com/pithomlabs/chase/internal/domain"
 	"github.com/pithomlabs/chase/internal/providers"
 	"github.com/pithomlabs/chase/internal/store"
+
+	tdurable "github.com/PithomLabs/miniapp-studio/t1/durable"
 )
 
 // E4: a send whose provider reported applied but whose Flow receipt
@@ -86,10 +88,12 @@ WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, actionID); err != nil {
 		DemoTenantID, "rcpt_"+actionID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := gw.host.Pool.Exec(ctx, `
-UPDATE chase_approvals SET flow_exec_ref='wf-nonexistent-step0'
-WHERE tenant_id=$1 AND id=$2`, DemoTenantID, approval.ID); err != nil {
-		t.Fatal(err)
+	// Keep the real flow_exec_ref: the completed workflow is terminal,
+	// so the sweep's fence confirms (idempotent nil) and proceeds.
+	var execRef string
+	if err := gw.host.Pool.QueryRow(ctx, `SELECT flow_exec_ref FROM chase_approvals WHERE tenant_id=$1 AND id=$2`,
+		DemoTenantID, approval.ID).Scan(&execRef); err != nil || execRef == "" {
+		t.Fatalf("flow_exec_ref = %q err=%v, want the real workflow ref", execRef, err)
 	}
 	gw.gmailMu.Lock()
 	gw.gmailRead = []providers.GmailMessage{{
@@ -115,6 +119,17 @@ WHERE tenant_id=$1 AND id=$2`, DemoTenantID, approval.ID); err != nil {
 	}
 	if got := gw.gmailHits.Load(); got != hitsBefore {
 		t.Fatalf("provider send recalled during reconcile: hits %d -> %d", hitsBefore, got)
+	}
+	// The real workflow is terminal (completed; fence confirmed).
+	var wfStatus string
+	if err := gw.host.Pool.QueryRow(ctx, `
+SELECT w.status FROM durable_workflows w
+JOIN miniapp_exec_refs r ON r.tenant_id = w.tenant_id AND r.logical_key = w.id
+WHERE r.exec_ref = $1 AND r.tenant_id = $2`, execRef, DemoTenantID).Scan(&wfStatus); err != nil {
+		t.Fatalf("get workflow status: %v", err)
+	}
+	if !tdurable.Status(wfStatus).Terminal() {
+		t.Fatalf("workflow status = %q, want terminal after sweep fence", wfStatus)
 	}
 	// A second sweep is a no-op for the finalized action.
 	if _, err := gw.host.SweepStaleGmailAttempts(ctx, time.Now().UTC()); err != nil {
@@ -161,5 +176,112 @@ func TestGmailSendAttemptUpsertPreservesProviderIDs(t *testing.T) {
 	}
 	if attempt.ProviderMessageID == "" {
 		t.Fatal("provider_message_id clobbered by empty upsert")
+	}
+}
+
+// C2: an unconfirmable fence (bogus exec ref) must abort recovery
+// for that candidate — no Gmail search, no finalize — and surface
+// an error to the sweep caller (River retry).
+func TestSweepCancelFailureBlocksLegacyReconcile(t *testing.T) {
+	gw := newGoldenWorld(t)
+	sess, approval := gw.driveRole2AToApproval(t)
+	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
+		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
+	}, nil); code != http.StatusOK {
+		t.Fatalf("approve HTTP %d", code)
+	}
+	state := waitDashboardState(t, gw, sess, "completed", "")
+	actionID := state.Action.ID
+	ctx := context.Background()
+	if _, err := gw.host.Pool.Exec(ctx, `
+UPDATE chase_external_actions
+SET status='unknown', provider='gmail', effect_id='eff-step0',
+    provider_ref='', thread_id='', rfc822_message_id=''
+WHERE tenant_id=$1 AND id=$2`, DemoTenantID, actionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gw.host.Pool.Exec(ctx, `
+UPDATE chase_gmail_send_attempts
+SET outcome='unknown', effect_id='eff-step0', provider_message_id='', thread_id=''
+WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, actionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gw.host.Pool.Exec(ctx, `
+UPDATE chase_approvals SET flow_exec_ref='wf-bogus-nonexistent'
+WHERE tenant_id=$1 AND id=$2`, DemoTenantID, approval.ID); err != nil {
+		t.Fatal(err)
+	}
+	gw.gmailMu.Lock()
+	gw.gmailRead = []providers.GmailMessage{{
+		ID: "gm-step0", ThreadID: "th-step0",
+		From: gw.host.Cfg.OwnerEmail, To: "billing@acme.test",
+		Subject: "Re: Invoice INV-001", ReceivedAt: time.Now().UTC(),
+	}}
+	gw.gmailMu.Unlock()
+	gw.host.legacyReconciler = &providers.LegacyGmailReconciler{
+		Transport: providers.NewGmailTransport(gw.gmail.URL, gw.gmail.Client()),
+	}
+	hitsBefore := gw.gmailReconcileHits.Load()
+	_, err := gw.host.SweepStaleGmailAttempts(ctx, time.Now().UTC())
+	if err == nil {
+		t.Fatal("sweep succeeded despite unfenced bogus workflow ref, want error")
+	}
+	if got := gw.gmailReconcileHits.Load(); got != hitsBefore {
+		t.Fatalf("gmail search ran despite failed fence: reconcile hits %d -> %d", hitsBefore, got)
+	}
+	var status string
+	if err := gw.host.Pool.QueryRow(ctx, `SELECT status FROM chase_external_actions WHERE tenant_id=$1 AND id=$2`,
+		DemoTenantID, actionID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != domain.ActionUnknown {
+		t.Fatalf("action status = %q, want unknown preserved (no finalize on assumed fence)", status)
+	}
+}
+
+// C2 on the finalize path: unfenced provider_applied must not finalize.
+func TestSweepCancelFailureBlocksFinalize(t *testing.T) {
+	gw := newGoldenWorld(t)
+	sess, approval := gw.driveRole2AToApproval(t)
+	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
+		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
+	}, nil); code != http.StatusOK {
+		t.Fatalf("approve HTTP %d", code)
+	}
+	state := waitDashboardState(t, gw, sess, "completed", "")
+	actionID := state.Action.ID
+	ctx := context.Background()
+	if _, err := gw.host.Pool.Exec(ctx, `UPDATE chase_external_actions SET status='pending'
+WHERE tenant_id=$1 AND id=$2`, DemoTenantID, actionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gw.host.Pool.Exec(ctx, `DELETE FROM chase_send_receipts WHERE tenant_id=$1 AND id=$2`,
+		DemoTenantID, "rcpt_"+actionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gw.host.Pool.Exec(ctx, `UPDATE chase_gmail_send_attempts SET updated_at=now()-interval '2 minutes'
+WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, actionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gw.host.Pool.Exec(ctx, `
+UPDATE chase_approvals SET flow_exec_ref='wf-bogus-nonexistent'
+WHERE tenant_id=$1 AND id=$2`, DemoTenantID, approval.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gw.host.SweepStaleGmailAttempts(ctx, time.Now().UTC().Add(-30*time.Second)); err == nil {
+		t.Fatal("sweep succeeded despite unfenced bogus workflow ref, want error")
+	}
+	var status string
+	var receipts int
+	if err := gw.host.Pool.QueryRow(ctx, `SELECT status FROM chase_external_actions WHERE tenant_id=$1 AND id=$2`,
+		DemoTenantID, actionID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.host.Pool.QueryRow(ctx, `SELECT count(*) FROM chase_send_receipts WHERE tenant_id=$1 AND id=$2`,
+		DemoTenantID, "rcpt_"+actionID).Scan(&receipts); err != nil {
+		t.Fatal(err)
+	}
+	if status != "pending" || receipts != 0 {
+		t.Fatalf("action=%q receipts=%d, want pending/0 (no finalize on assumed fence)", status, receipts)
 	}
 }

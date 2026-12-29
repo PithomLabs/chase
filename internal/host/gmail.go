@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -443,18 +444,34 @@ func (h *Host) legacyReconcilerForSweep() *providers.LegacyGmailReconciler {
 }
 
 // sweepCancelWorkflow fences a stuck approval workflow so it can
-// never repeatedly attempt an ambiguous effect. Cancellation is
-// idempotent at the runtime; failures are logged, never fatal to
-// the sweep (the business action state remains authoritative).
-func (h *Host) sweepCancelWorkflow(ctx context.Context, tenantID, execRef, actionID string) {
-	if h.FlowRT == nil || strings.TrimSpace(execRef) == "" {
-		return
+// never repeatedly attempt an ambiguous effect. It returns nil only
+// when the runtime positively confirms the fence (cancel applied,
+// or the workflow is already terminal — Cancel is idempotent-nil
+// there). An empty execRef means the approval never started a
+// workflow. Any other failure propagates: callers must not search
+// or finalize on an unconfirmed fence.
+func (h *Host) sweepCancelWorkflow(ctx context.Context, tenantID, execRef, actionID string) error {
+	if strings.TrimSpace(execRef) == "" {
+		return nil
 	}
-	if err := h.FlowRT.Cancel(ctx, tenantID, execRef, "chase-core-sweep"); err != nil {
+	if h.FlowRT == nil {
+		return fmt.Errorf("sweep: flow runtime unavailable to fence workflow %s for action %s", execRef, actionID)
+	}
+	// Exec refs are opaque engine refs ("v1:<hash>"), resolved via
+	// the Start-written miniapp_exec_refs row to the workflow's
+	// logical key (the durable_workflows id) — never parsed.
+	var workflowID string
+	err := h.Pool.QueryRow(ctx, `SELECT logical_key FROM miniapp_exec_refs
+WHERE exec_ref = $1 AND tenant_id = $2`, execRef, tenantID).Scan(&workflowID)
+	if err != nil {
+		return fmt.Errorf("sweep: resolve workflow for exec ref %s (action %s): %w", execRef, actionID, err)
+	}
+	if err := h.FlowRT.Cancel(ctx, tenantID, workflowID, "chase-core-sweep"); err != nil {
 		slog.Warn("sweep workflow cancel failed", "action_id", actionID, "flow_exec_ref", execRef, "error", err.Error())
-		return
+		return fmt.Errorf("sweep: fence workflow %s for action %s: %w", execRef, actionID, err)
 	}
 	slog.Info("sweep workflow canceled", "action_id", actionID, "flow_exec_ref", execRef)
+	return nil
 }
 
 type sweepActionContext struct {
@@ -584,10 +601,12 @@ ORDER BY a.updated_at LIMIT 100`, tenantID, olderThan.UTC())
 	}); err != nil {
 		return 0, err
 	}
+	var sweepErrs []error
 	for _, actionID := range pendingIDs {
 		n, err := h.sweepPendingAttempt(ctx, tenantID, actionID)
 		if err != nil {
 			slog.Warn("sweep pending attempt failed", "action_id", actionID, "error", err.Error())
+			sweepErrs = append(sweepErrs, err)
 			continue
 		}
 		updated += n
@@ -615,7 +634,7 @@ ORDER BY x.updated_at LIMIT 100`, tenantID)
 		}
 		return rows.Err()
 	}); err != nil {
-		return updated, err
+		return updated, errors.Join(append(sweepErrs, err)...)
 	}
 	if len(legacyIDs) > 0 {
 		reconciler := h.legacyReconcilerForSweep()
@@ -623,12 +642,13 @@ ORDER BY x.updated_at LIMIT 100`, tenantID)
 			n, err := h.sweepLegacyUnknown(ctx, tenantID, actionID, reconciler)
 			if err != nil {
 				slog.Warn("sweep legacy reconcile failed", "action_id", actionID, "error", err.Error())
+				sweepErrs = append(sweepErrs, err)
 				continue
 			}
 			updated += n
 		}
 	}
-	return updated, nil
+	return updated, errors.Join(sweepErrs...)
 }
 
 func (h *Host) sweepPendingAttempt(ctx context.Context, tenantID, actionID string) (int, error) {
@@ -642,6 +662,11 @@ func (h *Host) sweepPendingAttempt(ctx context.Context, tenantID, actionID strin
 	}
 	if ac == nil || ac.status != "pending" {
 		return 0, nil
+	}
+	// Fence first: never finalize or promote on an unconfirmed
+	// cancellation; the sweep retries this candidate later.
+	if err := h.sweepCancelWorkflow(ctx, tenantID, ac.execRef, actionID); err != nil {
+		return 0, err
 	}
 	if ac.attemptOutcome == "provider_applied" && strings.TrimSpace(ac.attemptProvID) != "" {
 		// Finalize through the shared receipt transaction without
@@ -661,7 +686,6 @@ func (h *Host) sweepPendingAttempt(ctx context.Context, tenantID, actionID strin
 			return 0, err
 		}
 		slog.Info("sweep finalized provider-applied attempt", "action_id", actionID, "provider", ac.provider)
-		h.sweepCancelWorkflow(ctx, tenantID, ac.execRef, actionID)
 		return 1, nil
 	}
 	// Aged ambiguous attempt without usable provider evidence:
@@ -700,7 +724,6 @@ WHERE tenant_id=$3 AND id=$4 AND status='pending'`, ac.effectID, detail, tenantI
 	if err != nil {
 		return 0, err
 	}
-	h.sweepCancelWorkflow(ctx, tenantID, ac.execRef, actionID)
 	return 1, nil
 }
 
@@ -718,8 +741,11 @@ func (h *Host) sweepLegacyUnknown(ctx context.Context, tenantID, actionID string
 	}
 	// Fence first, regardless of outcome: the stuck workflow must
 	// never keep attempting the ambiguous effect while the
-	// independent reconciler searches.
-	h.sweepCancelWorkflow(ctx, tenantID, ac.execRef, actionID)
+	// independent reconciler searches. An unconfirmed fence aborts
+	// this candidate (no search, no finalize) for the next sweep.
+	if err := h.sweepCancelWorkflow(ctx, tenantID, ac.execRef, actionID); err != nil {
+		return 0, err
+	}
 	providerRef, threadID, found, err := reconciler.SearchByMessageID(ctx, tenantID, ac.messageID(actionID))
 	if err != nil {
 		return 0, err
