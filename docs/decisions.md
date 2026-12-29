@@ -1,6 +1,26 @@
 # Architecture Decisions
 
-## D8 superseded — customer email sends via Notification Worker (2026-12-28)
+## D8 — CORRECTION (2026-12-29): supersession claim withdrawn
+
+The text previously in this section claimed D8 was superseded on
+2026-12-28. Audit on Issue #1 (comment 8194866031) found no
+Owner-authored authorization for that supersession in the GitHub
+record: the text was introduced by agent-implemented commit
+`a45575a` (committer identity is the repo-configured Owner
+identity used by all agent commits, so authorship is not
+probative), and no Owner-authored Issue #1 comment authorizes
+Resend for customer collection email. The supersession claim is
+therefore **withdrawn as unsubstantiated**. Original D8 stands
+authoritative until the Owner records a supersession decision
+themselves: no customer email through the Notification Worker;
+customer-facing collection/reply messages use the customer's
+authorized mailbox via the Core-owned Gmail send path; Resend is
+restricted to CHASE notifications; exact-payload Owner approval
+required before any customer send. Note: no Gmail EmailDelivery
+send adapter is currently implemented (adapters: Resend, Local),
+so customer sending is unavailable until a future candidate
+implements and separately authorizes that path. The superseded
+text follows for historical reference only — do not rely on it:
 
 Decision D8 ("no customer email through the Notification Worker")
 is superseded for application-originated transactional/customer
