@@ -111,3 +111,49 @@ func TestParseSpriteBinaryHash(t *testing.T) {
 		t.Fatal("missing digest accepted")
 	}
 }
+
+func TestJournalDonePropagatesError(t *testing.T) {
+	dir := t.TempDir()
+	// Make the journal path a directory: appends must fail closed.
+	jp := journalPath(dir)
+	if err := os.MkdirAll(jp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := journalDone(dir, "d1", "migrate", "database", "applied"); err == nil {
+		t.Fatal("journalDone on unwritable journal accepted, want propagated error")
+	}
+}
+
+func TestValidatePreflightInventory(t *testing.T) {
+	full := func() preflightInventory {
+		inv := testInventory()
+		inv.SpriteBinaries = map[string]string{
+			"agent": strings.Repeat("a", 64), "provider-worker": strings.Repeat("b", 64),
+			"notification-worker": strings.Repeat("c", 64), "inference-worker": strings.Repeat("d", 64),
+		}
+		return inv
+	}
+	if err := validatePreflightInventory(full(), "br-1", "chase"); err != nil {
+		t.Fatalf("valid inventory rejected: %v", err)
+	}
+	cases := []struct {
+		name   string
+		mutate func(*preflightInventory)
+	}{
+		{"branch id mismatch", func(i *preflightInventory) { i.Neon.BranchID = "br-other" }},
+		{"branch name mismatch", func(i *preflightInventory) { i.Neon.BranchName = "other" }},
+		{"zero retention", func(i *preflightInventory) { i.Neon.RetentionSeconds = 0 }},
+		{"no machines", func(i *preflightInventory) { i.CoreMachines = nil }},
+		{"machine empty id", func(i *preflightInventory) { i.CoreMachines[0].ID = "" }},
+		{"machine empty image", func(i *preflightInventory) { i.CoreMachines[0].Image = " " }},
+		{"sprite missing", func(i *preflightInventory) { delete(i.SpriteBinaries, "agent") }},
+		{"sprite bad hash", func(i *preflightInventory) { i.SpriteBinaries["agent"] = "xyz" }},
+	}
+	for _, tc := range cases {
+		inv := full()
+		tc.mutate(&inv)
+		if err := validatePreflightInventory(inv, "br-1", "chase"); err == nil {
+			t.Fatalf("%s: invalid inventory accepted", tc.name)
+		}
+	}
+}

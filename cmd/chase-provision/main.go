@@ -20,6 +20,7 @@ import (
 	"github.com/pithomlabs/chase/internal/ownerconfig"
 	"github.com/pithomlabs/chase/internal/provisioning"
 	"github.com/pithomlabs/chase/internal/safeio"
+	"github.com/pithomlabs/chase/internal/store"
 )
 
 func defaultConfigDir() string {
@@ -669,11 +670,16 @@ func main() {
 				PreserveUnderName: branch.Name + "-pre-restore-" + plan.Digest[:min(8, len(plan.Digest))],
 			},
 		}
-		if err := writePreflightMarker(*dir, plan.Digest, inv); err != nil {
+		if err := validatePreflightInventory(inv, branchID, strings.TrimSpace(values["NEON_BRANCH_NAME"])); err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision: BLOCKED: preflight inventory does not match configured targets:", err)
+			os.Exit(1)
+		}
+		// Journal first: a journal failure must leave no usable marker.
+		if err := appendJournal(*dir, journalEntry{PlanDigest: plan.Digest, Op: "preflight", Target: "all", Phase: "done", Prior: inv, Result: "inventory captured; no external mutation"}); err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
-		if err := appendJournal(*dir, journalEntry{PlanDigest: plan.Digest, Op: "preflight", Target: "all", Phase: "done", Prior: inv, Result: "inventory captured; no external mutation"}); err != nil {
+		if err := writePreflightMarker(*dir, plan.Digest, inv); err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
@@ -710,7 +716,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
-		journalDone(*dir, gatePlan.Digest, "secrets", "core", "staged")
+		mustJournalDone(*dir, gatePlan.Digest, "secrets", "core", "staged")
 		fmt.Printf("SECRETS STAGED: core (%s)\n", coreApp)
 		for _, pair := range [][2]string{
 			{"CHASE_AGENT_APP", "agent"},
@@ -733,7 +739,7 @@ func main() {
 				fmt.Fprintln(os.Stderr, "chase-provision:", err)
 				os.Exit(1)
 			}
-			journalDone(*dir, gatePlan.Digest, "secrets", pair[1], "delivered")
+			mustJournalDone(*dir, gatePlan.Digest, "secrets", pair[1], "delivered")
 			fmt.Printf("SECRETS DELIVERED: %s (%s)\n", pair[1], name)
 		}
 		if err := writeStageMarker(*dir, "secrets-staged"); err != nil {
@@ -749,6 +755,18 @@ func main() {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
+		// Gather the ACTUAL prior migration state before approval
+		// consumption so a read failure stays retryable.
+		_, preValues, err := requireValid(*manifestPath, *dir, *profile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		appliedBefore, err := store.AppliedMigrations(ctx, strings.TrimSpace(preValues["CHASE_MIGRATION_DATABASE_URL"]))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision: BLOCKED: cannot establish prior migration state:", err)
+			os.Exit(1)
+		}
 		_, values, err := authorizeOperation(*manifestPath, *dir, *profile, "migrate")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
@@ -756,6 +774,7 @@ func main() {
 		}
 		restoreTS := time.Now().UTC()
 		mustJournalIntent(*dir, gatePlan.Digest, "migrate", "database", map[string]any{
+			"applied_migrations_before": appliedBefore,
 			"migrations_in_plan":        gatePlan.Migrations,
 			"neon_project_id":           inv.Neon.ProjectID,
 			"neon_branch_id":            inv.Neon.BranchID,
@@ -769,11 +788,11 @@ func main() {
 			fmt.Fprintln(os.Stderr, "chase-provision migrate:", err)
 			os.Exit(1)
 		}
+		mustJournalDone(*dir, gatePlan.Digest, "migrate", "database", "applied")
 		if err := writeStageMarker(*dir, "migrations-ready"); err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
-		journalDone(*dir, gatePlan.Digest, "migrate", "database", "applied")
 		fmt.Println("MIGRATIONS APPLIED")
 	case "deploy":
 		gatePlan, inv, err := preflightGate(*dir)
@@ -853,7 +872,7 @@ func main() {
 				fmt.Fprintln(os.Stderr, "chase-provision:", err)
 				os.Exit(1)
 			}
-			journalDone(*dir, gatePlan.Digest, "deploy", b.service, "registered")
+			mustJournalDone(*dir, gatePlan.Digest, "deploy", b.service, "registered")
 			fmt.Printf("SERVICE REGISTERED: %s\n", name)
 		}
 		mustJournalIntent(*dir, gatePlan.Digest, "deploy", "core", map[string]any{"prior_machines": inv.CoreMachines, "source_commit": boundCommit})
@@ -861,11 +880,11 @@ func main() {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
+		mustJournalDone(*dir, gatePlan.Digest, "deploy", "core", "deployed")
 		if err := writeStageMarker(*dir, "deploy-ready"); err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
-		journalDone(*dir, gatePlan.Digest, "deploy", "core", "deployed")
 		fmt.Printf("DEPLOYED: %s\n", coreApp)
 	case "seed":
 		_, values, err := authorizeOperation(*manifestPath, *dir, *profile, "seed")

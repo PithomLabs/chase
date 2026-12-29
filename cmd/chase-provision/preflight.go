@@ -91,11 +91,18 @@ func mustJournalIntent(dir, planDigest, op, target string, prior any) {
 	}
 }
 
-func journalDone(dir, planDigest, op, target, result string) {
-	if err := appendJournal(dir, journalEntry{PlanDigest: planDigest, Op: op, Target: target, Phase: "done", Result: result}); err != nil {
-		// The mutation already happened; a failed completion entry
-		// must be loud but cannot undo it.
-		fmt.Fprintf(os.Stderr, "chase-provision: WARNING: journal completion entry failed for %s/%s: %v\n", op, target, err)
+func journalDone(dir, planDigest, op, target, result string) error {
+	return appendJournal(dir, journalEntry{PlanDigest: planDigest, Op: op, Target: target, Phase: "done", Result: result})
+}
+
+// mustJournalDone records a completed mutation. On failure it
+// stops execution BEFORE any subsequent mutation or readiness
+// marker: the completed mutation is reported as not durably
+// recorded and must not be blindly retried.
+func mustJournalDone(dir, planDigest, op, target, result string) {
+	if err := journalDone(dir, planDigest, op, target, result); err != nil {
+		fmt.Fprintf(os.Stderr, "chase-provision: BLOCKED: mutation %s/%s occurred but its journal completion was not durably recorded: %v (stop; do not blindly retry — resolve journal storage and reconcile manually)\n", op, target, err)
+		os.Exit(1)
 	}
 }
 
@@ -194,6 +201,38 @@ func assertOpsUnconsumed(stateDir, planDigest string, ops []string) error {
 			return fmt.Errorf("operation %q already consumed for this plan; preflight must precede all operations (regenerate plan/approval)", op)
 		} else if !os.IsNotExist(err) {
 			return fmt.Errorf("check consumed marker for %s: %w", op, err)
+		}
+	}
+	return nil
+}
+
+// validatePreflightInventory proves the captured inventory
+// matches the configured targets exactly: Neon branch ID and name
+// must equal the configured values, every Core machine must carry
+// a nonempty ID and image ref, and all four sprite binary hashes
+// must be present. Runs before any journal/marker write.
+func validatePreflightInventory(inv preflightInventory, wantBranchID, wantBranchName string) error {
+	if inv.Neon.BranchID == "" || inv.Neon.BranchID != strings.TrimSpace(wantBranchID) {
+		return fmt.Errorf("Neon branch ID mismatch: inventory %q vs configured %q", inv.Neon.BranchID, strings.TrimSpace(wantBranchID))
+	}
+	if inv.Neon.BranchName != strings.TrimSpace(wantBranchName) {
+		return fmt.Errorf("Neon branch name mismatch: inventory %q vs configured %q", inv.Neon.BranchName, strings.TrimSpace(wantBranchName))
+	}
+	if inv.Neon.RetentionSeconds <= 0 {
+		return fmt.Errorf("Neon history retention is not positive")
+	}
+	if len(inv.CoreMachines) == 0 {
+		return fmt.Errorf("Core inventory has no machines")
+	}
+	for _, m := range inv.CoreMachines {
+		if strings.TrimSpace(m.ID) == "" || strings.TrimSpace(m.Image) == "" {
+			return fmt.Errorf("Core machine inventory incomplete (id=%q image empty=%v)", m.ID, strings.TrimSpace(m.Image) == "")
+		}
+	}
+	for _, svc := range []string{"agent", "provider-worker", "notification-worker", "inference-worker"} {
+		hash, ok := inv.SpriteBinaries[svc]
+		if !ok || !sha256HexRe.MatchString(hash) {
+			return fmt.Errorf("sprite binary inventory missing/invalid for %s", svc)
 		}
 	}
 	return nil
