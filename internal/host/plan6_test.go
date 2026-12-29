@@ -567,8 +567,13 @@ func TestAgentDraftRejectsFabricatedAndCrossRunEvidenceWithoutInference(t *testi
 	if code != http.StatusOK {
 		t.Fatalf("valid draft status = %d body=%s", code, body)
 	}
-	if gw.inferHits.Load() != 1 {
-		t.Fatalf("inference hits = %d, want 1", gw.inferHits.Load())
+	// The valid draft is composed deterministically; inference is
+	// never consulted on the draft path anymore.
+	if gw.inferHits.Load() != 0 {
+		t.Fatalf("inference hits = %d, want 0 (composer draft)", gw.inferHits.Load())
+	}
+	if !strings.Contains(string(body), "box-file-sow") || !strings.Contains(string(body), "disputed") {
+		t.Fatalf("composed draft body = %s, want attributed disputed draft", body)
 	}
 	// Caller-supplied passage/verified fields are rejected outright.
 	tok = runTokenForTest(t, gw, "run-draft-test", "agent.draft")
@@ -788,7 +793,7 @@ func TestAgentRunTokensReplayProtectedAndOperationScoped(t *testing.T) {
 	}
 }
 
-func TestWorkerTokenReplayDurableAcrossRestartAndOperationScoped(t *testing.T) {
+func TestWorkerTokenReplayIdempotentRetryAndMismatchRejected(t *testing.T) {
 	gw := newGoldenWorld(t)
 	tok, err := gw.host.Tokens.Sign(security.CoreTokenClaims{
 		Tenant: DemoTenantID, Subject: security.ComponentProvider,
@@ -825,28 +830,29 @@ func TestWorkerTokenReplayDurableAcrossRestartAndOperationScoped(t *testing.T) {
 	if code := post(srv, "/v1/box/verify", boxReq); code != http.StatusOK {
 		t.Fatalf("first box.verify status = %d", code)
 	}
-	if code := post(srv, "/v1/box/verify", boxReq); code != http.StatusUnauthorized {
-		t.Fatalf("replayed box.verify status = %d, want 401", code)
+	// Exact retry of the same invocation (lost response) returns
+	// the stored receipt: the guarded read executes again safely.
+	if code := post(srv, "/v1/box/verify", boxReq); code != http.StatusOK {
+		t.Fatalf("exact retry box.verify status = %d, want 200 (idempotent receipt)", code)
 	}
-	// A different operation from the same multi-step token is still allowed.
+	// Same token, different request body: a different invocation.
+	otherBoxReq := boxReq
+	otherBoxReq.BoxVersionID = "box-ver-rate-1"
+	if code := post(srv, "/v1/box/verify", otherBoxReq); code != http.StatusUnauthorized {
+		t.Fatalf("different-body box.verify status = %d, want 401 (invocation mismatch)", code)
+	}
+	// Same token, different operation: also a different invocation.
 	queryReq := providers.PineconeQueryRequest{TenantID: DemoTenantID, Query: "governing payment terms", TopK: 2}
-	if code := post(srv, "/v1/pinecone/query", queryReq); code != http.StatusOK {
-		t.Fatalf("first pinecone.query status = %d", code)
+	if code := post(srv, "/v1/pinecone/query", queryReq); code != http.StatusUnauthorized {
+		t.Fatalf("different-operation status = %d, want 401 (one token = one invocation)", code)
 	}
 	srv.Close()
-	// Worker restart must not forget consumed JTIs: replay authority is durable
-	// in Core, not process memory.
+	// Worker restart must not forget consumption receipts: replay
+	// authority is durable in Core, not process memory.
 	srv2 := newWorker()
 	defer srv2.Close()
-	if code := post(srv2, "/v1/pinecone/query", queryReq); code != http.StatusUnauthorized {
-		t.Fatalf("post-restart pinecone.query replay status = %d, want 401", code)
-	}
-	stripeReq := providers.StripeCheckoutRequest{TenantID: DemoTenantID, ClientEmail: "owner@acme-demo.test", Plan: "standard"}
-	if code := post(srv2, "/v1/stripe/checkout", stripeReq); code != http.StatusOK {
-		t.Fatalf("first stripe.checkout status = %d", code)
-	}
-	if code := post(srv2, "/v1/stripe/checkout", stripeReq); code != http.StatusUnauthorized {
-		t.Fatalf("replayed stripe.checkout status = %d, want 401", code)
+	if code := post(srv2, "/v1/box/verify", boxReq); code != http.StatusOK {
+		t.Fatalf("post-restart exact retry status = %d, want 200 (durable receipt)", code)
 	}
 }
 

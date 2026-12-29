@@ -160,10 +160,9 @@ func TestFailRunIfActiveGuard(t *testing.T) {
 
 // An empty inference draft is terminated by Core itself
 // (agent_empty_draft) and never reclaim-loops.
-func TestAgentEmptyDraftIsTerminal(t *testing.T) {
+func TestAgentDraftNeverEmptyDespiteEmptyInference(t *testing.T) {
 	gw := newGoldenWorld(t)
 	h := gw.host
-	h.Cfg.AgentPollTimeout = 120 * time.Millisecond
 	ctx := context.Background()
 	corrSeedReceiver(t, gw)
 
@@ -190,21 +189,16 @@ func TestAgentEmptyDraftIsTerminal(t *testing.T) {
 	if err != nil || assign == nil || assign.Run == nil || assign.Run.ID != runID {
 		t.Fatalf("poll assign = %+v, %v; want run %s", assign, err, runID)
 	}
-	if _, err := ag.ExecuteRun(ctx, assign); err == nil {
-		t.Fatal("ExecuteRun with empty inference draft succeeded")
+	// The deterministic composer never produces an empty draft and
+	// never consults inference: an empty model response is ignored.
+	if _, err := ag.ExecuteRun(ctx, assign); err != nil {
+		t.Fatalf("ExecuteRun with empty inference response: %v, want composer success", err)
 	}
-	if status, code := runStatusCode(t, gw, runID); status != domain.RunFailed || code != domain.BlockedAgentEmptyDraft {
-		t.Fatalf("run = %s/%s, want failed/%s", status, code, domain.BlockedAgentEmptyDraft)
-	}
-	var blocked int
-	if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM chase_agent_run_events WHERE run_id = $1 AND step = 'proposal.drafting' AND status = 'blocked'`, runID).Scan(&blocked); err != nil {
+	var subject, body string
+	if err := h.Pool.QueryRow(ctx, `SELECT subject, body FROM chase_proposals WHERE run_id = $1`, runID).Scan(&subject, &body); err != nil {
 		t.Fatal(err)
 	}
-	if blocked != 1 {
-		t.Fatalf("empty-draft blocked events = %d, want 1", blocked)
-	}
-	again, err := ag.Poll(ctx)
-	if err != nil || again != nil {
-		t.Fatalf("poll after empty-draft terminal = %+v, %v; want nil,nil (not reclaimable)", again, err)
+	if subject == "" || body == "" {
+		t.Fatalf("persisted proposal subject=%q body empty, want non-empty composer draft", subject)
 	}
 }
