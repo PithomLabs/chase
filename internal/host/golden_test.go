@@ -140,7 +140,7 @@ func newGoldenWorldWithScenario(t *testing.T, scenario *benchmark.Scenario, muta
 
 	notifyCfg := &providers.NotificationServer{
 		Tokens: keys.coreVerifier, Replay: providers.AllowAllReplay{}, Resend: resend, OwnerEmail: scenario.Recipient,
-		ResendFrom: "CHASE <onboarding@resend.dev>",
+		ResendFrom: "CHASE <onboarding@resend.dev>", CustomerAdapterVersion: providers.ResendAdapterVersion,
 	}
 	notifySrv := httptest.NewServer(notifyCfg.Handler())
 	t.Cleanup(notifySrv.Close)

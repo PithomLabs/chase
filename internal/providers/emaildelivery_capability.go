@@ -163,7 +163,15 @@ func (c *EmailDeliveryCapability) Reconcile(ctx any, conn sdk.Connection, req Em
 	effectID := string(id)
 	providerID := ""
 	if c.ProviderIDFor != nil && req.ActionID != "" {
-		providerID, _ = c.ProviderIDFor(cctx, req.TenantID, req.ActionID)
+		pid, ferr := c.ProviderIDFor(cctx, req.TenantID, req.ActionID)
+		if ferr != nil {
+			// Storage failure is not a missing provider ID: stay
+			// UNKNOWN, distinguishable, and never trigger adapter
+			// reconciliation on an assumed absence.
+			return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: req.Provider, Diagnostic: "provider_id_lookup_failed", EffectID: effectID},
+				sdk.OutcomeUnknown, fmt.Errorf("%w: %v", ErrReconcileInconclusive, ferr)
+		}
+		providerID = pid
 	}
 	ref := ReconcileRef{
 		TenantID: req.TenantID, ActionID: req.ActionID, EffectID: effectID,

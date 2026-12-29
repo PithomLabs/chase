@@ -161,10 +161,11 @@ func TestLocalAdapterConformance(t *testing.T) {
 
 // scriptedAdapter is a capability-test adapter with declared retention.
 type scriptedAdapter struct {
-	g      AdapterGuarantees
-	resp   EmailDeliveryResponse
-	calls  atomic.Int32
-	events *[]string
+	g        AdapterGuarantees
+	resp     EmailDeliveryResponse
+	calls    atomic.Int32
+	recCalls atomic.Int32
+	events   *[]string
 }
 
 func (a *scriptedAdapter) Send(_ any, _ sdk.Connection, _ EmailDeliveryRequest, _ string) (EmailDeliveryResponse, error) {
@@ -175,6 +176,7 @@ func (a *scriptedAdapter) Send(_ any, _ sdk.Connection, _ EmailDeliveryRequest, 
 	return a.resp, nil
 }
 func (a *scriptedAdapter) Reconcile(_ any, _ sdk.Connection, _ ReconcileRef) (EmailDeliveryResponse, error) {
+	a.recCalls.Add(1)
 	return EmailDeliveryResponse{Outcome: EmailUnknown}, ErrReconcileInconclusive
 }
 func (a *scriptedAdapter) Guarantees() AdapterGuarantees { return a.g }
@@ -325,6 +327,7 @@ func TestNotificationWorkerCustomerSendGuards(t *testing.T) {
 	ts := httptest.NewServer((&NotificationServer{
 		Tokens: ver, Replay: AllowAllReplay{}, Resend: resend,
 		OwnerEmail: "owner@acme.test", ResendFrom: "CHASE <onboarding@resend.dev>",
+		CustomerAdapterVersion: ResendAdapterVersion,
 	}).Handler())
 	defer ts.Close()
 	post := func(t *testing.T, op string, req EmailDeliveryRequest) int {
@@ -374,6 +377,25 @@ func TestNotificationWorkerCustomerSendGuards(t *testing.T) {
 	bad.IdempotencyKey = "chase-deadbeef"
 	if code := post(t, "customer.send", bad); code == 200 {
 		t.Fatal("idempotency mismatch accepted")
+	}
+	// Approved-version mismatch (digest valid for that version)
+	// is rejected by the version check before the adapter runs.
+	{
+		binding := domain.DeliveryBinding{From: "CHASE <onboarding@resend.dev>", Provider: "resend", Mode: "resend", ProviderVersion: "resend:v999"}
+		inv := domain.Invoice{ID: "inv1", TenantID: "t1", ClientID: "c1", Number: "INV-1", Revision: 1}
+		client := domain.Client{ID: "c1", TenantID: "t1", ContactEmail: "billing@acme.test"}
+		payload := domain.ApprovalPayloadFor("t1", "owner@acme.test", inv, client, "send_email", "Re: INV-1", "Hello", binding, domain.MessageIDFor("prop1", binding.From), "", "")
+		d999, err := domain.ComputeApprovalDigest(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badVer := valid
+		badVer.ProviderVersion = "resend:v999"
+		badVer.PayloadDigest = d999
+		badVer.IdempotencyKey = IdempotencyKeyFor(badVer.ActionID, d999)
+		if code := post(t, "customer.send", badVer); code == 200 {
+			t.Fatal("provider version mismatch accepted")
+		}
 	}
 	// Wrong operation token cannot call customer.send.
 	if code := post(t, "resend.approval-needed", valid); code == 200 {
@@ -547,5 +569,28 @@ func TestEmailDeliveryCapabilityRetentionFailsClosed(t *testing.T) {
 	resp, err = c.Call(ctx, conn, conformanceRequest(), "eff-1")
 	if err != nil || resp.Outcome != EmailApplied || a.calls.Load() != 2 {
 		t.Fatalf("within-retention retry: %+v %v calls=%d", resp, err, a.calls.Load())
+	}
+}
+
+func TestEmailDeliveryReconcileProviderIDLookupFailure(t *testing.T) {
+	ctx := context.Background()
+	conn, err := fxConnForTest("http://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := &scriptedAdapter{g: AdapterGuarantees{Provider: "resend"}, resp: EmailDeliveryResponse{Outcome: EmailApplied, Provider: "resend", ProviderMessageID: "re_1"}}
+	capability := NewEmailDeliveryCapability(adapter)
+	capability.ProviderIDFor = func(context.Context, string, string) (string, error) {
+		return "", errors.New("db down")
+	}
+	resp, outcome, err := capability.Reconcile(ctx, conn, conformanceRequest(), "eff-1")
+	if outcome != sdk.OutcomeUnknown || !errors.Is(err, ErrReconcileInconclusive) {
+		t.Fatalf("outcome=%v err=%v, want unknown+inconclusive", outcome, err)
+	}
+	if resp.Outcome != EmailUnknown || resp.Diagnostic != "provider_id_lookup_failed" {
+		t.Fatalf("resp = %+v", resp)
+	}
+	if adapter.recCalls.Load() != 0 {
+		t.Fatalf("adapter reconcile invoked %d times on lookup failure, want 0", adapter.recCalls.Load())
 	}
 }

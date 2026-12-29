@@ -97,6 +97,7 @@ var workerCodeMessages = map[string]string{
 	"from_mismatch":              "sender does not match the configured sending identity",
 	"provider_mismatch":          "delivery provider or mode does not match this operation",
 	"idempotency_mismatch":       "idempotency key does not match the approved send",
+	"provider_version_mismatch":  "approved provider version does not match the worker adapter version",
 	"token_rejected":             "service token rejected",
 	"token_replay_rejected":      "service token replay rejected",
 	"replay_unavailable":         "token replay authority unavailable",
@@ -533,6 +534,11 @@ type NotificationServer struct {
 	// ResendFrom is the configured sender identity customer sends
 	// must match exactly (the backend's From). Empty fails closed.
 	ResendFrom string
+	// CustomerAdapterVersion is the worker's supported adapter
+	// version (e.g. ResendAdapterVersion). The approved
+	// ProviderVersion in each request must match it exactly;
+	// empty fails closed for customer.send.
+	CustomerAdapterVersion string
 }
 
 func (s *NotificationServer) Handler() http.Handler {
@@ -611,6 +617,14 @@ func (s *NotificationServer) Handler() http.Handler {
 		}
 		if req.Provider != "resend" || req.Mode != "resend" {
 			writeWorkerError(w, http.StatusUnprocessableEntity, "provider_mismatch")
+			return
+		}
+		if strings.TrimSpace(s.CustomerAdapterVersion) == "" {
+			writeWorkerError(w, http.StatusServiceUnavailable, "internal_error")
+			return
+		}
+		if req.ProviderVersion != s.CustomerAdapterVersion {
+			writeWorkerError(w, http.StatusUnprocessableEntity, "provider_version_mismatch")
 			return
 		}
 		if req.From != s.ResendFrom {

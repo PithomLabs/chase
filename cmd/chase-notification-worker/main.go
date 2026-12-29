@@ -49,7 +49,7 @@ func main() {
 	if coreURL == "" {
 		coreURL = "http://127.0.0.1:8080"
 	}
-	server := &providers.NotificationServer{Tokens: verifier, Replay: providers.NewHTTPReplayChecker(coreURL, nil), Resend: backend, OwnerEmail: ownerEmail, ResendFrom: os.Getenv("RESEND_FROM")}
+	server := &providers.NotificationServer{Tokens: verifier, Replay: providers.NewHTTPReplayChecker(coreURL, nil), Resend: backend, OwnerEmail: ownerEmail, ResendFrom: os.Getenv("RESEND_FROM"), CustomerAdapterVersion: providers.ResendAdapterVersion}
 	addr := os.Getenv("CHASE_HTTP_ADDR")
 	if addr == "" {
 		addr = "127.0.0.1:8092"

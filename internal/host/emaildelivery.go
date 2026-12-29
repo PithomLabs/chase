@@ -46,6 +46,9 @@ func (h *Host) recordDeliveryInitiated(ctx context.Context, req providers.EmailD
 
 // deliveryProviderIDFor returns the durable provider message ID for
 // an action from its latest recorded attempt or the action row.
+// Genuine no-rows (no recorded ID anywhere) return ("", nil);
+// storage failures propagate so callers can distinguish an outage
+// from a genuinely missing provider ID.
 func (h *Host) deliveryProviderIDFor(ctx context.Context, tenantID, actionID string) (string, error) {
 	var providerID string
 	err := store.InTenantReadTx(ctx, h.Pool, tenantID, func(db store.DB) error {
@@ -55,11 +58,19 @@ ORDER BY created_at DESC LIMIT 1`, tenantID, actionID).Scan(&providerID)
 		if err == nil && providerID != "" {
 			return nil
 		}
-		return db.QueryRow(ctx, `SELECT provider_ref FROM chase_external_actions
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		err = db.QueryRow(ctx, `SELECT provider_ref FROM chase_external_actions
 WHERE tenant_id = $1 AND id = $2`, tenantID, actionID).Scan(&providerID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			providerID = ""
+			return nil
+		}
+		return err
 	})
 	if err != nil {
-		return "", nil
+		return "", err
 	}
 	return providerID, nil
 }
