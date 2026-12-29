@@ -49,7 +49,8 @@ func makePlan(t *testing.T, now time.Time) Plan {
 		Operations:        []string{"provision", "migrate", "secrets", "deploy", "seed"},
 		Migrations:        []string{"000003", "000004"},
 		SecretKeys:        map[string][]string{"core": {"CHASE_DATABASE_URL"}},
-		SeedActions:       []string{"verify-box-docs", "pinecone-upsert"},
+		SeedActions:       []string{"source-commit:testcommit", "evidence-manifest-sha256:abc", "verify-box-docs"},
+		PublicConfig:      map[string]string{"CHASE_GMAIL_SEND_MODE": "resend", "CHASE_DELIVERY_FROM": "CHASE <onboarding@resend.dev>", "RESEND_FROM": "CHASE <onboarding@resend.dev>"},
 		ConfigFingerprint: "fingerprint",
 	}
 	p, err := p.WithDigest()
@@ -229,6 +230,19 @@ func TestApprovalServerOIDCBrowserKeyFlow(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(page), plan.Digest) {
 		t.Fatalf("approval page status=%d html=%s", resp.StatusCode, page)
+	}
+	for _, want := range []string{
+		"Public sender configuration (exact values bound by this digest)",
+		"CHASE_GMAIL_SEND_MODE=resend",
+		"CHASE_DELIVERY_FROM=CHASE &lt;onboarding@resend.dev&gt;",
+		"Source and evidence bindings",
+		"source-commit:testcommit",
+		"<h2>Seed actions</h2>",
+		"verify-box-docs",
+	} {
+		if !strings.Contains(string(page), want) {
+			t.Fatalf("approval page missing %q\n%s", want, page)
+		}
 	}
 	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/plan", nil)
 	req.AddCookie(sessionCookie)

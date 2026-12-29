@@ -424,6 +424,25 @@ func Validate(m *Manifest, profile string, values, inherited map[string]string) 
 		}
 		statuses = append(statuses, st)
 	}
+	// Sender identity rule (EmailDelivery): in live resend mode both
+	// sender values are required and must be identical — Core's
+	// configured From and the Notification Worker's RESEND_FROM are
+	// the same identity by deployment invariant (the worker also
+	// enforces it per send). Mode-conditional, so `required_for`
+	// (profile-static) cannot express it.
+	if profile == "live" && strings.TrimSpace(values["CHASE_GMAIL_SEND_MODE"]) == "resend" {
+		deliveryFrom := strings.TrimSpace(values["CHASE_DELIVERY_FROM"])
+		resendFrom := strings.TrimSpace(values["RESEND_FROM"])
+		if deliveryFrom == "" {
+			errs = append(errs, "CHASE_DELIVERY_FROM")
+		}
+		if resendFrom == "" {
+			errs = append(errs, "RESEND_FROM")
+		}
+		if deliveryFrom != "" && resendFrom != "" && deliveryFrom != resendFrom {
+			errs = append(errs, "CHASE_DELIVERY_FROM", "RESEND_FROM")
+		}
+	}
 	var unknown []string
 	for name := range values {
 		if !manifestNames[name] {

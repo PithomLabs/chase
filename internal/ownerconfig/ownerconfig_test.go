@@ -374,3 +374,38 @@ func TestAdoptProtectedValuesRecordsProvenanceWithoutDisclosure(t *testing.T) {
 		t.Fatalf("invalid protected value result = %v", err)
 	}
 }
+
+func TestValidateLiveResendSenderRules(t *testing.T) {
+	m := testManifest(t)
+	base := func() map[string]string {
+		return map[string]string{
+			"CHASE_GMAIL_SEND_MODE": "resend",
+			"CHASE_DELIVERY_FROM":   "CHASE <onboarding@resend.dev>",
+			"RESEND_FROM":           "CHASE <onboarding@resend.dev>",
+		}
+	}
+	// Equal sender identities in live resend mode: no sender errors.
+	if _, err := Validate(m, "live", base(), nil); err != nil && strings.Contains(err.Error(), "CHASE_DELIVERY_FROM") {
+		t.Fatalf("equal senders rejected: %v", err)
+	}
+	// Missing delivery-from in live resend mode is an error.
+	v := base()
+	delete(v, "CHASE_DELIVERY_FROM")
+	if _, err := Validate(m, "live", v, nil); err == nil || !strings.Contains(err.Error(), "CHASE_DELIVERY_FROM") {
+		t.Fatalf("missing CHASE_DELIVERY_FROM err = %v, want sender error", err)
+	}
+	// Mismatched sender identities are an error.
+	v = base()
+	v["RESEND_FROM"] = "CHASE <other@resend.dev>"
+	if _, err := Validate(m, "live", v, nil); err == nil || !strings.Contains(err.Error(), "RESEND_FROM") {
+		t.Fatalf("mismatched senders err = %v, want sender error", err)
+	}
+	// Non-resend modes are unaffected by the sender rule.
+	v = base()
+	v["CHASE_GMAIL_SEND_MODE"] = "disabled"
+	delete(v, "CHASE_DELIVERY_FROM")
+	v["RESEND_FROM"] = "CHASE <other@resend.dev>"
+	if _, err := Validate(m, "live", v, nil); err != nil && strings.Contains(err.Error(), "CHASE_DELIVERY_FROM") {
+		t.Fatalf("disabled mode wrongly sender-gated: %v", err)
+	}
+}

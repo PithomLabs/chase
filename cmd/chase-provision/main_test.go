@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -121,7 +122,11 @@ func TestPlanBoundAuthorizationRejectsDriftAndReplay(t *testing.T) {
 {"name":"NEON_PROJECT_ID","profiles":["live"],"required_for":[],"secret":false,"format":"identifier","destinations":["taskfile"],"acquisition":"generated"},
 {"name":"NEON_BRANCH_NAME","profiles":["live"],"required_for":[],"secret":false,"format":"identifier","destinations":["taskfile"],"acquisition":"generated"},
 {"name":"CHASE_TENANT_ID","profiles":["live"],"required_for":[],"secret":false,"format":"identifier","destinations":["core"],"acquisition":"generated"},
-{"name":"CHASE_DATABASE_URL","profiles":["live"],"required_for":[],"secret":true,"format":"postgres_url","destinations":["core","taskfile"],"acquisition":"generated"}
+{"name":"CHASE_DATABASE_URL","profiles":["live"],"required_for":[],"secret":true,"format":"postgres_url","destinations":["core","taskfile"],"acquisition":"generated"},
+{"name":"CHASE_GMAIL_SEND_MODE","profiles":["live"],"required_for":[],"secret":false,"format":"enum","enum":["disabled","local","resend"],"destinations":["core"],"acquisition":"generated"},
+{"name":"CHASE_DELIVERY_FROM","profiles":["live"],"required_for":[],"secret":false,"format":"nonempty","destinations":["core"],"acquisition":"connector"},
+{"name":"RESEND_FROM","profiles":["live"],"required_for":[],"secret":false,"format":"nonempty","destinations":["notification-worker"],"acquisition":"connector"},
+{"name":"GOOGLE_CLIENT_SECRET","profiles":["live"],"required_for":[],"secret":true,"format":"nonempty","destinations":["core"],"acquisition":"generated"}
 ]}`
 	if err := os.WriteFile(manifestPath, []byte(manifest), 0o600); err != nil {
 		t.Fatal(err)
@@ -136,6 +141,10 @@ func TestPlanBoundAuthorizationRejectsDriftAndReplay(t *testing.T) {
 		"NEON_BRANCH_NAME":              "chase",
 		"CHASE_TENANT_ID":               "tenant-acme-demo",
 		"CHASE_DATABASE_URL":            "postgres://runtime:pw@db.example.test/chase?sslmode=verify-full",
+		"CHASE_GMAIL_SEND_MODE":         "resend",
+		"CHASE_DELIVERY_FROM":           "CHASE <onboarding@resend.dev>",
+		"RESEND_FROM":                   "CHASE <onboarding@resend.dev>",
+		"GOOGLE_CLIENT_SECRET":          "sentinel-secret-must-never-appear",
 	}
 	if err := ownerconfig.WriteEnvFile(filepath.Join(dir, "live.env"), values); err != nil {
 		t.Fatal(err)
@@ -161,6 +170,17 @@ func TestPlanBoundAuthorizationRejectsDriftAndReplay(t *testing.T) {
 	saved, err := ownerapproval.SavePlan(filepath.Join(dir, "state"), plan)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Secret values never enter the signed plan; only their names do.
+	planBytes, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(planBytes), "sentinel-secret-must-never-appear") {
+		t.Fatal("secret value leaked into signed plan")
+	}
+	if saved.PublicConfig["CHASE_GMAIL_SEND_MODE"] != "resend" || saved.PublicConfig["CHASE_DELIVERY_FROM"] == "" {
+		t.Fatalf("public sender config not bound into plan: %+v", saved.PublicConfig)
 	}
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -228,5 +248,79 @@ func TestCanaryPassedGate(t *testing.T) {
 	}
 	if canaryPassed("CANARY box_verify: BLOCKED\n") {
 		t.Fatal("BLOCKED line accepted")
+	}
+}
+
+func TestDeploymentPlanRequiresResendSenderBinding(t *testing.T) {
+	manifestPath := filepath.Join("..", "..", "config", "chase-config.json")
+	m, err := ownerconfig.LoadManifest(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := func() map[string]string {
+		return map[string]string{
+			"CHASE_CORE_APP":                "chase-core",
+			"CHASE_AGENT_APP":               "chase-agent",
+			"CHASE_PROVIDER_WORKER_APP":     "chase-provider",
+			"CHASE_NOTIFICATION_WORKER_APP": "chase-notification",
+			"CHASE_INFERENCE_WORKER_APP":    "chase-inference",
+			"NEON_PROJECT_ID":               "proj-1",
+			"NEON_BRANCH_ID":                "branch-1",
+			"NEON_BRANCH_NAME":              "main",
+			"CHASE_TENANT_ID":               "tenant-acme-demo",
+			"BOX_TENANT_ROOT_FOLDER_ID":     "box-root",
+			"CHASE_GMAIL_SEND_MODE":         "resend",
+			"CHASE_DELIVERY_FROM":           "CHASE <onboarding@resend.dev>",
+			"RESEND_FROM":                   "CHASE <onboarding@resend.dev>",
+		}
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	// Non-resend modes cannot produce this release's live plan.
+	for _, mode := range []string{"local", "disabled", ""} {
+		v := base()
+		v["CHASE_GMAIL_SEND_MODE"] = mode
+		if _, err := buildDeploymentPlan(m, manifestPath, v, now, now.Add(time.Hour)); err == nil {
+			t.Fatalf("mode %q accepted into deployment plan, want resend-only rejection", mode)
+		}
+	}
+	// Sender mismatch rejects.
+	v := base()
+	v["RESEND_FROM"] = "CHASE <other@resend.dev>"
+	if _, err := buildDeploymentPlan(m, manifestPath, v, now, now.Add(time.Hour)); err == nil {
+		t.Fatal("sender mismatch accepted into deployment plan")
+	}
+	// Missing sender rejects.
+	v = base()
+	delete(v, "CHASE_DELIVERY_FROM")
+	if _, err := buildDeploymentPlan(m, manifestPath, v, now, now.Add(time.Hour)); err == nil {
+		t.Fatal("missing CHASE_DELIVERY_FROM accepted into deployment plan")
+	}
+	// Bound values change the digest; trimmed duplicates do not.
+	p1, err := buildDeploymentPlan(m, manifestPath, base(), now, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v = base()
+	v["CHASE_DELIVERY_FROM"] = "CHASE <onboarding@resend.dev> "
+	v["RESEND_FROM"] = " CHASE <onboarding@resend.dev>"
+	p2, err := buildDeploymentPlan(m, manifestPath, v, now, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d1, _ := p1.ComputeDigest()
+	d2, _ := p2.ComputeDigest()
+	if d1 != d2 {
+		t.Fatalf("trim-equal sender values drifted digest: %s != %s", d1, d2)
+	}
+	v = base()
+	v["CHASE_DELIVERY_FROM"] = "CHASE <onboarding@pithomlabs.com>"
+	v["RESEND_FROM"] = "CHASE <onboarding@pithomlabs.com>"
+	p3, err := buildDeploymentPlan(m, manifestPath, v, now, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d3, _ := p3.ComputeDigest()
+	if d3 == d1 {
+		t.Fatal("sender value change did not change digest (not bound)")
 	}
 }

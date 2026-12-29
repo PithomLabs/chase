@@ -134,6 +134,9 @@ func TestDeploymentPlanRebuildReproducesBoundDigest(t *testing.T) {
 		"NEON_PROJECT_ID":               "proj-1",
 		"NEON_BRANCH_NAME":              "main",
 		"CHASE_TENANT_ID":               "tenant-acme-demo",
+		"CHASE_GMAIL_SEND_MODE":         "resend",
+		"CHASE_DELIVERY_FROM":           "CHASE <onboarding@resend.dev>",
+		"RESEND_FROM":                   "CHASE <onboarding@resend.dev>",
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	p1, err := buildDeploymentPlan(m, manifestAbs, values, now, now.Add(time.Hour))

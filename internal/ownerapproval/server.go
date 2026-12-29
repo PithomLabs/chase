@@ -159,9 +159,26 @@ func (s *ApprovalServer) handleIndex(w http.ResponseWriter, r *http.Request) {
 	for _, m := range s.cfg.Plan.Migrations {
 		fmt.Fprintf(&migrations, "<li>%s</li>", html.EscapeString(m))
 	}
-	var seedActions strings.Builder
+	// Partition SeedActions: deployment bindings (source/evidence)
+	// are displayed under their own heading; anything else is a
+	// functional seed action.
+	var bindings, seedActions strings.Builder
 	for _, a := range s.cfg.Plan.SeedActions {
-		fmt.Fprintf(&seedActions, "<li>%s</li>", html.EscapeString(a))
+		if strings.HasPrefix(a, "source-commit:") || strings.HasPrefix(a, "source-tree:") ||
+			strings.HasPrefix(a, "execution-plan-sha256:") || strings.HasPrefix(a, "evidence-manifest") {
+			fmt.Fprintf(&bindings, "<li>%s</li>", html.EscapeString(a))
+		} else {
+			fmt.Fprintf(&seedActions, "<li>%s</li>", html.EscapeString(a))
+		}
+	}
+	pubKeys := make([]string, 0, len(s.cfg.Plan.PublicConfig))
+	for k := range s.cfg.Plan.PublicConfig {
+		pubKeys = append(pubKeys, k)
+	}
+	sort.Strings(pubKeys)
+	var publicConfig strings.Builder
+	for _, k := range pubKeys {
+		fmt.Fprintf(&publicConfig, "<li><code>%s=%s</code></li>", html.EscapeString(k), html.EscapeString(s.cfg.Plan.PublicConfig[k]))
 	}
 	secretKeys := make([]string, 0)
 	for svc, keys := range s.cfg.Plan.SecretKeys {
@@ -176,14 +193,16 @@ func (s *ApprovalServer) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	page := `<!doctype html><html><head><meta charset="utf-8"><title>CHASE Owner Approval</title><style>body{font-family:system-ui;max-width:720px;margin:32px auto;padding:0 16px}code,pre{background:#f2f5f8;padding:4px 6px;border-radius:4px;word-break:break-all}button{padding:10px 16px;margin:8px 8px 8px 0}pre{white-space:pre-wrap}</style></head><body>` +
 		`<h1>CHASE Deployment Approval</h1>` +
-		`<p>Signed in as <strong>` + html.EscapeString(sess.Email) + `</strong>. Review the exact plan below. Approval is cryptographically bound to the plan digest, targets, operations, migrations, secret key names, seed actions, and expiry.</p>` +
+		`<p>Signed in as <strong>` + html.EscapeString(sess.Email) + `</strong>. Review the exact plan below. Approval is cryptographically bound to the plan digest, targets, operations, migrations, secret key names, public sender configuration, source/evidence bindings, and expiry. Secret values are never part of the plan.</p>` +
 		`<p>Plan digest: <code id="plan-digest">` + html.EscapeString(s.cfg.Plan.Digest) + `</code></p>` +
 		`<p>Issued: <code>` + html.EscapeString(s.cfg.Plan.IssuedAt.Format(time.RFC3339)) + `</code> · Expires: <code>` + html.EscapeString(s.cfg.Plan.ExpiresAt.Format(time.RFC3339)) + `</code></p>` +
 		`<p>Manifest fingerprint: <code>` + html.EscapeString(s.cfg.Plan.ConfigFingerprint) + `</code></p>` +
 		`<h2>Targets</h2><ul>` + targets.String() + `</ul>` +
 		`<h2>Operations</h2><ul>` + ops.String() + `</ul>` +
 		`<h2>Migrations</h2><ul>` + migrations.String() + `</ul>` +
-		`<h2>Seed actions</h2><ul>` + seedActions.String() + `</ul>` +
+		`<h2>Public sender configuration (exact values bound by this digest)</h2><ul>` + publicConfig.String() + `</ul>` +
+		`<h2>Source and evidence bindings</h2><ul>` + bindings.String() + `</ul>` +
+		seedActionsSection(seedActions.String()) +
 		`<h2>Secret key names (values are never shown)</h2><ul>` + secrets.String() + `</ul>` +
 		`<h2>Payload to sign</h2><pre id="approval-message">` + html.EscapeString(msg) + `</pre>` +
 		`<button id="register-key" type="button">1. Register Owner approval key</button>` +
@@ -192,6 +211,16 @@ func (s *ApprovalServer) handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'")
 	_, _ = io.WriteString(w, page)
+}
+
+// seedActionsSection renders the functional seed-actions heading
+// only when non-binding seed entries exist (current plans carry
+// bindings only).
+func seedActionsSection(items string) string {
+	if items == "" {
+		return ""
+	}
+	return `<h2>Seed actions</h2><ul>` + items + `</ul>`
 }
 
 func (s *ApprovalServer) handleJS(w http.ResponseWriter, r *http.Request) {

@@ -84,12 +84,34 @@ func buildDeploymentPlan(m *ownerconfig.Manifest, manifestPath string, values ma
 		return ownerapproval.Plan{}, err
 	}
 	seedActions = append(seedActions, bindings...)
+	// Sender binding (F3): this release's live plan exists only for
+	// resend mode. The exact runtime-normalized (trimmed) mode and
+	// sender-identity values are bound into the digest via
+	// PublicConfig; any other mode, a missing sender, or a
+	// Core/worker sender mismatch rejects plan generation.
+	mode := strings.TrimSpace(values["CHASE_GMAIL_SEND_MODE"])
+	if mode != "resend" {
+		return ownerapproval.Plan{}, fmt.Errorf("deployment plan requires CHASE_GMAIL_SEND_MODE=resend, got %q", mode)
+	}
+	deliveryFrom := strings.TrimSpace(values["CHASE_DELIVERY_FROM"])
+	resendFrom := strings.TrimSpace(values["RESEND_FROM"])
+	if deliveryFrom == "" || resendFrom == "" {
+		return ownerapproval.Plan{}, fmt.Errorf("deployment plan requires non-empty CHASE_DELIVERY_FROM and RESEND_FROM in resend mode")
+	}
+	if deliveryFrom != resendFrom {
+		return ownerapproval.Plan{}, fmt.Errorf("deployment plan sender mismatch: CHASE_DELIVERY_FROM must equal RESEND_FROM")
+	}
+	publicConfig := map[string]string{
+		"CHASE_GMAIL_SEND_MODE": mode,
+		"CHASE_DELIVERY_FROM":   deliveryFrom,
+		"RESEND_FROM":           resendFrom,
+	}
 	return ownerapproval.NormalizePlan(ownerapproval.Plan{
 		Version: ownerapproval.PlanVersion, Profile: "live",
 		IssuedAt: issued, ExpiresAt: expires, Targets: targets,
 		Operations: []string{"migrate", "secrets", "deploy"},
-		Migrations: names, SecretKeys: secretKeys, SeedActions: seedActions,
-		ConfigFingerprint: fp,
+		Migrations: names, SecretKeys: secretKeys, PublicConfig: publicConfig,
+		SeedActions: seedActions, ConfigFingerprint: fp,
 	}), nil
 }
 

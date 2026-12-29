@@ -31,17 +31,22 @@ type Target struct {
 }
 
 type Plan struct {
-	Version           int                 `json:"version"`
-	Profile           string              `json:"profile"`
-	IssuedAt          time.Time           `json:"issued_at"`
-	ExpiresAt         time.Time           `json:"expires_at"`
-	Targets           []Target            `json:"targets"`
-	Operations        []string            `json:"operations"`
-	Migrations        []string            `json:"migrations"`
-	SecretKeys        map[string][]string `json:"secret_keys"`
-	SeedActions       []string            `json:"seed_actions"`
-	ConfigFingerprint string              `json:"config_fingerprint"`
-	Digest            string              `json:"digest,omitempty"`
+	Version    int                 `json:"version"`
+	Profile    string              `json:"profile"`
+	IssuedAt   time.Time           `json:"issued_at"`
+	ExpiresAt  time.Time           `json:"expires_at"`
+	Targets    []Target            `json:"targets"`
+	Operations []string            `json:"operations"`
+	Migrations []string            `json:"migrations"`
+	SecretKeys map[string][]string `json:"secret_keys"`
+	// PublicConfig binds exact non-secret configuration values
+	// (sender identity + send mode) into the digest and the
+	// approval page. Whitelisted keys only — secret values never
+	// enter the plan.
+	PublicConfig      map[string]string `json:"public_config,omitempty"`
+	SeedActions       []string          `json:"seed_actions"`
+	ConfigFingerprint string            `json:"config_fingerprint"`
+	Digest            string            `json:"digest,omitempty"`
 }
 
 func NormalizePlan(p Plan) Plan {
@@ -67,6 +72,13 @@ func NormalizePlan(p Plan) Plan {
 			keys[k] = cp
 		}
 		p.SecretKeys = keys
+	}
+	if p.PublicConfig != nil {
+		pub := make(map[string]string, len(p.PublicConfig))
+		for k, v := range p.PublicConfig {
+			pub[k] = v
+		}
+		p.PublicConfig = pub
 	}
 	return p
 }
