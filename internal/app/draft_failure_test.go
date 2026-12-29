@@ -20,6 +20,8 @@ func TestClassifyDraftErr(t *testing.T) {
 		{"empty", &providers.ProviderCallError{Op: "inference", Code: "inference_empty_response", Status: 502}, "inference_empty_response", true, domain.BlockedAgentEmptyDraft},
 		{"invalid", &providers.ProviderCallError{Op: "inference", Code: "inference_invalid_response", Status: 502}, "inference_invalid_response", true, domain.BlockedAgentInferenceFailed},
 		{"upstream 4xx", &providers.ProviderCallError{Op: "inference", Code: "upstream_http_4xx", Status: 502}, "upstream_http_4xx", true, domain.BlockedAgentInferenceFailed},
+		{"token limit code", &providers.ProviderCallError{Op: "inference", Code: "inference_token_limit", Status: 502}, "inference_token_limit", true, domain.BlockedAgentInferenceFailed},
+		{"token limit sentinel", errors.Join(errors.New("wrap"), providers.ErrInferenceTokenLimit), "inference_token_limit", true, domain.BlockedAgentInferenceFailed},
 		{"upstream 429", &providers.ProviderCallError{Op: "inference", Code: "upstream_http_429", Status: 502}, "upstream_http_429", false, ""},
 		{"upstream 5xx", &providers.ProviderCallError{Op: "inference", Code: "upstream_http_5xx", Status: 503}, "upstream_http_5xx", false, ""},
 		{"timeout", &providers.ProviderCallError{Op: "inference", Code: "timeout", Status: 504}, "timeout", false, ""},

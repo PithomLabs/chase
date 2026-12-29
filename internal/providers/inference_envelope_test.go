@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pithomlabs/chase/internal/security"
 )
@@ -51,6 +52,7 @@ func TestRetryableProviderCodeInferenceClasses(t *testing.T) {
 		{"upstream_http_4xx", 502, false},
 		{"inference_invalid_response", 502, false},
 		{"inference_empty_response", 502, false},
+		{"inference_token_limit", 502, false},
 		{"upstream_http_429", 502, true},
 		{"upstream_http_5xx", 502, true},
 		{"replay_unavailable", 502, true},
@@ -95,6 +97,95 @@ func TestInferenceUpstream4xxEnvelopeNonRetryableDespite502(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "SENTINEL-DETAIL") {
 		t.Fatalf("error leaks upstream detail: %q", err.Error())
+	}
+}
+
+// Prompt16: finish_reason=length (empty or partial content) is the
+// typed token-limit failure BEFORE decoding; malformed JSON on a normal
+// stop is not; the request budget is 4096.
+func TestLiveInferenceTokenLimitAndBudget(t *testing.T) {
+	cases := []struct {
+		name        string
+		finish      string
+		content     string
+		wantToken   bool
+		wantSuccess bool
+	}{
+		{"length empty", "length", "", true, false},
+		{"length partial valid json", "length", `{"subject":"s","body":"b","explanation":"e","limitations":"l"}`, true, false},
+		{"stop malformed", "stop", "not json", false, false},
+		{"stop valid", "stop", `{"subject":"s","body":"b","explanation":"e","limitations":"l"}`, false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotMaxTokens float64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var reqDoc map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&reqDoc)
+				gotMaxTokens, _ = reqDoc["max_tokens"].(float64)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"finish_reason": tc.finish,
+						"message":       map[string]string{"content": tc.content},
+					}},
+				})
+			}))
+			defer srv.Close()
+			ops := &LiveInferenceOps{BaseURL: srv.URL, Model: "test-model"}
+			_, err := ops.Infer(context.Background(), InferenceRequest{
+				TenantID: "t1", Purpose: "draft", Prompt: "draft this", InvoiceRef: "INV-1",
+			})
+			if gotMaxTokens != 4096 {
+				t.Fatalf("request max_tokens = %v, want 4096", gotMaxTokens)
+			}
+			if tc.wantSuccess {
+				if err != nil {
+					t.Fatalf("valid stop response rejected: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("%s accepted, want error", tc.name)
+			}
+			if got := errors.Is(err, ErrInferenceTokenLimit); got != tc.wantToken {
+				t.Fatalf("%s token-limit = %v, want %v (err=%v)", tc.name, got, tc.wantToken, err)
+			}
+		})
+	}
+}
+
+func TestInferenceTokenLimitEnvelopeNonRetryable(t *testing.T) {
+	ops := &fakeInferenceOps{err: errors.New("wrap: " + ErrInferenceTokenLimit.Error())}
+	// Wrap properly so errors.Is reaches the sentinel through Infer.
+	ops.err = &tokenLimitWrapError{}
+	client, _, _ := inferenceTestClient(t, ops)
+	_, err := client.Draft(context.Background(), InferenceRequest{
+		TenantID: "t1", Purpose: "evidence_backed_dispute_reply",
+		Prompt: "invoice dispute", Evidence: []string{"passage"}, InvoiceRef: "INV-1",
+	})
+	if err == nil {
+		t.Fatal("token limit accepted")
+	}
+	var callErr *ProviderCallError
+	if !errors.As(err, &callErr) || callErr.Code != "inference_token_limit" || callErr.Retryable {
+		t.Fatalf("error = %T %+v (%v), want inference_token_limit retryable=false", err, callErr, err)
+	}
+}
+
+type tokenLimitWrapError struct{}
+
+func (*tokenLimitWrapError) Error() string { return "inference: token budget exhausted" }
+func (*tokenLimitWrapError) Unwrap() error { return ErrInferenceTokenLimit }
+
+// The dedicated inference client carries the longer allowance; the
+// shared provider client is unchanged for other operations.
+func TestInferenceClientTimeoutHierarchy(t *testing.T) {
+	if got := inferenceClient().Timeout; got != 30*time.Second {
+		t.Fatalf("inferenceClient timeout = %v, want 30s", got)
+	}
+	if got := liveClient().Timeout; got != 20*time.Second {
+		t.Fatalf("liveClient timeout = %v, want unchanged 20s", got)
 	}
 }
 

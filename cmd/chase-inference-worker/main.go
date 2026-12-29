@@ -52,7 +52,7 @@ func main() {
 		addr = "127.0.0.1:8093"
 	}
 	httpSrv := httpbound.NewServer(httpbound.Config{
-		ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second,
+		ReadTimeout: 15 * time.Second, WriteTimeout: 40 * time.Second,
 		IdleTimeout: 60 * time.Second, MaxBodyBytes: 2 << 20,
 	})
 	httpSrv.Mux().Handle("/", server.Handler())

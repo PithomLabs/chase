@@ -94,6 +94,18 @@ type wrappedStageError struct {
 func (e *wrappedStageError) Error() string { return e.stage + ": " + e.err.Error() }
 func (e *wrappedStageError) Unwrap() error { return e.err }
 
+// The default agent HTTP client sits second from the top of the
+// prompt16 timeout hierarchy (55s < Core write 60s < lease 120s).
+func TestNewDefaultHTTPClientTimeout(t *testing.T) {
+	c, err := New(Config{CoreURL: "http://127.0.0.1:1", PollToken: "test-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.cfg.HTTPClient.Timeout; got != 55*time.Second {
+		t.Fatalf("default HTTP client timeout = %v, want 55s", got)
+	}
+}
+
 // buildProposal must classify permanent assembly failures with the
 // sentinels ExecuteRun reports to Core as terminal.
 func TestBuildProposalPermanents(t *testing.T) {

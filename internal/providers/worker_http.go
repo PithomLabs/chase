@@ -64,6 +64,7 @@ var workerCodeMessages = map[string]string{
 	"internal_error":             "provider check failed",
 	"inference_empty_response":   "inference returned an empty draft",
 	"inference_invalid_response": "inference returned an invalid response",
+	"inference_token_limit":      "inference exhausted its token budget",
 	"token_rejected":             "service token rejected",
 	"token_replay_rejected":      "service token replay rejected",
 	"replay_unavailable":         "token replay authority unavailable",
@@ -107,6 +108,8 @@ func writeProviderError(w http.ResponseWriter, err error) {
 		writeWorkerError(w, http.StatusUnprocessableEntity, "box_outside_root")
 	case errors.Is(err, ErrBoxExtractionFailed):
 		writeWorkerError(w, http.StatusUnprocessableEntity, "box_extraction_failed")
+	case errors.Is(err, ErrInferenceTokenLimit):
+		writeWorkerError(w, http.StatusBadGateway, "inference_token_limit")
 	default:
 		var httpErr *ProviderHTTPError
 		var netErr net.Error

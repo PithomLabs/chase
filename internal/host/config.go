@@ -99,7 +99,7 @@ func LoadConfig() Config {
 		ResendWebhookSecret:   os.Getenv("RESEND_WEBHOOK_SECRET"),
 		DBMaxConns:            8,
 		AgentPollTimeout:      30 * time.Second,
-		AgentLease:            time.Minute,
+		AgentLease:            2 * time.Minute,
 		FlowClaimTTL:          5 * time.Second,
 	}
 	return cfg

@@ -31,12 +31,15 @@ func ClassifyDraftErr(err error) DraftFailureClass {
 	if errors.Is(err, providers.ErrInferenceInvalidResponse) {
 		return DraftFailureClass{Code: "inference_invalid_response", Permanent: true, BlockedCode: domain.BlockedAgentInferenceFailed}
 	}
+	if errors.Is(err, providers.ErrInferenceTokenLimit) {
+		return DraftFailureClass{Code: "inference_token_limit", Permanent: true, BlockedCode: domain.BlockedAgentInferenceFailed}
+	}
 	var ce *providers.ProviderCallError
 	if errors.As(err, &ce) {
 		switch ce.Code {
 		case "inference_empty_response":
 			return DraftFailureClass{Code: ce.Code, Permanent: true, BlockedCode: domain.BlockedAgentEmptyDraft}
-		case "inference_invalid_response":
+		case "inference_invalid_response", "inference_token_limit":
 			return DraftFailureClass{Code: ce.Code, Permanent: true, BlockedCode: domain.BlockedAgentInferenceFailed}
 		case "upstream_http_4xx":
 			return DraftFailureClass{Code: ce.Code, Permanent: true, BlockedCode: domain.BlockedAgentInferenceFailed}

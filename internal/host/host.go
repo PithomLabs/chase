@@ -353,7 +353,7 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 			tokenFor(security.AudienceNotification, security.ComponentNotification))
 	}
 	if h.Cfg.InferenceWorkerURL != "" {
-		conn, err := fx.NewConn(&http.Client{Timeout: 30 * time.Second}, h.Cfg.InferenceWorkerURL, 2<<20)
+		conn, err := fx.NewConn(&http.Client{Timeout: 45 * time.Second}, h.Cfg.InferenceWorkerURL, 2<<20)
 		if err != nil {
 			return fmt.Errorf("inference worker conn: %w", err)
 		}

@@ -290,3 +290,9 @@ func TestMatchCaseThreadNegationRegressions(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultAgentLeaseTwoMinutes(t *testing.T) {
+	if got := LoadConfig().AgentLease; got != 2*time.Minute {
+		t.Fatalf("default AgentLease = %v, want 2m (prompt16 hierarchy top)", got)
+	}
+}

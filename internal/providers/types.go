@@ -209,7 +209,7 @@ func retryableProviderCode(code string, status int) bool {
 	switch code {
 	case "box_root_required", "box_metadata_mismatch", "box_outside_root",
 		"box_extraction_failed", "token_rejected", "token_replay_rejected",
-		"inference_empty_response", "inference_invalid_response",
+		"inference_empty_response", "inference_invalid_response", "inference_token_limit",
 		"upstream_http_4xx", "tenant_mismatch", "bad_request", "unauthorized":
 		return false
 	case "timeout", "transport_error", "upstream_http_5xx", "upstream_http_429",

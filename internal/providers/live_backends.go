@@ -21,6 +21,13 @@ import (
 
 func liveClient() *http.Client { return &http.Client{Timeout: 20 * time.Second} }
 
+// inferenceClient is dedicated to chat completions: reasoning models
+// need a longer allowance than the shared provider client (20s), but
+// raising the shared client would change Box/Pinecone/Stripe/Resend
+// timeout behavior. Hierarchy: provider 30s < inference worker write
+// 40s < Core→worker 45s < agent→Core 55s < Core write 60s < lease 120s.
+func inferenceClient() *http.Client { return &http.Client{Timeout: 30 * time.Second} }
+
 func envOrEmpty(keys ...string) string {
 	for _, k := range keys {
 		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
@@ -646,7 +653,7 @@ func (i *LiveInferenceOps) Infer(ctx context.Context, req InferenceRequest) (Inf
 	if err != nil {
 		return InferenceResponse{}, err
 	}
-	resp, err := liveClient().Do(httpReq)
+	resp, err := inferenceClient().Do(httpReq)
 	if err != nil {
 		return InferenceResponse{}, err
 	}
@@ -660,10 +667,16 @@ func (i *LiveInferenceOps) Infer(ctx context.Context, req InferenceRequest) (Inf
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Choices) == 0 {
 		return InferenceResponse{}, fmt.Errorf("inference: malformed response")
+	}
+	// Token-budget exhaustion (including empty or partial content) is a
+	// distinct typed failure, checked before any content decoding.
+	if doc.Choices[0].FinishReason == "length" {
+		return InferenceResponse{}, fmt.Errorf("inference: token budget exhausted: %w", ErrInferenceTokenLimit)
 	}
 	content := strings.TrimSpace(doc.Choices[0].Message.Content)
 	if len(content) > MaxInferenceResponseBytes {

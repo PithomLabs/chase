@@ -10,7 +10,7 @@ const (
 	MaxInferenceEvidenceItems = 8
 	MaxInferenceEvidenceBytes = 8 * 1024
 	MaxInferenceResponseBytes = 32 * 1024
-	MaxInferenceTokens        = 1024
+	MaxInferenceTokens        = 4096
 	MaxInferenceSubjectBytes  = 256
 	MaxInferenceBodyBytes     = 32 * 1024
 )
@@ -49,6 +49,13 @@ var ErrInferenceEmptyResponse = fmt.Errorf("inference: subject and body required
 // permanent (agent_inference_failed) wherever the response is rejected,
 // including local validation after a worker returns HTTP 200.
 var ErrInferenceInvalidResponse = fmt.Errorf("inference: invalid response")
+
+// ErrInferenceTokenLimit marks a response cut off by the completion
+// token budget (finish_reason=length, including empty or partial
+// content). Reasoning tokens count against the budget, so this is a
+// distinct typed failure from malformed output: retrying the same
+// request with the same budget cannot succeed.
+var ErrInferenceTokenLimit = fmt.Errorf("inference: token budget exhausted")
 
 func ValidateInferenceResponse(resp InferenceResponse) error {
 	if strings.TrimSpace(resp.Subject) == "" || strings.TrimSpace(resp.Body) == "" {

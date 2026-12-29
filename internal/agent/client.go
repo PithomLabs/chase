@@ -39,7 +39,7 @@ func New(cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("agent: CoreURL and PollToken or TokenSource required")
 	}
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 45 * time.Second}
+		cfg.HTTPClient = &http.Client{Timeout: 55 * time.Second}
 	}
 	if cfg.MaxBackoff <= 0 || cfg.MaxBackoff > 5*time.Second {
 		cfg.MaxBackoff = 5 * time.Second
