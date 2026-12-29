@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	sdk "github.com/PithomLabs/miniapp-studio/sdk"
 )
@@ -200,6 +201,7 @@ func (r *LegacyGmailReconciler) SearchSentByRecipientSubject(ctx context.Context
 	if err != nil {
 		return "", "", false, "", err
 	}
+	wantSubject := repairMojibake(subject)
 	wantBody := normalizeMailBody(body)
 	var verified []gmailMessageRef
 	var reasons []string
@@ -211,7 +213,7 @@ func (r *LegacyGmailReconciler) SearchSentByRecipientSubject(ctx context.Context
 		switch {
 		case !strings.EqualFold(mailboxAddress(msg.To), recipient):
 			reasons = append(reasons, c.ID+":recipient-mismatch")
-		case strings.TrimSpace(msg.Subject) != subject:
+		case repairMojibake(strings.TrimSpace(msg.Subject)) != wantSubject:
 			reasons = append(reasons, c.ID+":subject-mismatch")
 		case normalizeMailBody(msg.Body) != wantBody:
 			reasons = append(reasons, c.ID+":body-mismatch")
@@ -234,7 +236,49 @@ func (r *LegacyGmailReconciler) SearchSentByRecipientSubject(ctx context.Context
 func normalizeMailBody(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
-	return strings.TrimSpace(s)
+	return strings.TrimSpace(repairMojibake(s))
+}
+
+// repairMojibake undoes the classic UTF-8-as-Windows-1252 mojibake
+// Gmail produces for raw UTF-8 subject headers it decoded as
+// Latin-1 bytes (em dash U+2014 comes back as "â€”"). The string
+// is re-encoded as cp1252 bytes and decoded as UTF-8; the repair
+// is accepted only when every rune maps, the bytes are valid
+// UTF-8, and the result differs — otherwise the input is returned
+// unchanged (correct UTF-8 and plain ASCII pass through intact).
+func repairMojibake(s string) string {
+	b, ok := encodeCP1252(s)
+	if !ok || !utf8.Valid(b) {
+		return s
+	}
+	if r := string(b); r != s {
+		return r
+	}
+	return s
+}
+
+var cp1252Special = map[rune]byte{
+	0x20AC: 0x80, 0x201A: 0x82, 0x0192: 0x83, 0x201E: 0x84, 0x2026: 0x85,
+	0x2020: 0x86, 0x2021: 0x87, 0x02C6: 0x88, 0x2030: 0x89, 0x0160: 0x8A,
+	0x2039: 0x8B, 0x0152: 0x8C, 0x017D: 0x8E, 0x2018: 0x91, 0x2019: 0x92,
+	0x201C: 0x93, 0x201D: 0x94, 0x2022: 0x95, 0x2013: 0x96, 0x2014: 0x97,
+	0x02DC: 0x98, 0x2122: 0x99, 0x0161: 0x9A, 0x203A: 0x9B, 0x0153: 0x9C,
+	0x017E: 0x9E, 0x0178: 0x9F,
+}
+
+func encodeCP1252(s string) ([]byte, bool) {
+	out := make([]byte, 0, len(s))
+	for _, r := range s {
+		switch {
+		case r < 0x100:
+			out = append(out, byte(r))
+		case cp1252Special[r] != 0:
+			out = append(out, cp1252Special[r])
+		default:
+			return nil, false
+		}
+	}
+	return out, true
 }
 
 // mailboxAddress extracts the addr-spec from a To header value

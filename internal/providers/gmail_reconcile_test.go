@@ -133,3 +133,33 @@ func TestSearchByMessageIDUsesBracketedQuery(t *testing.T) {
 		t.Fatalf("queries = %v, want bracketed rfc822msgid", queries)
 	}
 }
+
+func TestRepairMojibake(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"Re: Invoice INV-001 â€” governing", "Re: Invoice INV-001 — governing"},
+		{"Re: Invoice INV-001 — governing", "Re: Invoice INV-001 — governing"}, // already correct UTF-8
+		{"plain ascii subject", "plain ascii subject"},
+		{"café fermé", "café fermé"}, // latin-1-looking but valid UTF-8, unchanged
+	}
+	for _, tc := range cases {
+		if got := repairMojibake(tc.in); got != tc.want {
+			t.Fatalf("repairMojibake(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestSearchSentHandlesGmailMojibakeSubject(t *testing.T) {
+	// Gmail decoded our raw UTF-8 subject header as Latin-1 bytes:
+	// the API returns "â€”" where we sent "—".
+	msgs := []fakeSentMsg{
+		{id: "m1", thread: "t1", to: "billing@acme.test",
+			subject: "Re: Invoice INV-001 â€” governing terms", body: "Body — with dash"},
+	}
+	srv := fakeSentServer(t, msgs, 100, nil)
+	r := &LegacyGmailReconciler{Transport: NewGmailTransport(srv.URL, srv.Client())}
+	ref, _, found, _, err := r.SearchSentByRecipientSubject(context.Background(), "tenant",
+		"billing@acme.test", "Re: Invoice INV-001 — governing terms", "Body — with dash")
+	if err != nil || !found || ref != "m1" {
+		t.Fatalf("ref=%q found=%v err=%v, want m1 via mojibake-repaired subject", ref, found, err)
+	}
+}
