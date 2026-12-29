@@ -15,6 +15,7 @@ import (
 	"github.com/PithomLabs/miniapp-studio/runtime/execa"
 	"github.com/PithomLabs/miniapp-studio/t1/webauth"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/pithomlabs/chase/internal/app"
 	"github.com/pithomlabs/chase/internal/domain"
@@ -505,7 +506,35 @@ func (h *Host) runClaims(r *http.Request, operation string) (security.CoreTokenC
 	return claims, nil
 }
 
+// logConsumeDiag emits behavior-neutral diagnostics for one consume
+// call: outcome class, HTTP status, total elapsed, store-call elapsed
+// (dominated by pool-acquire wait when the pool is starved), and pool
+// acquire deltas across the window. Never logs tokens, invocation
+// keys, fingerprints, or payloads.
+func (h *Host) logConsumeDiag(operation, outcome string, httpStatus int, runID string, start, storeStart time.Time, before *pgxpool.Stat) {
+	var acquireDelta, emptyDelta int64
+	var acquireWaitDelta time.Duration
+	if before != nil && h.Pool != nil {
+		after := h.Pool.Stat()
+		acquireDelta = after.AcquireCount() - before.AcquireCount()
+		emptyDelta = after.EmptyAcquireCount() - before.EmptyAcquireCount()
+		acquireWaitDelta = after.EmptyAcquireWaitTime() - before.EmptyAcquireWaitTime()
+	}
+	slog.Info("service token consume",
+		"operation", operation, "outcome", outcome, "http_status", httpStatus,
+		"run_id", runID, "elapsed_ms", time.Since(start).Milliseconds(),
+		"store_elapsed_ms", time.Since(storeStart).Milliseconds(),
+		"pool_acquires", acquireDelta, "pool_empty_acquires", emptyDelta,
+		"pool_acquire_wait_ms", acquireWaitDelta.Milliseconds())
+}
+
 func (h *Host) handleServiceTokenConsume(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	storeStart := start
+	var poolBefore *pgxpool.Stat
+	if h.Pool != nil {
+		poolBefore = h.Pool.Stat()
+	}
 	if h.CoreVerifier == nil {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("Core token verifier unavailable"))
 		return
@@ -526,23 +555,28 @@ func (h *Host) handleServiceTokenConsume(w http.ResponseWriter, r *http.Request)
 	}
 	if err := decodeJSON(r, &in); err != nil || in.Audience == "" || in.Operation == "" ||
 		(in.InvocationKey == "") != (in.RequestFingerprint == "") {
+		h.logConsumeDiag(in.Operation, "bad_request", http.StatusBadRequest, "", start, storeStart, poolBefore)
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("audience and operation required; invocation fields must be both present or both absent"))
 		return
 	}
 	if in.InvocationKey != "" && !providers.ReplaySafeOperation(in.Operation) {
+		h.logConsumeDiag(in.Operation, "invocation_not_allowed", http.StatusBadRequest, "", start, storeStart, poolBefore)
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("invocation replay not allowed for operation %q", in.Operation))
 		return
 	}
 	raw := bearer(r)
 	if raw == "" {
+		h.logConsumeDiag(in.Operation, "missing_token", http.StatusUnauthorized, "", start, storeStart, poolBefore)
 		writeErr(w, http.StatusUnauthorized, fmt.Errorf("service token required"))
 		return
 	}
 	claims, err := h.CoreVerifier.Verify(r.Context(), raw, in.Audience, in.Operation)
 	if err != nil {
+		h.logConsumeDiag(in.Operation, "verify_failed", statusForError(err), "", start, storeStart, poolBefore)
 		writeErr(w, statusForError(err), err)
 		return
 	}
+	storeStart = time.Now()
 	expiresAt := time.Unix(claims.ExpiresAt, 0)
 	if in.InvocationKey == "" {
 		// Strict single-use consumption (all mutating operations,
@@ -552,13 +586,16 @@ func (h *Host) handleServiceTokenConsume(w http.ResponseWriter, r *http.Request)
 		fresh, err := store.ConsumeCoreTokenNonce(r.Context(), h.Pool, claims.Tenant, claims.TokenID,
 			claims.Audience, in.Operation, expiresAt)
 		if err != nil {
+			h.logConsumeDiag(in.Operation, "store_error", http.StatusInternalServerError, claims.RunID, start, storeStart, poolBefore)
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 		if !fresh {
+			h.logConsumeDiag(in.Operation, "replay_rejected", http.StatusUnauthorized, claims.RunID, start, storeStart, poolBefore)
 			writeErr(w, http.StatusUnauthorized, security.ErrCoreTokenReplay)
 			return
 		}
+		h.logConsumeDiag(in.Operation, "fresh", http.StatusOK, claims.RunID, start, storeStart, poolBefore)
 		writeJSON(w, http.StatusOK, map[string]any{"consumed": true, "audience": in.Audience, "operation": in.Operation})
 		return
 	}
@@ -568,12 +605,19 @@ func (h *Host) handleServiceTokenConsume(w http.ResponseWriter, r *http.Request)
 		expiresAt)
 	if err != nil {
 		if errors.Is(err, store.ErrTokenInvocationMismatch) {
+			h.logConsumeDiag(in.Operation, "invocation_mismatch", http.StatusUnauthorized, claims.RunID, start, storeStart, poolBefore)
 			writeErr(w, http.StatusUnauthorized, security.ErrCoreTokenReplay)
 			return
 		}
+		h.logConsumeDiag(in.Operation, "store_error", http.StatusInternalServerError, claims.RunID, start, storeStart, poolBefore)
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	outcome := "fresh"
+	if !fresh {
+		outcome = "replayed"
+	}
+	h.logConsumeDiag(in.Operation, outcome, http.StatusOK, claims.RunID, start, storeStart, poolBefore)
 	resp := map[string]any{"consumed": true, "receipt_id": receiptID, "audience": in.Audience, "operation": in.Operation}
 	if !fresh {
 		resp["replayed"] = true
@@ -949,6 +993,32 @@ func truncateForPrompt(s string, n int) string {
 	return s[:n] + "…"
 }
 
+// proposalErrorClass names the typed failure class for diagnostics.
+// Behavior-neutral: feeds logs only, never control flow.
+func proposalErrorClass(err error) string {
+	switch {
+	case errors.Is(err, domain.ErrInvalidProposal):
+		return "invalid_proposal"
+	case errors.Is(err, domain.ErrNoGoverningSOW):
+		return "no_governing_sow"
+	case errors.Is(err, domain.ErrAmbiguousGoverningSOW):
+		return "ambiguous_governing_sow"
+	case errors.Is(err, domain.ErrUnverifiedEvidence):
+		return "unverified_evidence"
+	case errors.Is(err, app.ErrEvidenceUnverifiable):
+		return "evidence_unverifiable"
+	case errors.Is(err, app.ErrEvidenceCheckUnavailable):
+		return "evidence_check_unavailable"
+	case errors.Is(err, app.ErrClientCorrespondenceUnmatched):
+		return "client_correspondence_unmatched"
+	case errors.Is(err, app.ErrRunNotActive):
+		return "run_not_active"
+	case errors.Is(err, store.ErrNotFound):
+		return "not_found"
+	}
+	return "unclassified"
+}
+
 func (h *Host) handleAgentProposal(w http.ResponseWriter, r *http.Request) {
 	claims, err := h.runClaims(r, "agent.proposal.submit")
 	if err != nil {
@@ -975,6 +1045,9 @@ func (h *Host) handleAgentProposal(w http.ResponseWriter, r *http.Request) {
 	out, err := execa.InvokeCommand(r.Context(), h.Exec, h.Bundle.SubmitProposalOp,
 		claims.Tenant, claims.Subject, app.ProposalSubmitInput{RunID: claims.RunID, Proposal: p})
 	if err != nil {
+		slog.Warn("proposal submission failed",
+			"run_id", claims.RunID, "error_class", proposalErrorClass(err),
+			"http_status", statusForError(err))
 		switch {
 		case errors.Is(err, domain.ErrNoGoverningSOW):
 			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedGoverningEvidenceMissing, "")
