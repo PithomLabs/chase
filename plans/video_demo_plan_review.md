@@ -58,3 +58,34 @@ One additional V1 test: distinct approved send cycles must have distinct effect/
 Bottom line: I support the recurring-cycle fix and automated live demo capture. I do not approve silently changing CHASE's customer-mail identity and credential boundaries, or weakening exact-payload authorization while introducing a new provider.
 
 Resolve those points in the plan, then bring the combined RC back for inspection. <MemoryCite />
+
+
+## approved
+
+APPROVED — NO FUNDAMENTAL ARCHITECTURAL BLOCKERS
+
+The revised plan is sound. I approve E1–E4, V1 and V2, including the EmailDelivery capability, Resend adapter in the Notification Worker, Gmail reconciliation-only boundary, and sender-bound approvals.&#x20;
+
+video_demo_plan(1).md
+
+
+
+I require **three narrow corrections before implementation is considered complete**:
+
+1\. **Always stop the stuck v1 workflow.** Lines 267–270 currently allow it to keep looping when Step 0 cannot be found. That is not harmless. Cancel or fence the old workflow regardless of reconciliation outcome. Keep the business action UNKNOWN when unresolved, and let the independent reconciler continue. Never leave a workflow repeatedly attempting an ambiguous effect.
+
+2\. **Do not overload&#x20;**`ThreadID`**&#x20;with RFC Message-ID.** Keep provider conversation/thread ID optional and distinct from RFC Message-ID. Persist RFC Message-ID in its own typed field or column. Gmail thread IDs and RFC Message-IDs are different identifiers; the provider-neutral contract must preserve that distinction.
+
+3\. **Make Resend's idempotency retention an enforced boundary.** Resend currently documents a 24-hour idempotency window and two distinct 409 cases. The adapter must declare that retention, and CHASE must never assume provider-side deduplication after it expires.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://resend.com\&sz=32)
+
+Resend+1
+
+
+
+For 4xx responses, use explicit provider-specific classification: known rejection responses may become NOT_APPLIED; unclassified or ambiguous outcomes remain UNKNOWN.
+
+**Everything else is approved.** No new roles, no Core-direct Resend, no Provider Worker email sending, no blind resend of Step 0, and no Postmark/SendGrid implementation in this increment.
+
+The key architectural result is right: CHASE owns EmailDelivery; vendors are replaceable adapters.
