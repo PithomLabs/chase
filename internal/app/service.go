@@ -652,75 +652,124 @@ func classifyEvidenceErr(err error) (string, bool) {
 // SearchEvidence queries the Provider Worker, independently verifies every
 // candidate's passage/page/section against the exact Box version and content
 // hash, and creates server-issued evidence references only for verified sources.
-func (s *Service) SearchEvidence(ctx context.Context, db store.DB, tenantID, runID, query string) ([]domain.EvidenceRef, error) {
-	if strings.TrimSpace(query) == "" {
-		query = "governing payment terms disputed invoice rate"
-	}
-	run, err := store.GetRun(ctx, db, tenantID, runID)
+// EvidenceLoad is the read-phase context for evidence search plus
+// any already-persisted verified refs for the run (stage-skip reuse
+// reads these as the durable evidence stage result).
+type EvidenceLoad struct {
+	Run          domain.AgentRun
+	Tenant       domain.Tenant
+	Invoice      domain.Invoice
+	Docs         []domain.Document
+	DocMap       map[string]domain.Document
+	ExistingRefs []domain.EvidenceRef
+}
+
+// LoadEvidenceContext performs the short read phase (and the
+// searching/running progress event). No provider calls happen here.
+func (s *Service) LoadEvidenceContext(ctx context.Context, q store.DB, tenantID, runID string) (*EvidenceLoad, error) {
+	run, err := store.GetRun(ctx, q, tenantID, runID)
 	if err != nil {
 		return nil, err
 	}
 	if run.Status != domain.RunClaimed && run.Status != domain.RunRunning {
 		return nil, ErrRunNotActive
 	}
-	tenant, err := store.GetTenant(ctx, db, tenantID)
+	tenant, err := store.GetTenant(ctx, q, tenantID)
 	if err != nil {
 		return nil, err
 	}
-	inv, err := store.GetInvoice(ctx, db, tenantID, run.InvoiceID)
+	inv, err := store.GetInvoice(ctx, q, tenantID, run.InvoiceID)
 	if err != nil {
 		return nil, err
 	}
-	docs, err := store.ListDocuments(ctx, db, tenantID, inv.ClientID)
+	docs, err := store.ListDocuments(ctx, q, tenantID, inv.ClientID)
 	if err != nil {
 		return nil, err
 	}
-	if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceSearching, "running", "searching registered evidence corpus"); err != nil {
+	existing, err := store.ListEvidenceRefsForRun(ctx, q, tenantID, runID)
+	if err != nil {
 		return nil, err
 	}
-	if s.Providers == nil {
-		return nil, fmt.Errorf("%w: provider worker unavailable", ErrNoEvidenceCandidate)
+	if err := store.AddRunEvent(ctx, q, tenantID, runID, domain.StepEvidenceSearching, "running", "searching registered evidence corpus"); err != nil {
+		return nil, err
 	}
-	// One overall evidence deadline shared by the Pinecone query, every
-	// candidate verification, and bounded read-only retries. The agent's
-	// 45s request budget remains the outer bound.
-	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
-	defer cancel()
-	res, err := s.Providers.PineconeQuery(ctx, providers.PineconeQueryRequest{
-		TenantID: tenantID, Query: query, TopK: 4,
-	})
-	if err != nil {
-		code, transient := classifyEvidenceErr(err)
-		_ = store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceSearching, "blocked", "pinecone query failed: "+code)
-		failure := EvidenceFailure{
-			Stage: "pinecone_query", Code: code, Candidate: 0, Transient: transient,
-			RetryAfter: providers.RetryAfterFromErr(err),
+	return &EvidenceLoad{
+		Run: run, Tenant: tenant, Invoice: inv, Docs: docs,
+		DocMap: store.DocumentMap(docs), ExistingRefs: existing,
+	}, nil
+}
+
+// EvidenceOutcome carries a provider-phase result. Err reports the
+// typed failure (recoverable/unavailable/no-evidence) when the
+// outcome did not produce verified evidence.
+type EvidenceOutcome struct {
+	Verified        []domain.EvidenceRef
+	Failures        []EvidenceFailure
+	Candidates      int
+	Reused          bool
+	completedDetail string
+	err             error
+}
+
+func (o *EvidenceOutcome) Err() error { return o.err }
+
+// evidenceOutcomeErr applies the outcome algebra: stale discards are
+// discovery artifacts, not failures; recovery requires at least one
+// transient failure and no genuine permanent source failure.
+func evidenceOutcomeErr(verified int, failures []EvidenceFailure) error {
+	if verified > 0 {
+		return nil
+	}
+	hasTransient, hasPermanent, allStale := false, false, len(failures) > 0
+	for _, f := range failures {
+		if f.Stale {
+			continue
 		}
-		if transient {
-			return nil, newRecoverableEvidenceFailureError([]EvidenceFailure{failure})
+		allStale = false
+		if f.Transient {
+			hasTransient = true
+		} else {
+			hasPermanent = true
 		}
-		// Permanent Pinecone failure (misconfiguration/account): the
-		// evidence check itself is unavailable, terminally.
-		return nil, newEvidenceFailureError(true, []EvidenceFailure{failure})
 	}
-	if len(res.Candidates) == 0 {
-		store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceSearching, "blocked", "no candidates")
-		return nil, ErrNoEvidenceCandidate
+	switch {
+	case allStale:
+		return newNoEvidenceFailureError(failures)
+	case hasPermanent:
+		return newEvidenceFailureError(false, failures)
+	case hasTransient:
+		return newRecoverableEvidenceFailureError(failures)
+	default:
+		return newEvidenceFailureError(false, failures)
 	}
-	if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceSearching, "completed", fmt.Sprintf("%d candidates", len(res.Candidates))); err != nil {
-		return nil, err
+}
+
+func evidenceCompletedDetail(verified int, failures []EvidenceFailure) string {
+	detail := fmt.Sprintf("%d verified", verified)
+	var stale []EvidenceFailure
+	for _, f := range failures {
+		if f.Stale {
+			stale = append(stale, f)
+		}
 	}
-	if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceVerifying, "running", "verifying candidates against Box"); err != nil {
-		return nil, err
+	if len(stale) > 0 {
+		detail = fmt.Sprintf("%d verified (%d stale discarded: %s)", verified, len(stale), summarizeEvidenceFailures(stale))
 	}
-	docMap := store.DocumentMap(docs)
-	var verified []domain.EvidenceRef
-	var failures []EvidenceFailure
-	// Per-invocation Box fetch dedup: candidates sharing the same
-	// registered (file, version, hash) fetch once. Successes and
-	// failures are both cached so one outage fails that document's
-	// candidates coherently; every candidate still runs its full
-	// local validation against the fetched content.
+	return detail
+}
+
+type evidenceProgress func(step, status, detail string)
+
+func progressf(progress evidenceProgress, step, status, detail string) {
+	if progress != nil {
+		progress(step, status, detail)
+	}
+}
+
+// boxPhase verifies candidates against Box (deduped per document
+// version) with no database access. Returns passing candidate
+// indexes, the built refs, and per-candidate failures.
+func (s *Service) boxPhase(ctx context.Context, load *EvidenceLoad, candidates []providers.PineconeCandidate) ([]int, []domain.EvidenceRef, []EvidenceFailure) {
 	boxCache := map[boxFetchKey]boxFetchResult{}
 	fetch := func(ctx context.Context, tenant, tenantRootID string, doc domain.Document) (providers.BoxVerifyResponse, error) {
 		key := boxFetchKey{fileID: doc.BoxFileID, versionID: doc.BoxVersionID, hash: doc.ContentHash}
@@ -734,65 +783,145 @@ func (s *Service) SearchEvidence(ctx context.Context, db store.DB, tenantID, run
 		boxCache[key] = boxFetchResult{resp: resp, err: ferr}
 		return resp, ferr
 	}
-	for i, cand := range res.Candidates {
-		ref, failure, verr := s.verifyCandidateForRun(ctx, db, tenantID, runID, tenant.BoxRootID, docMap, cand, fetch)
+	var passIdx []int
+	var verified []domain.EvidenceRef
+	var failures []EvidenceFailure
+	for i, cand := range candidates {
+		ref, failure, verr := s.verifyCandidateForRun(ctx, load.Tenant.ID, load.Tenant.BoxRootID, load.DocMap, cand, fetch)
 		if verr != nil {
-			return nil, verr
+			// verifyCandidateForRun no longer returns store errors;
+			// treat any residual error as a permanent validation
+			// failure for this candidate (fail closed).
+			failures = append(failures, EvidenceFailure{Stage: "box_validation", Code: "verify_error", Candidate: i + 1})
+			continue
 		}
 		if failure != nil {
 			failure.Candidate = i + 1
 			failures = append(failures, *failure)
 			continue
 		}
+		passIdx = append(passIdx, i)
 		verified = append(verified, ref)
 	}
-	if len(verified) == 0 {
-		_ = store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceVerifying, "blocked", "no Box-verifiable evidence")
-		// Outcome algebra (prompt19 ruling 2): stale discards are
-		// discovery artifacts, not failures. Recovery requires at
-		// least one transient failure and zero genuine permanent
-		// source-verification failures; all-stale is no-evidence.
-		hasTransient, hasPermanent, allStale := false, false, len(failures) > 0
-		for _, f := range failures {
-			if f.Stale {
-				continue
+	return passIdx, verified, failures
+}
+
+// RunEvidenceProviders performs the Pinecone query and Box
+// verification phase with NO database access. Progress events are
+// reported through the callback (callers persist them in short
+// transactions). Results are returned unpersisted for
+// PersistEvidenceOutcome.
+func (s *Service) RunEvidenceProviders(ctx context.Context, load *EvidenceLoad, query string, progress evidenceProgress) *EvidenceOutcome {
+	if strings.TrimSpace(query) == "" {
+		query = "governing payment terms disputed invoice rate"
+	}
+	out := &EvidenceOutcome{}
+	if s.Providers == nil {
+		out.err = fmt.Errorf("%w: provider worker unavailable", ErrNoEvidenceCandidate)
+		return out
+	}
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	res, err := s.Providers.PineconeQuery(ctx, providers.PineconeQueryRequest{
+		TenantID: load.Tenant.ID, Query: query, TopK: 4,
+	})
+	if err != nil {
+		code, transient := classifyEvidenceErr(err)
+		failure := EvidenceFailure{
+			Stage: "pinecone_query", Code: code, Candidate: 0, Transient: transient,
+			RetryAfter: providers.RetryAfterFromErr(err),
+		}
+		out.Failures = []EvidenceFailure{failure}
+		if transient {
+			out.err = newRecoverableEvidenceFailureError(out.Failures)
+		} else {
+			out.err = newEvidenceFailureError(true, out.Failures)
+		}
+		return out
+	}
+	out.Candidates = len(res.Candidates)
+	if len(res.Candidates) == 0 {
+		out.err = ErrNoEvidenceCandidate
+		return out
+	}
+	progressf(progress, domain.StepEvidenceSearching, "completed", fmt.Sprintf("%d candidates", len(res.Candidates)))
+	progressf(progress, domain.StepEvidenceVerifying, "running", "verifying candidates against Box")
+	_, verified, failures := s.boxPhase(ctx, load, res.Candidates)
+	out.Verified = verified
+	out.Failures = failures
+	out.completedDetail = evidenceCompletedDetail(len(verified), failures)
+	out.err = evidenceOutcomeErr(len(verified), failures)
+	return out
+}
+
+// ReverifyEvidenceRefs re-verifies already-persisted refs against
+// authoritative Box content (stage-skip reuse): no Pinecone query,
+// no reinsertion on success. The returned Verified holds the
+// ORIGINAL persisted refs that still verify.
+func (s *Service) ReverifyEvidenceRefs(ctx context.Context, load *EvidenceLoad, progress evidenceProgress) *EvidenceOutcome {
+	out := &EvidenceOutcome{Reused: true, Candidates: len(load.ExistingRefs)}
+	if s.Providers == nil {
+		out.err = fmt.Errorf("%w: provider worker unavailable", ErrNoEvidenceCandidate)
+		return out
+	}
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	candidates := make([]providers.PineconeCandidate, 0, len(load.ExistingRefs))
+	for _, ref := range load.ExistingRefs {
+		candidates = append(candidates, providers.PineconeCandidate{
+			DocumentID: ref.DocumentID, BoxFileID: ref.BoxFileID, BoxVersionID: ref.BoxVersionID,
+			ContentHash: ref.ContentHash, Page: ref.Page, Section: ref.Section, Text: ref.Passage,
+		})
+	}
+	progressf(progress, domain.StepEvidenceVerifying, "running", "re-verifying persisted evidence against Box")
+	passIdx, _, failures := s.boxPhase(ctx, load, candidates)
+	for _, i := range passIdx {
+		out.Verified = append(out.Verified, load.ExistingRefs[i])
+	}
+	out.Failures = failures
+	out.completedDetail = evidenceCompletedDetail(len(out.Verified), failures)
+	out.err = evidenceOutcomeErr(len(out.Verified), failures)
+	return out
+}
+
+// PersistEvidenceOutcome commits a successful outcome in a short
+// write transaction: verified refs (unless reused) plus the
+// verifying/completed event.
+func (s *Service) PersistEvidenceOutcome(ctx context.Context, e store.DB, load *EvidenceLoad, outcome *EvidenceOutcome) error {
+	if !outcome.Reused {
+		for _, ref := range outcome.Verified {
+			if err := store.InsertEvidenceRefForRun(ctx, e, ref, load.Run.ID); err != nil {
+				return err
 			}
-			allStale = false
-			if f.Transient {
-				hasTransient = true
-			} else {
-				hasPermanent = true
-			}
-		}
-		if allStale {
-			return nil, newNoEvidenceFailureError(failures)
-		}
-		if hasPermanent {
-			return nil, newEvidenceFailureError(false, failures)
-		}
-		if hasTransient {
-			return nil, newRecoverableEvidenceFailureError(failures)
-		}
-		return nil, newEvidenceFailureError(false, failures)
-	}
-	completedDetail := fmt.Sprintf("%d verified", len(verified))
-	var staleFailures []EvidenceFailure
-	for _, f := range failures {
-		if f.Stale {
-			staleFailures = append(staleFailures, f)
 		}
 	}
-	if len(staleFailures) > 0 {
-		completedDetail = fmt.Sprintf("%d verified (%d stale discarded: %s)", len(verified), len(staleFailures), summarizeEvidenceFailures(staleFailures))
-	}
-	if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceVerifying, "completed", completedDetail); err != nil {
+	return store.AddRunEvent(ctx, e, load.Tenant.ID, load.Run.ID, domain.StepEvidenceVerifying, "completed", outcome.completedDetail)
+}
+
+// SearchEvidence is the compatibility single-handle wrapper: load,
+// providers, persist over one caller transaction. Production host
+// orchestration uses the split phases so provider calls never run
+// inside a tenant transaction.
+func (s *Service) SearchEvidence(ctx context.Context, db store.DB, tenantID, runID, query string) ([]domain.EvidenceRef, error) {
+	load, err := s.LoadEvidenceContext(ctx, db, tenantID, runID)
+	if err != nil {
 		return nil, err
 	}
-	return verified, nil
+	progress := func(step, status, detail string) {
+		_ = store.AddRunEvent(ctx, db, tenantID, runID, step, status, detail)
+	}
+	outcome := s.RunEvidenceProviders(ctx, load, query, progress)
+	if outcome.Err() != nil {
+		return nil, outcome.Err()
+	}
+	if err := s.PersistEvidenceOutcome(ctx, db, load, outcome); err != nil {
+		return nil, err
+	}
+	return outcome.Verified, nil
 }
 
 func (s *Service) verifyCandidate(ctx context.Context, db store.DB, tenantID, tenantRoot string, docs map[string]domain.Document, cand providers.PineconeCandidate) (domain.EvidenceRef, bool, error) {
-	ref, failure, err := s.verifyCandidateForRun(ctx, db, tenantID, "", tenantRoot, docs, cand, func(ctx context.Context, tenant, root string, doc domain.Document) (providers.BoxVerifyResponse, error) {
+	ref, failure, err := s.verifyCandidateForRun(ctx, tenantID, tenantRoot, docs, cand, func(ctx context.Context, tenant, root string, doc domain.Document) (providers.BoxVerifyResponse, error) {
 		return s.Providers.BoxVerify(ctx, providers.BoxVerifyRequest{
 			TenantID: tenant, TenantRootID: root,
 			BoxFileID: doc.BoxFileID, BoxVersionID: doc.BoxVersionID,
@@ -849,7 +978,7 @@ func ValidateFetchedBoxResponse(doc domain.Document, box providers.BoxVerifyResp
 // the caller assigns the candidate ordinal. The Box fetch is injected
 // so SearchEvidence can deduplicate fetches per registered document
 // within one invocation without weakening per-candidate validation.
-func (s *Service) verifyCandidateForRun(ctx context.Context, db store.DB, tenantID, runID, tenantRoot string, docs map[string]domain.Document, cand providers.PineconeCandidate, fetch boxFetchFunc) (domain.EvidenceRef, *EvidenceFailure, error) {
+func (s *Service) verifyCandidateForRun(ctx context.Context, tenantID, tenantRoot string, docs map[string]domain.Document, cand providers.PineconeCandidate, fetch boxFetchFunc) (domain.EvidenceRef, *EvidenceFailure, error) {
 	fail := func(stage, code string, transient bool) (domain.EvidenceRef, *EvidenceFailure, error) {
 		return domain.EvidenceRef{}, &EvidenceFailure{Stage: stage, Code: code, Transient: transient}, nil
 	}
@@ -903,9 +1032,8 @@ func (s *Service) verifyCandidateForRun(ctx context.Context, db store.DB, tenant
 		Verified:     true,
 		Reason:       fmt.Sprintf("passage/page/section verified against Box %s@%s content hash", box.FileID, box.VersionID),
 	}
-	if err := store.InsertEvidenceRefForRun(ctx, db, ref, runID); err != nil {
-		return domain.EvidenceRef{}, nil, err
-	}
+	// Insertion is deferred to the persist phase (short write tx);
+	// verification itself performs no database writes.
 	return ref, nil, nil
 }
 

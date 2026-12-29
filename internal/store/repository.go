@@ -719,6 +719,27 @@ FROM chase_evidence_refs WHERE tenant_id = $1 AND id = ANY($2)`, tenantID, ids)
 	return out, rows.Err()
 }
 
+// ListEvidenceRefsForRun returns all persisted evidence refs for one
+// run, ordered by ID for determinism (stage-skip reuse reads these
+// as the durable evidence stage result).
+func ListEvidenceRefsForRun(ctx context.Context, q Queryer, tenantID, runID string) ([]domain.EvidenceRef, error) {
+	rows, err := q.Query(ctx, `SELECT `+evidenceRefCols+`
+FROM chase_evidence_refs WHERE tenant_id = $1 AND run_id = $2 ORDER BY id`, tenantID, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.EvidenceRef
+	for rows.Next() {
+		r, err := scanEvidenceRef(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 func GetEvidenceRefsForRun(ctx context.Context, q Queryer, tenantID, runID string, ids []string) ([]domain.EvidenceRef, error) {
 	if len(ids) == 0 {
 		return nil, nil

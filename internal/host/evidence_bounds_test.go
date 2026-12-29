@@ -21,15 +21,16 @@ func TestEvidenceFailureCounts(t *testing.T) {
 	}{
 		{"empty", nil, 0, 0},
 		{"one failure", []domain.AgentRunEvent{ev(S, "failed")}, 1, 1},
-		{"success resets consecutive", []domain.AgentRunEvent{ev(S, "failed"), ev(S, "completed"), ev(S, "failed")}, 1, 2},
+		{"searching progress does not reset", []domain.AgentRunEvent{ev(S, "failed"), ev(S, "completed"), ev(S, "failed")}, 2, 2},
+		{"failure then searching progress then failure keeps streak", []domain.AgentRunEvent{ev(S, "failed"), ev(S, "completed"), ev(V, "failed")}, 2, 2},
 		{"three consecutive across steps", []domain.AgentRunEvent{ev(S, "failed"), ev(V, "failed"), ev(S, "failed")}, 3, 3},
 		{"verify success resets", []domain.AgentRunEvent{ev(S, "failed"), ev(S, "failed"), ev(V, "completed"), ev(V, "failed")}, 1, 3},
 		{"non-evidence ignored", []domain.AgentRunEvent{ev(domain.StepProposalDrafting, "failed"), ev(S, "failed"), ev(domain.StepGmailRetrieving, "failed")}, 1, 1},
 		{"running does not reset", []domain.AgentRunEvent{ev(S, "failed"), ev(S, "running"), ev(S, "failed")}, 2, 2},
 		{"flapping totals six", []domain.AgentRunEvent{
-			ev(S, "failed"), ev(S, "completed"), ev(S, "failed"), ev(S, "completed"),
-			ev(S, "failed"), ev(S, "completed"), ev(S, "failed"), ev(S, "completed"),
-			ev(S, "failed"), ev(S, "completed"), ev(S, "failed"),
+			ev(S, "failed"), ev(V, "completed"), ev(S, "failed"), ev(V, "completed"),
+			ev(S, "failed"), ev(V, "completed"), ev(S, "failed"), ev(V, "completed"),
+			ev(S, "failed"), ev(V, "completed"), ev(S, "failed"),
 		}, 1, 6},
 	}
 	for _, tc := range cases {

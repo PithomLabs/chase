@@ -89,3 +89,27 @@ func TestCanonicalPreparedMatches(t *testing.T) {
 		t.Fatal("different evidence set must not match")
 	}
 }
+
+func TestProposalFailureCounts(t *testing.T) {
+	ev := func(status, detail string) domain.AgentRunEvent {
+		return domain.AgentRunEvent{Step: domain.StepProposalDrafting, Status: status, Detail: detail}
+	}
+	fail := ev("failed", "proposal submission failed: stage=persist_proposal")
+	cases := []struct {
+		name   string
+		events []domain.AgentRunEvent
+		want   int
+	}{
+		{"empty", nil, 0},
+		{"one", []domain.AgentRunEvent{fail}, 1},
+		{"three consecutive", []domain.AgentRunEvent{fail, fail, fail}, 3},
+		{"completed resets", []domain.AgentRunEvent{fail, fail, ev("completed", "draft ready"), fail}, 1},
+		{"other failed ignored", []domain.AgentRunEvent{ev("failed", "unrelated detail"), fail}, 1},
+		{"other step ignored", []domain.AgentRunEvent{{Step: domain.StepEvidenceSearching, Status: "failed", Detail: "proposal submission failed: x"}}, 0},
+	}
+	for _, tc := range cases {
+		if got := proposalFailureCounts(tc.events); got != tc.want {
+			t.Fatalf("%s: got %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}

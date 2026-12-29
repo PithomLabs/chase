@@ -663,12 +663,31 @@ func (h *Host) handleAgentEvidenceSearch(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	var refs []domain.EvidenceRef
+	// Split phases: short read tx (load + searching/running event),
+	// provider calls with NO transaction held, short write tx
+	// (persist). Stage-skip: when verified refs already persist for
+	// this run, skip discovery and re-verify them against Box.
+	var load *app.EvidenceLoad
 	if err := store.InTenantTx(r.Context(), h.Pool, claims.Tenant, func(db store.DB) error {
-		var serr error
-		refs, serr = h.Service.SearchEvidence(r.Context(), db, claims.Tenant, claims.RunID, in.Query)
-		return serr
+		var lerr error
+		load, lerr = h.Service.LoadEvidenceContext(r.Context(), db, claims.Tenant, claims.RunID)
+		return lerr
 	}); err != nil {
+		writeErr(w, statusForError(err), err)
+		return
+	}
+	progress := func(step, status, detail string) {
+		_ = store.InTenantTx(r.Context(), h.Pool, claims.Tenant, func(db store.DB) error {
+			return store.AddRunEvent(r.Context(), db, claims.Tenant, claims.RunID, step, status, detail)
+		})
+	}
+	var outcome *app.EvidenceOutcome
+	if len(load.ExistingRefs) > 0 {
+		outcome = h.Service.ReverifyEvidenceRefs(r.Context(), load, progress)
+	} else {
+		outcome = h.Service.RunEvidenceProviders(r.Context(), load, in.Query, progress)
+	}
+	if err := outcome.Err(); err != nil {
 		failures, unavailable := app.EvidenceFailuresFromError(err)
 		summary := app.SummarizeEvidenceFailures(failures)
 		detailFor := func(code string) string {
@@ -707,7 +726,13 @@ func (h *Host) handleAgentEvidenceSearch(w http.ResponseWriter, r *http.Request)
 		writeErr(w, statusForError(err), err)
 		return
 	}
-	writeJSON(w, http.StatusOK, app.EvidenceSearchOutput{Candidates: refs})
+	if err := store.InTenantTx(r.Context(), h.Pool, claims.Tenant, func(db store.DB) error {
+		return h.Service.PersistEvidenceOutcome(r.Context(), db, load, outcome)
+	}); err != nil {
+		writeErr(w, statusForError(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, app.EvidenceSearchOutput{Candidates: outcome.Verified})
 }
 
 // persistRunFailure records a terminal run failure outside any rolled-back
@@ -779,7 +804,15 @@ func evidenceFailureCounts(events []domain.AgentRunEvent) (consecutive, total in
 			total++
 			consecutive++
 		case "completed":
-			consecutive = 0
+			// Only a completed VERIFYING stage resets the
+			// consecutive counter: in the split flow the
+			// searching/completed progress event commits before
+			// Box verification runs, so it must not mask an
+			// ongoing failure streak. Verification completion is
+			// written only by the persist phase on success.
+			if e.Step == domain.StepEvidenceVerifying {
+				consecutive = 0
+			}
 		}
 	}
 	return consecutive, total
@@ -909,10 +942,20 @@ func (h *Host) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var inputs app.DraftInputs
+	var reused *providers.InferenceResponse
 	err = store.InTenantTx(r.Context(), h.Pool, claims.Tenant, func(db store.DB) error {
 		run, err := store.GetRun(r.Context(), db, claims.Tenant, claims.RunID)
 		if err != nil {
 			return err
+		}
+		// Stage-skip: a persisted proposal IS the durable draft for
+		// this run. Reuse it verbatim instead of recomposing.
+		if existing, gerr := store.GetProposalByRun(r.Context(), db, claims.Tenant, claims.RunID); gerr == nil {
+			reused = &providers.InferenceResponse{
+				Subject: existing.Subject, Body: existing.Body,
+				Explanation: existing.Explanation, Limitations: existing.Limitations,
+			}
+			return store.AddRunEvent(r.Context(), db, claims.Tenant, claims.RunID, domain.StepProposalDrafting, "running", "preparing evidence-backed response")
 		}
 		inv, err := store.GetInvoice(r.Context(), db, claims.Tenant, run.InvoiceID)
 		if err != nil {
@@ -945,7 +988,12 @@ func (h *Host) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
 	// made on this path: model generation loops or budget
 	// exhaustion can no longer block a valid draft, and no
 	// model-generated wording enters the customer email.
-	out := app.ComposeDraft(inputs)
+	var out providers.InferenceResponse
+	if reused != nil {
+		out = *reused
+	} else {
+		out = app.ComposeDraft(inputs)
+	}
 	if err == nil && (strings.TrimSpace(out.Subject) == "" || strings.TrimSpace(out.Body) == "") {
 		err = app.ErrAgentEmptyDraft
 	}
@@ -1119,6 +1167,58 @@ func (h *Host) resolveProposalRace(r *http.Request, claims security.CoreTokenCla
 	return resolveErr
 }
 
+// MaxConsecutiveProposalFailures bounds transient/unclassified
+// proposal submission retries before the run blocks visibly.
+const MaxConsecutiveProposalFailures = 3
+
+// proposalFailureCounts counts trailing consecutive proposal
+// submission failures (drafting failed events with the submission
+// prefix) since the last completed drafting event.
+func proposalFailureCounts(events []domain.AgentRunEvent) int {
+	n := 0
+	for _, e := range events {
+		if e.Step != domain.StepProposalDrafting {
+			continue
+		}
+		switch {
+		case e.Status == "completed":
+			n = 0
+		case e.Status == "failed" && strings.HasPrefix(e.Detail, "proposal submission failed"):
+			n++
+		}
+	}
+	return n
+}
+
+// recordProposalTransientFailure persists one transient proposal
+// failure and terminalizes the run after the consecutive bound.
+func (h *Host) recordProposalTransientFailure(ctx context.Context, tenant, runID string, err error) {
+	detail := "proposal submission failed: " + proposalErrorDetail(err)
+	txErr := store.InTenantTx(ctx, h.Pool, tenant, func(db store.DB) error {
+		if err := store.AddRunEvent(ctx, db, tenant, runID, domain.StepProposalDrafting, "failed", detail); err != nil {
+			return err
+		}
+		events, err := store.ListRunEvents(ctx, db, tenant, runID)
+		if err != nil {
+			return err
+		}
+		if proposalFailureCounts(events) < MaxConsecutiveProposalFailures {
+			return nil
+		}
+		transitioned, err := store.FailRunIfActive(ctx, db, tenant, runID, domain.BlockedProposalSubmissionFailed)
+		if err != nil {
+			return err
+		}
+		if !transitioned {
+			return nil
+		}
+		return store.AddRunEvent(ctx, db, tenant, runID, domain.StepProposalDrafting, "blocked", domain.BlockedMessage(domain.BlockedProposalSubmissionFailed))
+	})
+	if txErr != nil {
+		slog.Error("record proposal transient failure failed", "run_id", runID, "error", txErr)
+	}
+}
+
 // failProposalSubmission logs sanitized failure detail, terminalizes
 // known permanent classes visibly, and answers the agent.
 func (h *Host) failProposalSubmission(w http.ResponseWriter, r *http.Request, claims security.CoreTokenClaims, err error) {
@@ -1145,6 +1245,11 @@ func (h *Host) failProposalSubmission(w http.ResponseWriter, r *http.Request, cl
 		h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedClientCorrespondenceUnmatched, "")
 	case errors.Is(err, domain.ErrUnverifiedEvidence), errors.Is(err, app.ErrEvidenceUnverifiable):
 		h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedBoxUnverifiable, "")
+	default:
+		// Transient/unclassified: stage-local bounded retry. Each
+		// failure is recorded; three consecutive proposal failures
+		// terminalize visibly instead of reclaim-looping forever.
+		h.recordProposalTransientFailure(r.Context(), claims.Tenant, claims.RunID, err)
 	}
 	writeErr(w, statusForError(err), err)
 }
