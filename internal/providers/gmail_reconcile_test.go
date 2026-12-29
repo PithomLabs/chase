@@ -81,11 +81,20 @@ func TestSearchSentByRecipientSubjectPaginatesToUniqueBodyMatch(t *testing.T) {
 		{id: "m2", thread: "t2", to: "Billing <billing@acme.test>", subject: "S", body: "Hello\r\nWorld\r\n"},
 		{id: "m3", thread: "t3", to: "billing@acme.test", subject: "Other", body: "Hello\nWorld"},
 	}
-	srv := fakeSentServer(t, msgs, 1, nil) // pageSize 1 forces 3 pages
+	var queries []string
+	srv := fakeSentServer(t, msgs, 1, &queries) // pageSize 1 forces 3 pages
 	r := &LegacyGmailReconciler{Transport: NewGmailTransport(srv.URL, srv.Client())}
-	ref, thread, found, err := r.SearchSentByRecipientSubject(context.Background(), "tenant", "billing@acme.test", "S", "Hello\nWorld\n")
+	ref, thread, found, diag, err := r.SearchSentByRecipientSubject(context.Background(), "tenant", "billing@acme.test", "S", "Hello\nWorld\n")
 	if err != nil || !found || ref != "m2" || thread != "t2" {
 		t.Fatalf("ref=%q thread=%q found=%v err=%v, want m2/t2 unique body match across pages", ref, thread, found, err)
+	}
+	// Recipient-only query (subject stays out of Gmail query parsing);
+	// exact subject/body verification happens on fetched messages.
+	if len(queries) == 0 || queries[0] != "in:sent to:billing@acme.test" {
+		t.Fatalf("queries = %v, want recipient-only sent query", queries)
+	}
+	if !strings.Contains(diag, "candidates=3") || !strings.Contains(diag, "verified=1") {
+		t.Fatalf("diag = %q, want candidate/verified counts", diag)
 	}
 }
 
@@ -96,14 +105,18 @@ func TestSearchSentAmbiguousAndNoMatch(t *testing.T) {
 	}
 	srv := fakeSentServer(t, msgs, 1, nil)
 	r := &LegacyGmailReconciler{Transport: NewGmailTransport(srv.URL, srv.Client())}
-	if _, _, found, err := r.SearchSentByRecipientSubject(context.Background(), "tenant", "billing@acme.test", "S", "B"); err == nil || found {
+	if _, _, found, _, err := r.SearchSentByRecipientSubject(context.Background(), "tenant", "billing@acme.test", "S", "B"); err == nil || found {
 		t.Fatalf("ambiguous: found=%v err=%v, want ambiguous error, no found", found, err)
 	}
-	if _, _, found, err := r.SearchSentByRecipientSubject(context.Background(), "tenant", "billing@acme.test", "S", "nope"); err != nil || found {
+	_, _, found, diag, err := r.SearchSentByRecipientSubject(context.Background(), "tenant", "billing@acme.test", "S", "nope")
+	if err != nil || found {
 		t.Fatalf("no-match: found=%v err=%v, want inconclusive not-found", found, err)
 	}
+	if !strings.Contains(diag, "body-mismatch") {
+		t.Fatalf("diag = %q, want body-mismatch reason codes (no bodies logged)", diag)
+	}
 	// Empty recorded body can never be evidence.
-	if _, _, _, err := r.SearchSentByRecipientSubject(context.Background(), "tenant", "billing@acme.test", "S", ""); err == nil {
+	if _, _, _, _, err := r.SearchSentByRecipientSubject(context.Background(), "tenant", "billing@acme.test", "S", ""); err == nil {
 		t.Fatal("empty recorded body accepted as evidence")
 	}
 }

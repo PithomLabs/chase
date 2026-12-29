@@ -179,50 +179,56 @@ func gmailListMessages(ctx context.Context, transport *GmailTransport, headers m
 // exactly one verified match counts as found; zero matches are
 // inconclusive and multiple verified matches are ambiguous —
 // callers must leave the outcome UNKNOWN in both cases.
-func (r *LegacyGmailReconciler) SearchSentByRecipientSubject(ctx context.Context, tenantID, recipient, subject, body string) (providerRef, threadID string, found bool, err error) {
+func (r *LegacyGmailReconciler) SearchSentByRecipientSubject(ctx context.Context, tenantID, recipient, subject, body string) (providerRef, threadID string, found bool, diag string, err error) {
 	if r == nil || r.Transport == nil {
-		return "", "", false, fmt.Errorf("legacy gmail reconciler: transport unavailable")
+		return "", "", false, "", fmt.Errorf("legacy gmail reconciler: transport unavailable")
 	}
 	recipient = strings.TrimSpace(recipient)
 	subject = strings.TrimSpace(subject)
 	if recipient == "" || subject == "" || strings.TrimSpace(body) == "" {
-		return "", "", false, fmt.Errorf("legacy gmail reconciler: recipient, subject, and recorded body are all required for sent-search evidence")
+		return "", "", false, "", fmt.Errorf("legacy gmail reconciler: recipient, subject, and recorded body are all required for sent-search evidence")
 	}
-	headers, err := gmailAuthHeaders(ctx, r.AccessToken, tenantID)
-	if err != nil {
-		return "", "", false, err
+	headers, herr := gmailAuthHeaders(ctx, r.AccessToken, tenantID)
+	if herr != nil {
+		return "", "", false, "", herr
 	}
-	querySubject := strings.ReplaceAll(subject, `"`, "")
-	query := fmt.Sprintf("in:sent to:%s subject:%s", recipient, querySubject)
-	candidates, err := gmailListMessages(ctx, r.Transport, headers, query)
+	// Recipient-only query: embedding the full subject breaks
+	// Gmail query parsing (e.g. "Re:" colons). The query only
+	// needs a candidate superset — exact subject/body
+	// verification on fetched messages does the evidence work.
+	candidates, err := gmailListMessages(ctx, r.Transport, headers, "in:sent to:"+recipient)
 	if err != nil {
-		return "", "", false, err
+		return "", "", false, "", err
 	}
 	wantBody := normalizeMailBody(body)
 	var verified []gmailMessageRef
+	var reasons []string
 	for _, c := range candidates {
 		msg, ferr := gmailFetchMessage(ctx, r.Transport, headers, c.ID)
 		if ferr != nil {
-			return "", "", false, ferr
+			return "", "", false, "", ferr
 		}
-		if !strings.EqualFold(mailboxAddress(msg.To), recipient) {
-			continue
+		switch {
+		case !strings.EqualFold(mailboxAddress(msg.To), recipient):
+			reasons = append(reasons, c.ID+":recipient-mismatch")
+		case strings.TrimSpace(msg.Subject) != subject:
+			reasons = append(reasons, c.ID+":subject-mismatch")
+		case normalizeMailBody(msg.Body) != wantBody:
+			reasons = append(reasons, c.ID+":body-mismatch")
+		default:
+			verified = append(verified, gmailMessageRef{ID: msg.ID, ThreadID: msg.ThreadID})
 		}
-		if strings.TrimSpace(msg.Subject) != subject {
-			continue
-		}
-		if normalizeMailBody(msg.Body) != wantBody {
-			continue
-		}
-		verified = append(verified, gmailMessageRef{ID: msg.ID, ThreadID: msg.ThreadID})
 	}
+	// diag carries counts and reason codes only — never bodies,
+	// subjects, or other message content.
+	diag = fmt.Sprintf("candidates=%d verified=%d rejected=%s", len(candidates), len(verified), strings.Join(reasons, ","))
 	if len(verified) == 1 && verified[0].ID != "" && verified[0].ThreadID != "" {
-		return verified[0].ID, verified[0].ThreadID, true, nil
+		return verified[0].ID, verified[0].ThreadID, true, diag, nil
 	}
 	if len(verified) > 1 {
-		return "", "", false, fmt.Errorf("legacy gmail reconciler: ambiguous sent-search evidence (%d body-verified matches)", len(verified))
+		return "", "", false, diag, fmt.Errorf("legacy gmail reconciler: ambiguous sent-search evidence (%d body-verified matches)", len(verified))
 	}
-	return "", "", false, nil
+	return "", "", false, diag, nil
 }
 
 func normalizeMailBody(s string) string {

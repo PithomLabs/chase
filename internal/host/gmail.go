@@ -773,11 +773,15 @@ func (h *Host) sweepLegacyUnknown(ctx context.Context, tenantID, actionID string
 		// search. Fall back to sent-mail evidence: recipient +
 		// subject + exact recorded-body verification (unique
 		// match only; see LegacyGmailReconciler).
-		providerRef, threadID, found, err = reconciler.SearchSentByRecipientSubject(ctx, tenantID, ac.clientEmail, ac.subject, ac.body)
+		var diag string
+		providerRef, threadID, found, diag, err = reconciler.SearchSentByRecipientSubject(ctx, tenantID, ac.clientEmail, ac.subject, ac.body)
 		if err != nil {
 			return 0, err
 		}
 		via = "sent search"
+		if !found {
+			slog.Info("sweep legacy sent-search inconclusive", "action_id", actionID, "diagnostics", diag)
+		}
 	}
 	if !found {
 		// Inconclusive (including eventual-consistency absence):

@@ -1,25 +1,9 @@
 APPROVED — IMPLEMENTATION AUTHORIZED
 
-**No structural blockers.** The plan addresses the actual cause of the stuck `UNKNOWN`: Gmail rewrote the RFC Message-ID, making the existing lookup permanently miss the sent copy.
+No structural blockers. The proposed change is appropriately narrow and preserves the approved reconciliation design.
 
-The fallback is appropriately conservative:
+Widen the Sent search to `in:sent to:<recipient>`, while retaining strict verification of the fetched message's recipient, exact subject, and normalized body. Only one unique verified match may finalize the action as APPLIED. Ambiguity, no match, or search failure must leave it UNKNOWN.
 
-- Keep Message-ID reconciliation first, with the corrected bracketed query.
-- Use Sent-mail search only as a fallback.
-- Require exact recipient, subject, and normalized plain-text body verification.
-- Finalize only one unique verified match through the existing `RecordEmailResult` receipt transaction.
-- Leave zero matches, ambiguous matches, or search errors as `UNKNOWN`. Never resend or write directly to the database.
+Add diagnostic rejection logging without logging message bodies or other sensitive content.
 
-rc_reconcile2_plan.md
-
-**One implementation requirement:** paginate the Sent-mail search to completion before declaring a match unique. A partial result set must never be treated as proof of uniqueness.
-
-The proposed tests and release sequence are appropriate.&#x20;
-
-rc_reconcile2_plan.md
-
-
-
-Proceed with implementation, focused verification, commit and push. Return the new digest and complete `live-plan.json` for architect signature review.
-
-The live deployment remains on `131c588` until the new digest is separately approved and signed.
+Proceed with the expedited fix. Keep the existing duplicate-send guard intact.
