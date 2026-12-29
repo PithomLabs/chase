@@ -1,1 +1,2 @@
-Re: Invoice INV-001 â€” governing payment terms, rate, and delivery acceptance
+Preparing response for approval
+Generated response could not be prepared — owner review required. [inference_token_limit]

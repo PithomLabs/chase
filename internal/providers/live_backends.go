@@ -835,19 +835,12 @@ func (i *LiveInferenceOps) Infer(ctx context.Context, req InferenceRequest) (Inf
 	if strings.HasSuffix(i.BaseURL, "/v1") {
 		endpoint = i.BaseURL + "/chat/completions"
 	}
-	httpReq, err := newLiveRequest(ctx, http.MethodPost, endpoint, i.APIKey, bytes.NewReader(body), "application/json")
-	if err != nil {
-		return InferenceResponse{}, err
-	}
-	resp, err := inferenceClient().Do(httpReq)
-	if err != nil {
-		return InferenceResponse{}, err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return InferenceResponse{}, &ProviderHTTPError{Op: "inference.chat", Status: resp.StatusCode, Body: truncateBody(raw)}
-	}
+	// A finish_reason=length result is usually a degenerate
+	// generation loop burning the output cap on a prompt that
+	// normally completes well under it (observed live: identical
+	// drafting inputs succeeded once, exhausted the cap on the
+	// next cycle). Retry exactly once before surfacing the typed
+	// token-limit failure; HTTP/malformed failures never retry.
 	var doc struct {
 		Choices []struct {
 			Message struct {
@@ -856,13 +849,33 @@ func (i *LiveInferenceOps) Infer(ctx context.Context, req InferenceRequest) (Inf
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
-	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Choices) == 0 {
-		return InferenceResponse{}, fmt.Errorf("inference: malformed response")
-	}
-	// Token-budget exhaustion (including empty or partial content) is a
-	// distinct typed failure, checked before any content decoding.
-	if doc.Choices[0].FinishReason == "length" {
-		return InferenceResponse{}, fmt.Errorf("inference: token budget exhausted: %w", ErrInferenceTokenLimit)
+	for attempt := 0; ; attempt++ {
+		httpReq, err := newLiveRequest(ctx, http.MethodPost, endpoint, i.APIKey, bytes.NewReader(body), "application/json")
+		if err != nil {
+			return InferenceResponse{}, err
+		}
+		resp, err := inferenceClient().Do(httpReq)
+		if err != nil {
+			return InferenceResponse{}, err
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		_ = resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return InferenceResponse{}, &ProviderHTTPError{Op: "inference.chat", Status: resp.StatusCode, Body: truncateBody(raw)}
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Choices) == 0 {
+			return InferenceResponse{}, fmt.Errorf("inference: malformed response")
+		}
+		// Token-budget exhaustion (including empty or partial content) is a
+		// distinct typed failure, checked before any content decoding.
+		if doc.Choices[0].FinishReason == "length" {
+			if attempt == 0 {
+				doc.Choices = nil
+				continue
+			}
+			return InferenceResponse{}, fmt.Errorf("inference: token budget exhausted: %w", ErrInferenceTokenLimit)
+		}
+		break
 	}
 	content := strings.TrimSpace(doc.Choices[0].Message.Content)
 	if len(content) > MaxInferenceResponseBytes {
