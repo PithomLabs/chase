@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"strings"
 	"time"
 
+	kernelretry "github.com/PithomLabs/miniapp-studio/kernel/retry"
 	sdk "github.com/PithomLabs/miniapp-studio/sdk"
 )
 
@@ -18,10 +20,14 @@ type TokenResolver func(ctx context.Context, tenant, operation string) (string, 
 type ProviderClient struct {
 	conn     sdk.Connection
 	tokenFor TokenResolver
+	// retryClock/retrySleep drive kernel/retry in doReadOnly; tests in
+	// this package inject fakes for deterministic delays.
+	retryClock kernelretry.Clock
+	retrySleep kernelretry.Sleeper
 }
 
 func NewProviderClient(conn sdk.Connection, tokenFor TokenResolver) *ProviderClient {
-	return &ProviderClient{conn: conn, tokenFor: tokenFor}
+	return &ProviderClient{conn: conn, tokenFor: tokenFor, retryClock: time.Now, retrySleep: kernelretry.Sleep}
 }
 
 func (c *ProviderClient) doJSON(ctx context.Context, tenant, operation, path string, in, out any) error {
@@ -52,13 +58,15 @@ func (c *ProviderClient) doJSON(ctx context.Context, tenant, operation, path str
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var env struct {
-			Error string `json:"error"`
-			Code  string `json:"code"`
+			Error        string `json:"error"`
+			Code         string `json:"code"`
+			RetryAfterMs int64  `json:"retry_after_ms,omitempty"`
 		}
 		if json.Unmarshal(resp.Body, &env) == nil && env.Code != "" {
 			return &ProviderCallError{
 				Op: path, Code: env.Code, Status: resp.StatusCode,
-				Retryable: retryableProviderCode(env.Code, resp.StatusCode),
+				Retryable:  retryableProviderCode(env.Code, resp.StatusCode),
+				RetryAfter: clampRetryAfter(time.Duration(env.RetryAfterMs) * time.Millisecond),
 			}
 		}
 		body := strings.TrimSpace(string(resp.Body))
@@ -113,34 +121,105 @@ func isRetryableProviderErr(err error) bool {
 	return errors.As(err, &ne)
 }
 
-// doReadOnly executes a read-only provider call with at most one retry on
-// transient failures, bounded by the caller's overall deadline. Non-read
+// readOnlyRetryPolicy bounds read-only retries: 4 attempts with
+// deterministic exponential backoff (250ms, 500ms, 1s) capped at 5s per
+// wait. The caller's context deadline remains the outer bound; a
+// provider Retry-After above the cap stops this loop (the caller
+// escalates, e.g. evidence lease reclaim) instead of being clamped.
+var readOnlyRetryPolicy = kernelretry.Policy{
+	MaxAttempts:    4,
+	InitialBackoff: 250 * time.Millisecond,
+	Multiplier:     2,
+	MaxBackoff:     5 * time.Second,
+}
+
+// providerErrCode renders a safe enum for attempt diagnostics: typed
+// codes pass through, HTTP statuses map to upstream classes, and no
+// provider text ever appears.
+func providerErrCode(err error) string {
+	var ce *ProviderCallError
+	if errors.As(err, &ce) {
+		return ce.Code
+	}
+	var he *ProviderHTTPError
+	if errors.As(err, &he) {
+		switch {
+		case he.Status == 429:
+			return "upstream_http_429"
+		case he.Status >= 500:
+			return "upstream_http_5xx"
+		default:
+			return "upstream_http_4xx"
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return "transport_error"
+	}
+	return "internal_error"
+}
+
+// doReadOnly executes a read-only provider call under kernel/retry:
+// transient failures retry with a fresh Core token per attempt
+// (doJSON signs per call), durable-validation errors stop immediately,
+// and the caller's overall deadline bounds the loop. Non-read
 // operations (checkout, sends, uploads) must not use this helper.
 func (c *ProviderClient) doReadOnly(ctx context.Context, tenant, operation, path string, in, out any) error {
+	now := c.retryClock
+	if now == nil {
+		now = time.Now
+	}
+	sleep := c.retrySleep
+	if sleep == nil {
+		sleep = kernelretry.Sleep
+	}
 	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		if attempt > 0 {
-			if lastErr == nil || ctx.Err() != nil || !readOnlyBudgetLeft(ctx) {
-				break
+	_, rerr := kernelretry.Runner(ctx, readOnlyRetryPolicy, now, sleep, func(attempt int) (kernelretry.Class, time.Duration, error) {
+		if attempt > 1 {
+			if lastErr != nil && !readOnlyBudgetLeft(ctx) {
+				return kernelretry.Terminal, 0, lastErr
 			}
-			select {
-			case <-ctx.Done():
-				return lastErr
-			case <-time.After(250 * time.Millisecond):
+			if ctx.Err() != nil {
+				if lastErr != nil {
+					return kernelretry.Terminal, 0, lastErr
+				}
+				return kernelretry.Terminal, 0, ctx.Err()
 			}
 		}
 		actx, cancel := readOnlyAttemptContext(ctx)
+		start := now()
 		err := c.doJSON(actx, tenant, operation, path, in, out)
+		elapsed := now().Sub(start)
 		cancel()
 		if err == nil {
-			return nil
+			return kernelretry.Terminal, 0, nil
 		}
 		lastErr = err
-		if ctx.Err() != nil || !isRetryableProviderErr(err) {
-			break
+		slog.Warn("provider read-only attempt failed", "operation", operation, "attempt", attempt,
+			"code", providerErrCode(err), "elapsed_ms", elapsed.Milliseconds(),
+			"retry_after_ms", retryAfterFromErr(err).Milliseconds())
+		if ctx.Err() != nil || !isRetryableProviderErr(err) || attempt >= readOnlyRetryPolicy.MaxAttempts {
+			return kernelretry.Terminal, 0, err
 		}
+		return kernelretry.Retryable, retryAfterFromErr(err), err
+	})
+	if rerr == nil {
+		return nil
 	}
-	return lastErr
+	// Cap-exceeded and wait-abort outcomes preserve the last provider
+	// error: its typed code (and Retry-After) drives upstream
+	// classification, e.g. evidence-transient lease extension.
+	var capErr *kernelretry.ErrRetryAfterExceedsCap
+	if lastErr != nil && (errors.As(rerr, &capErr) || errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded)) {
+		return lastErr
+	}
+	if lastErr != nil && strings.Contains(rerr.Error(), "attempts exhausted") {
+		return lastErr
+	}
+	return rerr
 }
 
 func (c *ProviderClient) BoxVerify(ctx context.Context, req BoxVerifyRequest) (BoxVerifyResponse, error) {

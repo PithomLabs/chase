@@ -125,7 +125,7 @@ func (b *LiveBoxOps) getJSON(ctx context.Context, endpoint string, out any) erro
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &ProviderHTTPError{Op: "box.metadata", Status: resp.StatusCode, Body: truncateBody(raw)}
+		return &ProviderHTTPError{Op: "box.metadata", Status: resp.StatusCode, Body: truncateBody(raw), RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"))}
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
 		return fmt.Errorf("box: malformed metadata response: %w", err)
@@ -208,7 +208,7 @@ func (b *LiveBoxOps) Verify(ctx context.Context, req BoxVerifyRequest) (BoxVerif
 		return BoxVerifyResponse{}, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return BoxVerifyResponse{}, &ProviderHTTPError{Op: "box.verify", Status: resp.StatusCode, Body: truncateBody(raw)}
+		return BoxVerifyResponse{}, &ProviderHTTPError{Op: "box.verify", Status: resp.StatusCode, Body: truncateBody(raw), RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"))}
 	}
 	pages, err := pdftext.ExtractPages(raw)
 	if err != nil {
@@ -335,7 +335,7 @@ func (p *LivePineconeOps) doJSON(ctx context.Context, endpoint string, body []by
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &ProviderHTTPError{Op: "pinecone.request", Status: resp.StatusCode, Body: truncateBody(raw)}
+		return &ProviderHTTPError{Op: "pinecone.request", Status: resp.StatusCode, Body: truncateBody(raw), RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"))}
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {

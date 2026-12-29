@@ -8,7 +8,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pithomlabs/chase/internal/security"
 )
@@ -49,6 +51,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 type workerErrorEnvelope struct {
 	Error string `json:"error"`
 	Code  string `json:"code"`
+	// RetryAfterMs is the provider's clamped minimum wait in
+	// milliseconds (429/5xx mappings only). Safe integer; no raw
+	// provider header text ever crosses the envelope.
+	RetryAfterMs int64 `json:"retry_after_ms,omitempty"`
 }
 
 var workerCodeMessages = map[string]string{
@@ -71,12 +77,22 @@ var workerCodeMessages = map[string]string{
 }
 
 func writeWorkerError(w http.ResponseWriter, status int, code string) {
+	writeWorkerErrorRetryAfter(w, status, code, 0)
+}
+
+func writeWorkerErrorRetryAfter(w http.ResponseWriter, status int, code string, retryAfter time.Duration) {
 	msg := workerCodeMessages[code]
 	if msg == "" {
 		msg = workerCodeMessages["internal_error"]
 		code = "internal_error"
 	}
-	writeJSON(w, status, workerErrorEnvelope{Error: msg, Code: code})
+	env := workerErrorEnvelope{Error: msg, Code: code}
+	if retryAfter > 0 {
+		clamped := clampRetryAfter(retryAfter)
+		env.RetryAfterMs = clamped.Milliseconds()
+		w.Header().Set("Retry-After", strconv.FormatInt(int64(clamped/time.Second), 10))
+	}
+	writeJSON(w, status, env)
 }
 
 type workerAuthError struct {
@@ -117,9 +133,9 @@ func writeProviderError(w http.ResponseWriter, err error) {
 		case errors.As(err, &httpErr):
 			switch {
 			case httpErr.Status == http.StatusTooManyRequests:
-				writeWorkerError(w, http.StatusBadGateway, "upstream_http_429")
+				writeWorkerErrorRetryAfter(w, http.StatusBadGateway, "upstream_http_429", httpErr.RetryAfter)
 			case httpErr.Status >= 500:
-				writeWorkerError(w, http.StatusBadGateway, "upstream_http_5xx")
+				writeWorkerErrorRetryAfter(w, http.StatusBadGateway, "upstream_http_5xx", httpErr.RetryAfter)
 			default:
 				writeWorkerError(w, http.StatusBadGateway, "upstream_http_4xx")
 			}

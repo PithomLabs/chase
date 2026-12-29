@@ -174,6 +174,10 @@ type ProviderHTTPError struct {
 	Op     string
 	Status int
 	Body   string
+	// RetryAfter is the provider's minimum wait before the next call
+	// (from its Retry-After response header), clamped by the parser.
+	// Zero means the provider gave no hint.
+	RetryAfter time.Duration
 }
 
 func (e *ProviderHTTPError) Error() string {
@@ -190,6 +194,9 @@ type ProviderCallError struct {
 	Code      string
 	Status    int
 	Retryable bool
+	// RetryAfter is the worker-propagated provider minimum wait
+	// (envelope retry_after_ms), clamped. Zero = no hint.
+	RetryAfter time.Duration
 }
 
 func (e *ProviderCallError) Error() string {
