@@ -2,9 +2,14 @@ package host
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"net/url"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/pithomlabs/chase/internal/app"
 	"github.com/pithomlabs/chase/internal/domain"
@@ -283,5 +288,153 @@ WHERE tenant_id=$1 AND id=$2`, DemoTenantID, approval.ID); err != nil {
 	}
 	if status != "pending" || receipts != 0 {
 		t.Fatalf("action=%q receipts=%d, want pending/0 (no finalize on assumed fence)", status, receipts)
+	}
+}
+
+// C2 RLS regression: miniapp_exec_refs is FORCE-RLS tenant-scoped.
+// Under a production-equivalent NOBYPASSRLS role (with the Flow
+// runtime also bound to the role pool), the sweep must resolve the
+// exec ref inside a tenant-armed transaction, fence a RUNNING
+// workflow via CAS, and finalize — while a bare pool query proves
+// the row would be invisible without tenant context.
+func TestSweepExecRefResolutionUnderRLSRole(t *testing.T) {
+	gw := newGoldenWorld(t)
+	sess, approval := gw.driveRole2AToApproval(t)
+	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
+		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
+	}, nil); code != http.StatusOK {
+		t.Fatalf("approve HTTP %d", code)
+	}
+	state := waitDashboardState(t, gw, sess, "completed", "")
+	actionID := state.Action.ID
+	ctx := context.Background()
+	superPool := gw.host.Pool
+
+	// Production-equivalent role: LOGIN, NOSUPERUSER, NOBYPASSRLS.
+	if _, err := superPool.Exec(ctx, `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='chase_sweep_rls_test') THEN CREATE ROLE chase_sweep_rls_test LOGIN PASSWORD 'chase_sweep_rls_test_pw' NOSUPERUSER NOBYPASSRLS; END IF; END $$`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := superPool.Exec(ctx, `GRANT USAGE ON SCHEMA public TO chase_sweep_rls_test;
+GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO chase_sweep_rls_test;
+GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO chase_sweep_rls_test`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = superPool.Exec(context.Background(), `REVOKE ALL ON ALL TABLES IN SCHEMA public FROM chase_sweep_rls_test;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM chase_sweep_rls_test;
+DROP ROLE IF EXISTS chase_sweep_rls_test`)
+	})
+	u, err := url.Parse(gw.host.Cfg.DatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User = url.UserPassword("chase_sweep_rls_test", "chase_sweep_rls_test_pw")
+	rolePool, err := pgxpool.New(ctx, u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rolePool.Close()
+
+	// Manufacture a RUNNING workflow on the role-backed runtime (the
+	// production Step 0 shape: stuck, non-terminal).
+	roleStore, err := tdurable.NewPGStore(rolePool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roleRT, err := tdurable.NewRuntime(tdurable.Config{
+		Store: roleStore, Claims: gw.host.KS.Idempotency(), Audit: gw.host.KS.Sink(),
+		Receipts: gw.host.KS.Receipts(), ClaimTTL: 5 * time.Second,
+		EnqueueResume: func(context.Context, string, string) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	def, err := tdurable.Define("chase.sweep.rls.test", "1", 3, tdurable.Step{
+		Name: "noop",
+		Run:  func(tdurable.StepCtx) (tdurable.StepOut, error) { return tdurable.StepOut{}, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := roleRT.Register(def); err != nil {
+		t.Fatal(err)
+	}
+	const wfID = "wf-rls-test-1"
+	const testExecRef = "v1:rls-sweep-test-ref"
+	if err := roleRT.Create(ctx, DemoTenantID, "chase.sweep.rls.test", wfID, []byte(`{}`)); err != nil {
+		t.Fatalf("create role-runtime workflow: %v", err)
+	}
+	if _, err := superPool.Exec(ctx, `INSERT INTO miniapp_exec_refs (exec_ref, tenant_id, operation, logical_key)
+VALUES ($1,$2,'chase.gmail.send',$3) ON CONFLICT (exec_ref) DO NOTHING`,
+		testExecRef, DemoTenantID, wfID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Negative control: without tenant context the FORCE-RLS row is
+	// invisible to the restricted role (the pre-fix defect).
+	var scratch string
+	err = rolePool.QueryRow(ctx, `SELECT logical_key FROM miniapp_exec_refs
+WHERE exec_ref = $1 AND tenant_id = $2`, testExecRef, DemoTenantID).Scan(&scratch)
+	if !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("negative control: bare role query err=%v scratch=%q, want ErrNoRows (RLS must bite)", err, scratch)
+	}
+
+	// Step 0 shape on the golden action, pointed at the manufactured refs.
+	if _, err := superPool.Exec(ctx, `
+UPDATE chase_external_actions
+SET status='unknown', provider='gmail', effect_id='eff-step0',
+    provider_ref='', thread_id='', rfc822_message_id=''
+WHERE tenant_id=$1 AND id=$2`, DemoTenantID, actionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := superPool.Exec(ctx, `
+UPDATE chase_gmail_send_attempts
+SET outcome='unknown', effect_id='eff-step0', provider_message_id='', thread_id=''
+WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, actionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := superPool.Exec(ctx, `DELETE FROM chase_send_receipts WHERE tenant_id=$1 AND id=$2`,
+		DemoTenantID, "rcpt_"+actionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := superPool.Exec(ctx,
+		`UPDATE chase_approvals SET flow_exec_ref=$3 WHERE tenant_id=$1 AND id=$2`,
+		DemoTenantID, approval.ID, testExecRef); err != nil {
+		t.Fatal(err)
+	}
+	gw.gmailMu.Lock()
+	gw.gmailRead = []providers.GmailMessage{{
+		ID: "gm-step0", ThreadID: "th-step0",
+		From: gw.host.Cfg.OwnerEmail, To: "billing@acme.test",
+		Subject: "Re: Invoice INV-001", ReceivedAt: time.Now().UTC(),
+	}}
+	gw.gmailMu.Unlock()
+	gw.host.legacyReconciler = &providers.LegacyGmailReconciler{
+		Transport: providers.NewGmailTransport(gw.gmail.URL, gw.gmail.Client()),
+	}
+
+	// Rebind pool AND flow runtime/store to the restricted role: the
+	// complete fencing path runs production-equivalent.
+	origPool, origRT, origSt := gw.host.Pool, gw.host.FlowRT, gw.host.FlowSt
+	gw.host.Pool, gw.host.FlowRT, gw.host.FlowSt = rolePool, roleRT, roleStore
+	defer func() { gw.host.Pool, gw.host.FlowRT, gw.host.FlowSt = origPool, origRT, origSt }()
+
+	if _, err := gw.host.SweepStaleGmailAttempts(ctx, time.Now().UTC()); err != nil {
+		t.Fatalf("sweep under NOBYPASSRLS role failed: %v (exec-ref resolution must be tenant-armed)", err)
+	}
+	var status, providerRef string
+	if err := superPool.QueryRow(ctx, `SELECT status, provider_ref FROM chase_external_actions WHERE tenant_id=$1 AND id=$2`,
+		DemoTenantID, actionID).Scan(&status, &providerRef); err != nil {
+		t.Fatal(err)
+	}
+	if status != domain.ActionApplied || providerRef != "gm-step0" {
+		t.Fatalf("action after RLS sweep = %s/%q, want applied/gm-step0", status, providerRef)
+	}
+	wf, err := roleStore.GetWorkflow(ctx, DemoTenantID, wfID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wf.Status != tdurable.StatusCanceled {
+		t.Fatalf("role-runtime workflow status = %v, want canceled (CAS fence under restricted role)", wf.Status)
 	}
 }

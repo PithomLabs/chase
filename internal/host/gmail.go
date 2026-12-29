@@ -460,9 +460,15 @@ func (h *Host) sweepCancelWorkflow(ctx context.Context, tenantID, execRef, actio
 	// Exec refs are opaque engine refs ("v1:<hash>"), resolved via
 	// the Start-written miniapp_exec_refs row to the workflow's
 	// logical key (the durable_workflows id) — never parsed.
+	// miniapp_exec_refs is FORCE-RLS tenant-scoped (Studio 000007),
+	// so resolution must run inside a tenant-armed transaction;
+	// a bare pool query is invisible under the NOBYPASSRLS
+	// production role.
 	var workflowID string
-	err := h.Pool.QueryRow(ctx, `SELECT logical_key FROM miniapp_exec_refs
+	err := store.InTenantReadTx(ctx, h.Pool, tenantID, func(db store.DB) error {
+		return db.QueryRow(ctx, `SELECT logical_key FROM miniapp_exec_refs
 WHERE exec_ref = $1 AND tenant_id = $2`, execRef, tenantID).Scan(&workflowID)
+	})
 	if err != nil {
 		return fmt.Errorf("sweep: resolve workflow for exec ref %s (action %s): %w", execRef, actionID, err)
 	}
