@@ -1,0 +1,6 @@
+{
+  "name": "chase-demo-capture",
+  "private": true,
+  "type": "module",
+  "dependencies": { "playwright-core": "latest" }
+}

@@ -66,6 +66,11 @@ tasks:
       - test -f docs/admission-decision.md
       - grep -q 'not required for the current runtime/local path' docs/admission-decision.md
 
+  demo:capture:
+    desc: Automated Hackmas demo capture (Playwright; pauses for manual Google sign-in; never clicks Approve & Send)
+    cmds:
+      - node scripts/demo-capture/capture.mjs
+
   corpus:verify:
     desc: Verify deterministic synthetic evidence corpus metadata
     cmds:
