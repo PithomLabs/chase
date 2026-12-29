@@ -516,7 +516,8 @@ func TestGoldenPathRole2AAgentApprovalGmailSend(t *testing.T) {
 	mailText := string(decoded)
 	if !strings.Contains(mailText, "To: billing@acme.test") ||
 		!strings.Contains(mailText, "Subject: Re: Invoice INV-001") ||
-		!strings.Contains(mailText, "USD 150.00") {
+		!strings.Contains(mailText, "Amount: 6000.00 USD") ||
+		!strings.Contains(mailText, "specific item(s) you dispute") {
 		t.Fatalf("sent Gmail message did not carry exact approved payload: %s", mailText)
 	}
 	if final.Action.Status != domain.ActionApplied ||
