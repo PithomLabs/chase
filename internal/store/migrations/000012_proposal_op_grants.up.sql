@@ -4,11 +4,14 @@
 -- operation, so grants for chase.agent.proposal.persist and
 -- chase.approval.flow.start must arrive through the already
 -- authorized `migrate` step. Inserts are per-tenant (identity is
--- tenant-local) and idempotent (re-grant un-revokes and bumps
--- version, mirroring fx.GrantStore.Grant). Guarded on the framework
--- grants table existing: on a chase-only fresh database the
--- framework schema is absent and seeding is a no-op (SeedDemo /
--- SeedLive grant through GrantStore instead).
+-- tenant-local) and conflict-preserving: ON CONFLICT DO NOTHING
+-- never modifies a pre-existing row, so a deliberately revoked
+-- grant stays revoked (fail closed) and an active grant keeps its
+-- version/history. Guarded on the framework grants table existing:
+-- production order (host.migrate) runs fx migrations before chase
+-- migrations, so the table is present there; on a chase-only fresh
+-- database it is absent and seeding is a no-op (SeedDemo / SeedLive
+-- grant through GrantStore instead).
 
 DO $$
 DECLARE
@@ -22,12 +25,10 @@ BEGIN
     PERFORM set_config('app.tenant_id', t.id, false);
     INSERT INTO miniapp_effect_grants (tenant, subject, object, operation, version, revoked_at)
     VALUES (t.id, 'chase-agent', 'op:chase.agent.proposal.persist', 'chase.proposal.submit', 1, NULL)
-    ON CONFLICT (tenant, subject, object, operation) DO UPDATE SET
-      revoked_at = NULL, version = miniapp_effect_grants.version + 1;
+    ON CONFLICT (tenant, subject, object, operation) DO NOTHING;
     INSERT INTO miniapp_effect_grants (tenant, subject, object, operation, version, revoked_at)
     VALUES (t.id, 'chase-agent', 'op:chase.approval.flow.start', 'chase.proposal.submit', 1, NULL)
-    ON CONFLICT (tenant, subject, object, operation) DO UPDATE SET
-      revoked_at = NULL, version = miniapp_effect_grants.version + 1;
+    ON CONFLICT (tenant, subject, object, operation) DO NOTHING;
   END LOOP;
   PERFORM set_config('app.tenant_id', '', false);
 END $$;
