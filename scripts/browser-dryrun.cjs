@@ -70,10 +70,10 @@ async function main() {
       }
     }
     if (!completed) throw new Error('workflow did not reach Completed within timeout');
-    await page.getByText('Gmail receipt:').waitFor({ timeout: 10000 });
+    await page.getByText('Email receipt:').waitFor({ timeout: 10000 });
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.getByText('Completed').waitFor({ timeout: 15000 });
-    await page.getByText('Gmail receipt:').waitFor({ timeout: 10000 });
+    await page.getByText('Email receipt:').waitFor({ timeout: 10000 });
     console.log('BROWSER_DRYRUN_FULL: PASS');
   } catch (err) {
     try {

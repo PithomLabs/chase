@@ -554,7 +554,7 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 	// removed. Gmail OAuth remains only for reading correspondence,
 	// legacy reconciliation, and corpus fixture generation.
 	switch h.Cfg.GmailSendMode {
-	case "resend", "local", "disabled":
+	case "", "resend", "local", "disabled": // empty normalizes to disabled
 	default:
 		return fmt.Errorf("CHASE_GMAIL_SEND_MODE %q is not a supported send mode (use resend, local, or disabled)", h.Cfg.GmailSendMode)
 	}
