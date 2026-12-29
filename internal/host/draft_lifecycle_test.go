@@ -147,3 +147,64 @@ func TestDraftIgnoresInvalidInferenceResponse(t *testing.T) {
 		t.Fatalf("composed proposal subject=%q bodylen=%d, want valid INV-001 draft within composer budget", subject, len(body))
 	}
 }
+
+// Architect repeatability gate: 50 seeded draft attempts through
+// the full agent ExecuteRun path, each in a fresh golden world
+// (proposal flow state is per-invoice in one world; subtests give
+// per-iteration cleanup), with rotating inference stub failures
+// injected (the composer must ignore all of them), must produce
+// 50/50 persisted, reviewable, byte-identical drafts.
+func TestDraftComposerRepeatability50(t *testing.T) {
+	modes := []providers.InferenceOps{
+		&stubInferenceOps{err: providers.ErrInferenceTokenLimit},
+		&stubInferenceOps{err: &providers.ProviderHTTPError{Op: "inference.chat", Status: 503, Body: "x"}},
+		&stubInferenceOps{err: &providers.ProviderHTTPError{Op: "inference.chat", Status: 400, Body: "x"}},
+		&stubInferenceOps{resp: providers.InferenceResponse{Subject: "LLM SHOULD NOT LEAK", Body: "model words"}},
+	}
+	var firstSubject, firstBody string
+	var maxLatency time.Duration
+	var totalLatency time.Duration
+	for i := 0; i < 50; i++ {
+		i := i
+		t.Run("iter", func(t *testing.T) {
+			gw := newGoldenWorld(t)
+			ctx := context.Background()
+			corrSeedReceiver(t, gw)
+			swapInferenceOps(t, gw, modes[i%len(modes)])
+			runID := corrRequestRun(t, gw, "req-composer-repeat")
+			ag := corrAgent(t, gw)
+			assign, err := ag.Poll(ctx)
+			if err != nil || assign == nil || assign.Run == nil || assign.Run.ID != runID {
+				t.Fatalf("iter %d: poll = %+v, %v; want run %s", i, assign, err, runID)
+			}
+			start := time.Now()
+			if _, err := ag.ExecuteRun(ctx, assign); err != nil {
+				t.Fatalf("iter %d: ExecuteRun = %v, want success (composer draft must persist)", i, err)
+			}
+			latency := time.Since(start)
+			totalLatency += latency
+			if latency > maxLatency {
+				maxLatency = latency
+			}
+			var subject, body string
+			if err := gw.host.Pool.QueryRow(ctx, `SELECT subject, body FROM chase_proposals WHERE run_id = $1`, runID).Scan(&subject, &body); err != nil {
+				t.Fatalf("iter %d: proposal read: %v", i, err)
+			}
+			if subject == "" || body == "" || len(body) > 6144 {
+				t.Fatalf("iter %d: invalid persisted draft subject=%q bodylen=%d", i, subject, len(body))
+			}
+			if strings.Contains(body, "model words") || strings.Contains(subject, "LLM SHOULD NOT LEAK") {
+				t.Fatalf("iter %d: model-generated wording leaked into draft", i)
+			}
+			if i == 0 {
+				firstSubject, firstBody = subject, body
+			} else if subject != firstSubject || body != firstBody {
+				t.Fatalf("iter %d: draft drifted from deterministic baseline\nsubject: %q vs %q\nbody-first-bytes: %.80q vs %.80q", i, subject, firstSubject, body, firstBody)
+			}
+		})
+	}
+	if t.Failed() {
+		t.Fatalf("repeatability gate failed (see subtests)")
+	}
+	t.Logf("repeatability: 50/50 persisted drafts byte-identical; avg latency %v max latency %v", totalLatency/50, maxLatency)
+}
