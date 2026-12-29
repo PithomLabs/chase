@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -111,5 +112,35 @@ func TestHTTPReplayCheckerRetryPolicy(t *testing.T) {
 	}
 	if calls != 0 {
 		t.Fatalf("mutating identity calls = %d, want 0", calls)
+	}
+}
+
+type fakeTimeoutNetError struct{}
+
+func (fakeTimeoutNetError) Error() string   { return "i/o timeout" }
+func (fakeTimeoutNetError) Timeout() bool   { return true }
+func (fakeTimeoutNetError) Temporary() bool { return true }
+
+func TestClassifyTransportError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"nil", nil, "none"},
+		{"deadline", context.DeadlineExceeded, "timeout"},
+		{"canceled", context.Canceled, "canceled"},
+		{"net timeout", fakeTimeoutNetError{}, "timeout"},
+		{"dns", &net.DNSError{Err: "no such host", Name: "chase-core.fly.dev"}, "dns"},
+		{"refused", errors.New("dial tcp: connect: connection refused"), "refused"},
+		{"reset", errors.New("read: connection reset by peer"), "reset"},
+		{"tls", errors.New("tls: failed to verify certificate"), "tls"},
+		{"eof", io.ErrUnexpectedEOF, "eof"},
+		{"other", errors.New("boom"), "transport"},
+	}
+	for _, tc := range cases {
+		if got := classifyTransportError(tc.err); got != tc.want {
+			t.Fatalf("%s: classify = %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }

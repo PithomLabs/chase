@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -69,6 +71,43 @@ func NewHTTPReplayChecker(coreURL string, client *http.Client) *HTTPReplayChecke
 	return &HTTPReplayChecker{CoreURL: strings.TrimRight(strings.TrimSpace(coreURL), "/"), Client: client}
 }
 
+// classifyTransportError buckets a transport failure for diagnostics
+// without leaking error text (which may embed URLs). Behavior-neutral:
+// classification feeds logs only, never control flow.
+func classifyTransportError(err error) string {
+	if err == nil {
+		return "none"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "dns"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "connection refused"):
+		return "refused"
+	case strings.Contains(msg, "connection reset"):
+		return "reset"
+	case strings.Contains(msg, "tls") || strings.Contains(msg, "certificate"):
+		return "tls"
+	case strings.Contains(msg, "eof"):
+		return "eof"
+	case strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline"):
+		return "timeout"
+	}
+	return "transport"
+}
+
 // Check consumes the token at Core. Transient transport failures
 // and retryable 5xx/429 responses are retried at most twice (three
 // attempts total) inside one overall 15s deadline. For replay-safe
@@ -117,8 +156,13 @@ func (c *HTTPReplayChecker) Check(ctx context.Context, token, audience, operatio
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+token)
+		attemptStart := time.Now()
 		resp, err := c.Client.Do(req)
 		if err != nil {
+			slog.Warn("replay check attempt failed",
+				"operation", operation, "attempt", attempt+1,
+				"outcome_class", classifyTransportError(err), "http_status", 0,
+				"elapsed_ms", time.Since(attemptStart).Milliseconds())
 			lastErr = fmt.Errorf("%w: transport", ErrReplayUnavailable)
 			continue
 		}
@@ -127,8 +171,17 @@ func (c *HTTPReplayChecker) Check(ctx context.Context, token, audience, operatio
 		_ = resp.Body.Close()
 		switch {
 		case status >= 200 && status < 300:
+			if attempt > 0 {
+				slog.Info("replay check succeeded after retries",
+					"operation", operation, "attempts", attempt+1,
+					"elapsed_ms", time.Since(attemptStart).Milliseconds())
+			}
 			return nil
 		case status == http.StatusTooManyRequests || status >= 500:
+			slog.Warn("replay check attempt failed",
+				"operation", operation, "attempt", attempt+1,
+				"outcome_class", "http_retryable", "http_status", status,
+				"elapsed_ms", time.Since(attemptStart).Milliseconds())
 			lastErr = fmt.Errorf("%w: HTTP %d", ErrReplayUnavailable, status)
 			continue
 		default:
