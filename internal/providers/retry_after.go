@@ -47,6 +47,10 @@ func parseRetryAfterHeaderAt(v string, now time.Time) time.Duration {
 	return 0
 }
 
+// RetryAfterFromErr extracts the clamped provider minimum wait from a
+// typed provider error, or zero when the provider gave no hint.
+func RetryAfterFromErr(err error) time.Duration { return retryAfterFromErr(err) }
+
 // retryAfterFromErr extracts the clamped provider minimum wait from a
 // typed provider error, or zero when the provider gave no hint.
 func retryAfterFromErr(err error) time.Duration {

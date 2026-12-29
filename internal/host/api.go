@@ -600,6 +600,18 @@ func (h *Host) handleAgentEvidenceSearch(w http.ResponseWriter, r *http.Request)
 			}
 		}
 		switch {
+		case app.EvidenceRecoverable(err):
+			// Strict transient-only failure: record a recoverable
+			// failed cycle (bounded) and keep the run reclaimable
+			// instead of terminal-blocking. The fourth transient
+			// cycle terminal-blocks below.
+			switch h.recordEvidenceTransientFailure(r.Context(), claims.Tenant, claims.RunID, step, failures, app.EvidenceRetryAfter(err)) {
+			case evidenceTransientRecorded, evidenceTransientPersistFailed:
+				writeErrCode(w, http.StatusBadGateway, fmt.Errorf("evidence check temporarily unavailable (%s)", summary), domain.BlockedEvidenceCheckUnavailable)
+				return
+			case evidenceTransientExhausted:
+				h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, step, domain.BlockedEvidenceCheckUnavailable, detailFor(domain.BlockedEvidenceCheckUnavailable))
+			}
 		case errors.Is(err, app.ErrEvidenceCheckUnavailable) || unavailable:
 			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, step, domain.BlockedEvidenceCheckUnavailable, detailFor(domain.BlockedEvidenceCheckUnavailable))
 		case errors.Is(err, app.ErrNoEvidenceCandidate):
@@ -659,6 +671,67 @@ func (h *Host) recordDraftTransientFailure(ctx context.Context, tenant, runID st
 	}); err != nil {
 		slog.Error("record transient draft failure failed", "run_id", runID, "code", class.Code, "error", err)
 	}
+}
+
+const (
+	evidenceTransientRecorded = iota
+	evidenceTransientExhausted
+	evidenceTransientPersistFailed
+)
+
+// recordEvidenceTransientFailure persists one recoverable evidence
+// failure cycle outside the rolled-back search transaction: a typed
+// `failed` event on the evidence step, plus a lease extension honoring
+// the provider's Retry-After so reclaim cannot call the provider
+// early. The run is NOT failed. After app.MaxRecoverableEvidenceCycles
+// recorded cycles the next failure reports exhausted and the caller
+// terminal-blocks. Cycle counting is events-based (advisory under
+// concurrent reclaim races; guarded terminal transitions preserve
+// correctness). Persistence failure leaves DB state untouched and the
+// caller still answers transiently.
+func (h *Host) recordEvidenceTransientFailure(ctx context.Context, tenant, runID, step string, failures []app.EvidenceFailure, retryAfter time.Duration) int {
+	summary := app.SummarizeEvidenceFailures(failures)
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	outcome := evidenceTransientPersistFailed
+	cycles := 0
+	err := store.InTenantTx(dctx, h.Pool, tenant, func(db store.DB) error {
+		events, err := store.ListRunEvents(dctx, db, tenant, runID)
+		if err != nil {
+			return err
+		}
+		for _, e := range events {
+			if e.Status == "failed" && (e.Step == domain.StepEvidenceSearching || e.Step == domain.StepEvidenceVerifying) {
+				cycles++
+			}
+		}
+		if cycles >= app.MaxRecoverableEvidenceCycles {
+			outcome = evidenceTransientExhausted
+			return nil
+		}
+		detail := fmt.Sprintf("evidence check temporarily unavailable (%s); will retry", summary)
+		if err := store.AddRunEvent(dctx, db, tenant, runID, step, "failed", detail); err != nil {
+			return err
+		}
+		if retryAfter > 0 {
+			if _, err := store.ExtendRunLeaseAfter(dctx, db, tenant, runID, retryAfter); err != nil {
+				return err
+			}
+		}
+		outcome = evidenceTransientRecorded
+		return nil
+	})
+	if err != nil {
+		slog.Error("record transient evidence failure failed", "run_id", runID, "step", step, "error", err)
+		return evidenceTransientPersistFailed
+	}
+	switch outcome {
+	case evidenceTransientRecorded:
+		slog.Info("evidence transient failure recorded; run remains recoverable", "run_id", runID, "cycle", cycles+1, "retry_after_ms", retryAfter.Milliseconds(), "codes", summary)
+	case evidenceTransientExhausted:
+		slog.Info("evidence transient cycles exhausted; terminal block follows", "run_id", runID, "cycles", cycles, "codes", summary)
+	}
+	return outcome
 }
 
 // handleAgentRunFail records an agent-reported permanent failure as a

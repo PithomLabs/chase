@@ -348,6 +348,23 @@ WHERE tenant_id = $1 AND id = $2 AND status IN ('claimed','running')`, tenantID,
 	return n == 1, nil
 }
 
+// ExtendRunLeaseAfter pushes an active run's lease to at least
+// now()+retryAfter (SQL-side clock), honoring a provider's minimum
+// wait across reclaim cycles. It never shortens the lease and only
+// touches active (claimed/running) runs of the tenant. retryAfter
+// must already be clamped by the caller.
+func ExtendRunLeaseAfter(ctx context.Context, e Execer, tenantID, runID string, retryAfter time.Duration) (bool, error) {
+	n, err := e.Exec(ctx, `
+UPDATE chase_agent_runs SET
+  lease_until = GREATEST(COALESCE(lease_until, now() + make_interval(secs => $3)), now() + make_interval(secs => $3)),
+  updated_at = now()
+WHERE tenant_id = $1 AND id = $2 AND status IN ('claimed','running')`, tenantID, runID, retryAfter.Seconds())
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
 func FailRun(ctx context.Context, e Execer, tenantID, runID, code string) (int64, error) {
 	return e.Exec(ctx, `
 UPDATE chase_agent_runs SET status = 'failed', error_code = $1, updated_at = now()

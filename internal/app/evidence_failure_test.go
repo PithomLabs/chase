@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pithomlabs/chase/internal/providers"
 )
@@ -51,6 +52,42 @@ func TestEvidenceFailureErrorIsMapping(t *testing.T) {
 	}
 	if errors.Is(deterministic, ErrEvidenceCheckUnavailable) {
 		t.Fatal("deterministic error must not match ErrEvidenceCheckUnavailable")
+	}
+}
+
+// Recoverable marks only the strict transient-only search outcome:
+// it still matches ErrEvidenceCheckUnavailable, carries the maximum
+// clamped Retry-After, and plain unavailable errors stay
+// non-recoverable.
+func TestEvidenceFailureRecoverableSemantics(t *testing.T) {
+	rec := newRecoverableEvidenceFailureError([]EvidenceFailure{
+		{Stage: "box_fetch", Code: "upstream_http_429", Candidate: 1, Transient: true, RetryAfter: 30 * time.Second},
+		{Stage: "box_fetch", Code: "upstream_http_5xx", Candidate: 2, Transient: true, RetryAfter: 2 * time.Second},
+	})
+	if !errors.Is(rec, ErrEvidenceCheckUnavailable) {
+		t.Fatal("recoverable error must match ErrEvidenceCheckUnavailable")
+	}
+	if !EvidenceRecoverable(rec) {
+		t.Fatal("recoverable error not reported recoverable")
+	}
+	if got := EvidenceRetryAfter(rec); got != 30*time.Second {
+		t.Fatalf("EvidenceRetryAfter = %v, want max 30s", got)
+	}
+	plain := newEvidenceFailureError(true, []EvidenceFailure{{Stage: "box_fetch", Code: "timeout", Candidate: 1, Transient: true}})
+	if EvidenceRecoverable(plain) {
+		t.Fatal("plain unavailable error must not be recoverable")
+	}
+	if EvidenceRecoverable(fmt.Errorf("other")) {
+		t.Fatal("foreign error must not be recoverable")
+	}
+	if got := EvidenceRetryAfter(fmt.Errorf("other")); got != 0 {
+		t.Fatalf("foreign error RetryAfter = %v, want 0", got)
+	}
+	over := newRecoverableEvidenceFailureError([]EvidenceFailure{
+		{Stage: "box_fetch", Code: "upstream_http_429", Candidate: 1, Transient: true, RetryAfter: time.Hour},
+	})
+	if got := EvidenceRetryAfter(over); got != 5*time.Minute {
+		t.Fatalf("EvidenceRetryAfter over-clamp = %v, want 5m", got)
 	}
 }
 

@@ -335,6 +335,9 @@ type EvidenceFailure struct {
 	Code      string
 	Candidate int
 	Transient bool
+	// RetryAfter is the provider's clamped minimum wait carried from
+	// the typed provider error. Zero means no hint.
+	RetryAfter time.Duration
 }
 
 // evidenceFailureError carries safe per-candidate failures while matching
@@ -343,10 +346,56 @@ type EvidenceFailure struct {
 type evidenceFailureError struct {
 	unavailable bool
 	failures    []EvidenceFailure
+	// recoverable marks the strict transient-only search outcome:
+	// every failure is transient, so the run may resume on a later
+	// claim cycle instead of terminal-blocking. It is never set for
+	// mixed/permanent outcomes or the draft-time re-verification path.
+	recoverable bool
 }
 
 func newEvidenceFailureError(unavailable bool, failures []EvidenceFailure) error {
 	return &evidenceFailureError{unavailable: unavailable, failures: failures}
+}
+
+func newRecoverableEvidenceFailureError(failures []EvidenceFailure) error {
+	return &evidenceFailureError{unavailable: true, recoverable: true, failures: failures}
+}
+
+// MaxRecoverableEvidenceCycles bounds reclaim-based evidence recovery:
+// the first three transient-only failures are recorded recoverably;
+// the fourth terminal-blocks evidence_check_unavailable.
+const MaxRecoverableEvidenceCycles = 3
+
+// EvidenceRecoverable reports whether err is a strict transient-only
+// evidence-search failure the run may recover from on reclaim.
+func EvidenceRecoverable(err error) bool {
+	var efe *evidenceFailureError
+	if errors.As(err, &efe) {
+		return efe.recoverable
+	}
+	return false
+}
+
+// EvidenceRetryAfter returns the maximum clamped provider minimum wait
+// across the typed evidence failures (0 = no hint).
+func EvidenceRetryAfter(err error) time.Duration {
+	var efe *evidenceFailureError
+	if !errors.As(err, &efe) {
+		return 0
+	}
+	var max time.Duration
+	for _, f := range efe.failures {
+		if f.RetryAfter > max {
+			max = f.RetryAfter
+		}
+	}
+	if max > 5*time.Minute {
+		return 5 * time.Minute
+	}
+	if max < 0 {
+		return 0
+	}
+	return max
 }
 
 func (e *evidenceFailureError) Error() string {
@@ -509,11 +558,18 @@ func (s *Service) SearchEvidence(ctx context.Context, db store.DB, tenantID, run
 		TenantID: tenantID, Query: query, TopK: 4,
 	})
 	if err != nil {
-		code, _ := classifyEvidenceErr(err)
+		code, transient := classifyEvidenceErr(err)
 		_ = store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceSearching, "blocked", "pinecone query failed: "+code)
-		return nil, newEvidenceFailureError(true, []EvidenceFailure{{
-			Stage: "pinecone_query", Code: code, Candidate: 0, Transient: true,
-		}})
+		failure := EvidenceFailure{
+			Stage: "pinecone_query", Code: code, Candidate: 0, Transient: transient,
+			RetryAfter: providers.RetryAfterFromErr(err),
+		}
+		if transient {
+			return nil, newRecoverableEvidenceFailureError([]EvidenceFailure{failure})
+		}
+		// Permanent Pinecone failure (misconfiguration/account): the
+		// evidence check itself is unavailable, terminally.
+		return nil, newEvidenceFailureError(true, []EvidenceFailure{failure})
 	}
 	if len(res.Candidates) == 0 {
 		store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceSearching, "blocked", "no candidates")
@@ -528,8 +584,26 @@ func (s *Service) SearchEvidence(ctx context.Context, db store.DB, tenantID, run
 	docMap := store.DocumentMap(docs)
 	var verified []domain.EvidenceRef
 	var failures []EvidenceFailure
+	// Per-invocation Box fetch dedup: candidates sharing the same
+	// registered (file, version, hash) fetch once. Successes and
+	// failures are both cached so one outage fails that document's
+	// candidates coherently; every candidate still runs its full
+	// local validation against the fetched content.
+	boxCache := map[boxFetchKey]boxFetchResult{}
+	fetch := func(ctx context.Context, tenant, tenantRootID string, doc domain.Document) (providers.BoxVerifyResponse, error) {
+		key := boxFetchKey{fileID: doc.BoxFileID, versionID: doc.BoxVersionID, hash: doc.ContentHash}
+		if r, ok := boxCache[key]; ok {
+			return r.resp, r.err
+		}
+		resp, ferr := s.Providers.BoxVerify(ctx, providers.BoxVerifyRequest{
+			TenantID: tenant, TenantRootID: tenantRootID,
+			BoxFileID: doc.BoxFileID, BoxVersionID: doc.BoxVersionID,
+		})
+		boxCache[key] = boxFetchResult{resp: resp, err: ferr}
+		return resp, ferr
+	}
 	for i, cand := range res.Candidates {
-		ref, failure, verr := s.verifyCandidateForRun(ctx, db, tenantID, runID, tenant.BoxRootID, docMap, cand)
+		ref, failure, verr := s.verifyCandidateForRun(ctx, db, tenantID, runID, tenant.BoxRootID, docMap, cand, fetch)
 		if verr != nil {
 			return nil, verr
 		}
@@ -542,14 +616,21 @@ func (s *Service) SearchEvidence(ctx context.Context, db store.DB, tenantID, run
 	}
 	if len(verified) == 0 {
 		_ = store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceVerifying, "blocked", "no Box-verifiable evidence")
-		unavailable := false
+		// Strict transient-only recovery: recoverable only when EVERY
+		// candidate failure is transient. Any permanent failure
+		// (version/hash/passage/registration) mixed in blocks
+		// terminally as unverifiable, immediately.
+		allTransient := len(failures) > 0
 		for _, f := range failures {
-			if f.Transient {
-				unavailable = true
+			if !f.Transient {
+				allTransient = false
 				break
 			}
 		}
-		return nil, newEvidenceFailureError(unavailable, failures)
+		if allTransient {
+			return nil, newRecoverableEvidenceFailureError(failures)
+		}
+		return nil, newEvidenceFailureError(false, failures)
 	}
 	if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceVerifying, "completed", fmt.Sprintf("%d verified", len(verified))); err != nil {
 		return nil, err
@@ -558,17 +639,40 @@ func (s *Service) SearchEvidence(ctx context.Context, db store.DB, tenantID, run
 }
 
 func (s *Service) verifyCandidate(ctx context.Context, db store.DB, tenantID, tenantRoot string, docs map[string]domain.Document, cand providers.PineconeCandidate) (domain.EvidenceRef, bool, error) {
-	ref, failure, err := s.verifyCandidateForRun(ctx, db, tenantID, "", tenantRoot, docs, cand)
+	ref, failure, err := s.verifyCandidateForRun(ctx, db, tenantID, "", tenantRoot, docs, cand, func(ctx context.Context, tenant, root string, doc domain.Document) (providers.BoxVerifyResponse, error) {
+		return s.Providers.BoxVerify(ctx, providers.BoxVerifyRequest{
+			TenantID: tenant, TenantRootID: root,
+			BoxFileID: doc.BoxFileID, BoxVersionID: doc.BoxVersionID,
+		})
+	})
 	if err != nil {
 		return domain.EvidenceRef{}, false, err
 	}
 	return ref, failure == nil, nil
 }
 
+// boxFetchKey identifies one registered Box document version for the
+// per-search fetch dedup cache; the hash is the registered content
+// hash already validated against the candidate before fetching.
+type boxFetchKey struct {
+	fileID    string
+	versionID string
+	hash      string
+}
+
+type boxFetchResult struct {
+	resp providers.BoxVerifyResponse
+	err  error
+}
+
+type boxFetchFunc func(ctx context.Context, tenantID, tenantRootID string, doc domain.Document) (providers.BoxVerifyResponse, error)
+
 // verifyCandidateForRun returns a nil failure only for a verified
 // candidate. Every rejection carries a safe stage/code classification;
-// the caller assigns the candidate ordinal.
-func (s *Service) verifyCandidateForRun(ctx context.Context, db store.DB, tenantID, runID, tenantRoot string, docs map[string]domain.Document, cand providers.PineconeCandidate) (domain.EvidenceRef, *EvidenceFailure, error) {
+// the caller assigns the candidate ordinal. The Box fetch is injected
+// so SearchEvidence can deduplicate fetches per registered document
+// within one invocation without weakening per-candidate validation.
+func (s *Service) verifyCandidateForRun(ctx context.Context, db store.DB, tenantID, runID, tenantRoot string, docs map[string]domain.Document, cand providers.PineconeCandidate, fetch boxFetchFunc) (domain.EvidenceRef, *EvidenceFailure, error) {
 	fail := func(stage, code string, transient bool) (domain.EvidenceRef, *EvidenceFailure, error) {
 		return domain.EvidenceRef{}, &EvidenceFailure{Stage: stage, Code: code, Transient: transient}, nil
 	}
@@ -588,13 +692,13 @@ func (s *Service) verifyCandidateForRun(ctx context.Context, db store.DB, tenant
 	if cand.Page < 1 || strings.TrimSpace(cand.Text) == "" || strings.TrimSpace(cand.Section) == "" {
 		return fail("passage_validation", "missing_metadata", false)
 	}
-	box, berr := s.Providers.BoxVerify(ctx, providers.BoxVerifyRequest{
-		TenantID: tenantID, TenantRootID: tenantRoot,
-		BoxFileID: doc.BoxFileID, BoxVersionID: doc.BoxVersionID,
-	})
+	box, berr := fetch(ctx, tenantID, tenantRoot, doc)
 	if berr != nil {
 		code, transient := classifyEvidenceErr(berr)
-		return fail("box_fetch", code, transient)
+		return domain.EvidenceRef{}, &EvidenceFailure{
+			Stage: "box_fetch", Code: code, Transient: transient,
+			RetryAfter: providers.RetryAfterFromErr(berr),
+		}, nil
 	}
 	if box.FileID != doc.BoxFileID || box.VersionID != doc.BoxVersionID {
 		return fail("box_validation", "version_mismatch", false)
@@ -696,6 +800,7 @@ func (s *Service) ResolveEvidenceForRun(ctx context.Context, q store.Queryer, te
 				}
 				return nil, newEvidenceFailureError(true, []EvidenceFailure{{
 					Stage: "box_fetch", Code: code, Candidate: idx, Transient: true,
+					RetryAfter: providers.RetryAfterFromErr(berr),
 				}})
 			}
 			return nil, fmt.Errorf("%w: %s", ErrEvidenceUnverifiable, code)
