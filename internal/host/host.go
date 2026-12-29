@@ -441,6 +441,7 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 	emailCap.NotAppliedRecorder = h.recordDeliveryNotApplied
 	emailCap.AppliedAttemptRecorder = h.recordDeliveryProviderApplied
 	emailCap.FirstAttemptAt = h.deliveryFirstAttemptAt
+	emailCap.RecordInitiated = h.recordDeliveryInitiated
 	emailCap.ProviderIDFor = h.deliveryProviderIDFor
 	emailCap.Log = func(msg string, args ...any) { slog.Info(msg, args...) }
 	if err := execb.BindCapability(host, emailCap,

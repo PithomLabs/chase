@@ -29,7 +29,13 @@ type EmailDeliveryCapability struct {
 	AppliedAttemptRecorder func(ctx context.Context, req EmailDeliveryRequest, resp EmailDeliveryResponse, effectID string) error
 	// FirstAttemptAt returns the durable first-attempt time for an
 	// action, used to enforce provider idempotency retention.
+	// Storage errors must be returned as errors (fail closed),
+	// distinct from a genuine no-row "not exists".
 	FirstAttemptAt func(ctx context.Context, tenantID, actionID string) (time.Time, bool, error)
+	// RecordInitiated durably anchors the first-attempt timestamp
+	// BEFORE the first provider dispatch. Required for adapters
+	// with finite idempotency retention.
+	RecordInitiated func(ctx context.Context, req EmailDeliveryRequest, effectID string) error
 	// ProviderIDFor returns the durable provider message ID recorded
 	// for an action (applied-attempt evidence), for reconciliation.
 	ProviderIDFor func(ctx context.Context, tenantID, actionID string) (string, error)
@@ -79,17 +85,34 @@ func (c *EmailDeliveryCapability) Call(ctx any, conn sdk.Connection, req EmailDe
 	if err := validateEmailDeliveryRequest(req); err != nil {
 		return EmailDeliveryResponse{}, err
 	}
-	// Retention boundary: after the provider's idempotency window,
-	// the same key may be treated as a brand-new send. Never call
-	// the provider again; the outcome stays UNKNOWN for reconciliation.
-	if ret := c.Adapter.Guarantees().IdempotencyRetention; ret > 0 && c.FirstAttemptAt != nil && req.ActionID != "" {
-		if first, exists, ferr := c.FirstAttemptAt(cctx, req.TenantID, req.ActionID); ferr == nil && exists && c.now().Sub(first) > ret {
-			detail := "provider idempotency retention expired before retry; not resent"
+	// Retention boundary (fail closed): after the provider's
+	// idempotency window the same key may be treated as a
+	// brand-new send, so dispatch is refused and the outcome stays
+	// UNKNOWN. The first-attempt anchor is written durably BEFORE
+	// the first dispatch; lookup/anchor failures never fall
+	// through to the provider.
+	if ret := c.Adapter.Guarantees().IdempotencyRetention; ret > 0 {
+		refuse := func(diagnostic, detail string) (EmailDeliveryResponse, error) {
 			if recErr := c.recordUnknown(cctx, req, detail, effectID); recErr != nil {
 				return EmailDeliveryResponse{}, fmt.Errorf("%w; outcome persistence failed: %v", ErrEmailOutcomeUnknown, recErr)
 			}
-			c.logf("emaildelivery.retention_expired", "action_id", req.ActionID, "provider", req.Provider)
-			return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: req.Provider, Diagnostic: "idempotency_retention_expired"}, ErrEmailOutcomeUnknown
+			c.logf("emaildelivery.retention_refused", "action_id", req.ActionID, "provider", req.Provider, "diagnostic", diagnostic)
+			return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: req.Provider, Diagnostic: diagnostic, EffectID: effectID}, ErrEmailOutcomeUnknown
+		}
+		if req.ActionID == "" || c.FirstAttemptAt == nil || c.RecordInitiated == nil {
+			return refuse("retention_anchor_unavailable", "finite-retention adapter has no usable first-attempt anchor mechanism; not dispatched")
+		}
+		first, exists, ferr := c.FirstAttemptAt(cctx, req.TenantID, req.ActionID)
+		if ferr != nil {
+			return refuse("retention_lookup_failed", "first-attempt lookup failed; not dispatched: "+ferr.Error())
+		}
+		if exists && c.now().Sub(first) >= ret {
+			return refuse("idempotency_retention_expired", "provider idempotency retention expired before retry; not resent")
+		}
+		if !exists {
+			if err := c.RecordInitiated(cctx, req, effectID); err != nil {
+				return refuse("retention_anchor_failed", "pre-dispatch retention anchor write failed; not dispatched: "+err.Error())
+			}
 		}
 	}
 	resp, aerr := c.Adapter.Send(ctx, conn, req, effectID)

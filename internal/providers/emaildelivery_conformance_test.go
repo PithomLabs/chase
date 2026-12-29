@@ -161,13 +161,17 @@ func TestLocalAdapterConformance(t *testing.T) {
 
 // scriptedAdapter is a capability-test adapter with declared retention.
 type scriptedAdapter struct {
-	g     AdapterGuarantees
-	resp  EmailDeliveryResponse
-	calls atomic.Int32
+	g      AdapterGuarantees
+	resp   EmailDeliveryResponse
+	calls  atomic.Int32
+	events *[]string
 }
 
 func (a *scriptedAdapter) Send(_ any, _ sdk.Connection, _ EmailDeliveryRequest, _ string) (EmailDeliveryResponse, error) {
 	a.calls.Add(1)
+	if a.events != nil {
+		*a.events = append(*a.events, "send")
+	}
 	return a.resp, nil
 }
 func (a *scriptedAdapter) Reconcile(_ any, _ sdk.Connection, _ ReconcileRef) (EmailDeliveryResponse, error) {
@@ -196,6 +200,7 @@ func TestEmailDeliveryCapabilityRetentionEnforced(t *testing.T) {
 		unknownDetails = append(unknownDetails, detail)
 		return nil
 	}
+	capability.RecordInitiated = func(context.Context, EmailDeliveryRequest, string) error { return nil }
 	resp, err := capability.Call(ctx, conn, conformanceRequest(), "eff-old")
 	if !errors.Is(err, ErrEmailOutcomeUnknown) || resp.Outcome != EmailUnknown {
 		t.Fatalf("expired retention: %+v %v, want unknown sentinel", resp, err)
@@ -436,5 +441,111 @@ func TestLiveResendOpsCustomerClassification(t *testing.T) {
 	resp, err = ops.RetrieveCustomerEmail(context.Background(), "re_1")
 	if err != nil || resp.Outcome != EmailApplied || !resp.Reconciled {
 		t.Fatalf("retrieve: %+v %v", resp, err)
+	}
+}
+
+func TestEmailDeliveryCapabilityRetentionFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	conn, err := fxConnForTest("http://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	retAdapter := func() *scriptedAdapter {
+		return &scriptedAdapter{
+			g:    AdapterGuarantees{Provider: "resend", Version: ResendAdapterVersion, IdempotencyRetention: 24 * time.Hour},
+			resp: EmailDeliveryResponse{Outcome: EmailApplied, Provider: "resend", ProviderMessageID: "re_1"},
+		}
+	}
+	newCap := func(a *scriptedAdapter) *EmailDeliveryCapability {
+		c := NewEmailDeliveryCapability(a)
+		c.Clock = func() time.Time { return now }
+		c.UnknownRecorder = func(context.Context, EmailDeliveryRequest, string, string) error { return nil }
+		c.AppliedAttemptRecorder = func(context.Context, EmailDeliveryRequest, EmailDeliveryResponse, string) error { return nil }
+		return c
+	}
+
+	// Lookup failure: fail closed, zero dispatches.
+	a := retAdapter()
+	c := newCap(a)
+	c.FirstAttemptAt = func(context.Context, string, string) (time.Time, bool, error) {
+		return time.Time{}, false, errors.New("db down")
+	}
+	c.RecordInitiated = func(context.Context, EmailDeliveryRequest, string) error { return nil }
+	resp, err := c.Call(ctx, conn, conformanceRequest(), "eff-1")
+	if !errors.Is(err, ErrEmailOutcomeUnknown) || resp.Diagnostic != "retention_lookup_failed" || a.calls.Load() != 0 {
+		t.Fatalf("lookup failure: %+v %v calls=%d", resp, err, a.calls.Load())
+	}
+
+	// Missing anchor mechanism entirely: fail closed.
+	a = retAdapter()
+	c = newCap(a)
+	c.FirstAttemptAt = func(context.Context, string, string) (time.Time, bool, error) {
+		return time.Time{}, false, nil
+	}
+	resp, err = c.Call(ctx, conn, conformanceRequest(), "eff-1")
+	if !errors.Is(err, ErrEmailOutcomeUnknown) || resp.Diagnostic != "retention_anchor_unavailable" || a.calls.Load() != 0 {
+		t.Fatalf("missing mechanism: %+v %v calls=%d", resp, err, a.calls.Load())
+	}
+
+	// Anchor write failure: fail closed, no dispatch.
+	a = retAdapter()
+	c = newCap(a)
+	c.FirstAttemptAt = func(context.Context, string, string) (time.Time, bool, error) {
+		return time.Time{}, false, nil
+	}
+	c.RecordInitiated = func(context.Context, EmailDeliveryRequest, string) error { return errors.New("insert failed") }
+	resp, err = c.Call(ctx, conn, conformanceRequest(), "eff-1")
+	if !errors.Is(err, ErrEmailOutcomeUnknown) || resp.Diagnostic != "retention_anchor_failed" || a.calls.Load() != 0 {
+		t.Fatalf("anchor failure: %+v %v calls=%d", resp, err, a.calls.Load())
+	}
+
+	// Boundary: age == retention exactly refuses dispatch.
+	a = retAdapter()
+	c = newCap(a)
+	c.FirstAttemptAt = func(context.Context, string, string) (time.Time, bool, error) {
+		return now.Add(-24 * time.Hour), true, nil
+	}
+	c.RecordInitiated = func(context.Context, EmailDeliveryRequest, string) error { return nil }
+	resp, err = c.Call(ctx, conn, conformanceRequest(), "eff-1")
+	if !errors.Is(err, ErrEmailOutcomeUnknown) || resp.Diagnostic != "idempotency_retention_expired" || a.calls.Load() != 0 {
+		t.Fatalf("boundary: %+v %v calls=%d", resp, err, a.calls.Load())
+	}
+
+	// Ordering: the anchor is written strictly before dispatch on
+	// the first attempt; a crash-shape retry (anchor exists, no
+	// applied record) inside retention dispatches with the same
+	// request (same idempotency key by construction).
+	a = retAdapter()
+	c = newCap(a)
+	var events []string
+	a.events = &events
+	c.FirstAttemptAt = func(context.Context, string, string) (time.Time, bool, error) {
+		return time.Time{}, false, nil
+	}
+	c.RecordInitiated = func(_ context.Context, _ EmailDeliveryRequest, _ string) error {
+		events = append(events, "initiated")
+		return nil
+	}
+	origSend := a.resp
+	_ = origSend
+	resp, err = c.Call(ctx, conn, conformanceRequest(), "eff-1")
+	if err != nil || resp.Outcome != EmailApplied {
+		t.Fatalf("first dispatch: %+v %v", resp, err)
+	}
+	if len(events) != 2 || events[0] != "initiated" || events[1] != "send" || a.calls.Load() != 1 {
+		t.Fatalf("anchor ordering: events=%v calls=%d", events, a.calls.Load())
+	}
+	// Crash-shape: anchor exists (recorded 1h ago), retry allowed.
+	c.FirstAttemptAt = func(context.Context, string, string) (time.Time, bool, error) {
+		return now.Add(-time.Hour), true, nil
+	}
+	c.RecordInitiated = func(context.Context, EmailDeliveryRequest, string) error {
+		t.Error("anchor must not be rewritten on retry")
+		return nil
+	}
+	resp, err = c.Call(ctx, conn, conformanceRequest(), "eff-1")
+	if err != nil || resp.Outcome != EmailApplied || a.calls.Load() != 2 {
+		t.Fatalf("within-retention retry: %+v %v calls=%d", resp, err, a.calls.Load())
 	}
 }

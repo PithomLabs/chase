@@ -567,7 +567,7 @@ func (h *Host) SweepStaleGmailAttempts(ctx context.Context, olderThan time.Time)
 SELECT x.id FROM chase_external_actions x
 JOIN chase_gmail_send_attempts a ON a.tenant_id = x.tenant_id AND a.action_id = x.id
 WHERE x.tenant_id = $1 AND x.status = 'pending'
-  AND a.outcome IN ('provider_applied','unknown') AND a.updated_at < $2
+  AND a.outcome IN ('provider_applied','unknown','initiated') AND a.updated_at < $2
 ORDER BY a.updated_at LIMIT 100`, tenantID, olderThan.UTC())
 		if err != nil {
 			return err

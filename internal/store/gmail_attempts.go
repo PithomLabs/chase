@@ -41,6 +41,25 @@ ON CONFLICT (tenant_id, action_id) DO UPDATE SET
 	return err
 }
 
+// InsertSendAttemptInitiated durably anchors the first-attempt time
+// BEFORE the first provider dispatch (retention enforcement). The
+// row is created once per action; later outcome upserts update
+// outcome/provider IDs but never created_at, which stays the
+// immutable retention clock start. A crash after this insert (with
+// or without a provider call) is therefore always detectable.
+func InsertSendAttemptInitiated(ctx context.Context, e Execer, tenantID, actionID, effectID string) error {
+	if tenantID == "" || actionID == "" || effectID == "" {
+		return errors.New("store: complete initiated attempt identity required")
+	}
+	_, err := e.Exec(ctx, `
+INSERT INTO chase_gmail_send_attempts
+(tenant_id, action_id, effect_id, outcome, provider_message_id, thread_id, detail, updated_at)
+VALUES ($1,$2,$3,'initiated','','','pre-dispatch retention anchor',now())
+ON CONFLICT (tenant_id, action_id) DO NOTHING`,
+		tenantID, actionID, effectID)
+	return err
+}
+
 func GetGmailSendAttempt(ctx context.Context, q Queryer, tenantID, actionID string) (*GmailSendAttempt, error) {
 	var a GmailSendAttempt
 	err := q.QueryRow(ctx, `
