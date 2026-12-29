@@ -11,7 +11,20 @@ import (
 
 	"github.com/PithomLabs/miniapp-studio/dbenv"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"net/url"
 )
+
+// testDBDSN rewrites the database name in a postgres URL DSN.
+func testDBDSN(t *testing.T, dsn, dbName string) string {
+	t.Helper()
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/" + dbName
+	return u.String()
+}
 
 func TestAppliedMigrationsLifecycle(t *testing.T) {
 	dsn := os.Getenv("TEST_CHASE_DATABASE_URL")
@@ -35,12 +48,7 @@ func TestAppliedMigrationsLifecycle(t *testing.T) {
 	if _, err := maint.Exec(ctx, "CREATE DATABASE "+dbName); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.ConnConfig.Database = dbName
-	freshDSN := cfg.ConnConfig.ConnString()
+	freshDSN := testDBDSN(t, dsn, dbName)
 
 	// Missing table: nothing applied, no error.
 	applied, err := AppliedMigrations(ctx, freshDSN)
@@ -59,12 +67,15 @@ func TestAppliedMigrationsLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(applied) < 9 {
-		t.Fatalf("after Migrate applied = %v, want >= 9 migrations", applied)
+	all, err := migrationNames()
+	if err != nil {
+		t.Fatal(err)
 	}
-	last := applied[len(applied)-1]
-	if !strings.HasPrefix(last, "000009_") {
-		t.Fatalf("last applied = %q, want 000009_*", last)
+	if len(applied) != len(all) {
+		t.Fatalf("after Migrate applied = %d files, want full chain %d (%v)", len(applied), len(all), applied)
+	}
+	if applied[len(applied)-1] != all[len(all)-1] {
+		t.Fatalf("last applied = %q, want chain head %q", applied[len(applied)-1], all[len(all)-1])
 	}
 	for i, name := range applied {
 		wantPrefix := fmt.Sprintf("%06d_", i+1)

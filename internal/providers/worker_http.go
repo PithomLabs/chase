@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -286,24 +287,30 @@ func writeProviderError(w http.ResponseWriter, err error) {
 	writeProviderErrorDiag(w, err, workerDiag{})
 }
 
-func decodeBounded(w http.ResponseWriter, r *http.Request, out any) bool {
+// readWorkerBody reads the bounded request body once so handlers
+// can both fingerprint the invocation and decode it.
+func readWorkerBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST only"})
-		return false
+		return nil, false
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, MaxWorkerBody+1))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "body unreadable"})
-		return false
+		return nil, false
 	}
 	if len(raw) > MaxWorkerBody {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "body too large"})
-		return false
+		return nil, false
 	}
 	if strings.TrimSpace(string(raw)) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "empty json body"})
-		return false
+		return nil, false
 	}
+	return raw, true
+}
+
+func decodeWorkerBody(w http.ResponseWriter, raw []byte, out any) bool {
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(out); err != nil {
@@ -318,7 +325,26 @@ func decodeBounded(w http.ResponseWriter, r *http.Request, out any) bool {
 	return true
 }
 
-func serviceClaims(r *http.Request, verifier *security.CoreTokenVerifier, replay ReplayChecker, audience, operation string) (security.CoreTokenClaims, error) {
+func decodeBounded(w http.ResponseWriter, r *http.Request, out any) bool {
+	raw, ok := readWorkerBody(w, r)
+	if !ok {
+		return false
+	}
+	return decodeWorkerBody(w, raw, out)
+}
+
+// invocationIdentity derives the immutable logical-invocation
+// identity for replay consumption from the audience, operation,
+// and exact request bytes. Identical retries derive identically;
+// any body change is a different invocation.
+func invocationIdentity(audience, operation string, raw []byte) (invocationKey, fingerprint string) {
+	sum := sha256.Sum256(raw)
+	fingerprint = hex.EncodeToString(sum[:])
+	keySum := sha256.Sum256([]byte(audience + "\x00" + operation + "\x00" + fingerprint))
+	return hex.EncodeToString(keySum[:]), fingerprint
+}
+
+func serviceClaims(r *http.Request, verifier *security.CoreTokenVerifier, replay ReplayChecker, audience, operation string, rawBody []byte) (security.CoreTokenClaims, error) {
 	if verifier == nil {
 		return security.CoreTokenClaims{}, &workerAuthError{status: http.StatusServiceUnavailable, code: "internal_error"}
 	}
@@ -333,7 +359,8 @@ func serviceClaims(r *http.Request, verifier *security.CoreTokenVerifier, replay
 	if replay == nil {
 		return security.CoreTokenClaims{}, &workerAuthError{status: http.StatusServiceUnavailable, code: "replay_unavailable"}
 	}
-	if err := replay.Check(r.Context(), tok, audience, operation); err != nil {
+	invocationKey, fingerprint := invocationIdentity(audience, operation, rawBody)
+	if err := replay.Check(r.Context(), tok, audience, operation, invocationKey, fingerprint); err != nil {
 		switch {
 		case errors.Is(err, ErrReplayRejected):
 			return security.CoreTokenClaims{}, &workerAuthError{status: http.StatusUnauthorized, code: "token_replay_rejected"}
@@ -383,12 +410,16 @@ func (s *ProviderServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/box/verify", func(w http.ResponseWriter, r *http.Request) {
 		var req BoxVerifyRequest
-		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "box.verify")
+		raw, ok := readWorkerBody(w, r)
+		if !ok {
+			return
+		}
+		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "box.verify", raw)
 		if err != nil {
 			writeWorkerAuthErrorDiag(w, err, "box.verify", transportOf(s.Box))
 			return
 		}
-		if !decodeBounded(w, r, &req) {
+		if !decodeWorkerBody(w, raw, &req) {
 			return
 		}
 		if rejectTenantMismatch(w, req.TenantID, claims.Tenant) {
@@ -409,12 +440,16 @@ func (s *ProviderServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/box/evidence-index", func(w http.ResponseWriter, r *http.Request) {
 		var req BoxUploadIndexRequest
-		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "box.evidence-index")
+		raw, ok := readWorkerBody(w, r)
+		if !ok {
+			return
+		}
+		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "box.evidence-index", raw)
 		if err != nil {
 			writeWorkerAuthErrorDiag(w, err, "box.evidence-index", transportOf(s.Box))
 			return
 		}
-		if !decodeBounded(w, r, &req) {
+		if !decodeWorkerBody(w, raw, &req) {
 			return
 		}
 		if rejectTenantMismatch(w, req.TenantID, claims.Tenant) {
@@ -435,12 +470,16 @@ func (s *ProviderServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/pinecone/upsert", func(w http.ResponseWriter, r *http.Request) {
 		var req PineconeUpsertRequest
-		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "pinecone.upsert")
+		raw, ok := readWorkerBody(w, r)
+		if !ok {
+			return
+		}
+		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "pinecone.upsert", raw)
 		if err != nil {
 			writeWorkerAuthErrorDiag(w, err, "pinecone.upsert", transportOf(s.Pinecone))
 			return
 		}
-		if !decodeBounded(w, r, &req) {
+		if !decodeWorkerBody(w, raw, &req) {
 			return
 		}
 		if rejectTenantMismatch(w, req.TenantID, claims.Tenant) {
@@ -467,12 +506,16 @@ func (s *ProviderServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/pinecone/query", func(w http.ResponseWriter, r *http.Request) {
 		var req PineconeQueryRequest
-		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "pinecone.query")
+		raw, ok := readWorkerBody(w, r)
+		if !ok {
+			return
+		}
+		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "pinecone.query", raw)
 		if err != nil {
 			writeWorkerAuthErrorDiag(w, err, "pinecone.query", transportOf(s.Pinecone))
 			return
 		}
-		if !decodeBounded(w, r, &req) {
+		if !decodeWorkerBody(w, raw, &req) {
 			return
 		}
 		if rejectTenantMismatch(w, req.TenantID, claims.Tenant) {
@@ -499,12 +542,16 @@ func (s *ProviderServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/stripe/checkout", func(w http.ResponseWriter, r *http.Request) {
 		var req StripeCheckoutRequest
-		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "stripe.checkout")
+		raw, ok := readWorkerBody(w, r)
+		if !ok {
+			return
+		}
+		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "stripe.checkout", raw)
 		if err != nil {
 			writeWorkerAuthErrorDiag(w, err, "stripe.checkout", transportOf(s.Stripe))
 			return
 		}
-		if !decodeBounded(w, r, &req) {
+		if !decodeWorkerBody(w, raw, &req) {
 			return
 		}
 		if rejectTenantMismatch(w, req.TenantID, claims.Tenant) {
@@ -548,12 +595,16 @@ func (s *NotificationServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/resend/approval-needed", func(w http.ResponseWriter, r *http.Request) {
 		var req ResendRequest
-		claims, err := serviceClaims(r, s.Tokens, s.Replay, NotificationAudience, "resend.approval-needed")
+		raw, ok := readWorkerBody(w, r)
+		if !ok {
+			return
+		}
+		claims, err := serviceClaims(r, s.Tokens, s.Replay, NotificationAudience, "resend.approval-needed", raw)
 		if err != nil {
 			writeWorkerAuthError(w, err)
 			return
 		}
-		if !decodeBounded(w, r, &req) {
+		if !decodeWorkerBody(w, raw, &req) {
 			return
 		}
 		if rejectTenantMismatch(w, req.TenantID, claims.Tenant) {
@@ -593,12 +644,16 @@ func (s *NotificationServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/resend/customer-send", func(w http.ResponseWriter, r *http.Request) {
 		var req EmailDeliveryRequest
-		claims, err := serviceClaims(r, s.Tokens, s.Replay, NotificationAudience, "customer.send")
+		raw, ok := readWorkerBody(w, r)
+		if !ok {
+			return
+		}
+		claims, err := serviceClaims(r, s.Tokens, s.Replay, NotificationAudience, "customer.send", raw)
 		if err != nil {
 			writeWorkerAuthError(w, err)
 			return
 		}
-		if !decodeBounded(w, r, &req) {
+		if !decodeWorkerBody(w, raw, &req) {
 			return
 		}
 		if rejectTenantMismatch(w, req.TenantID, claims.Tenant) {
@@ -656,12 +711,16 @@ func (s *NotificationServer) Handler() http.Handler {
 			TenantID          string `json:"tenant_id"`
 			ProviderMessageID string `json:"provider_message_id"`
 		}
-		claims, err := serviceClaims(r, s.Tokens, s.Replay, NotificationAudience, "customer.reconcile")
+		raw, ok := readWorkerBody(w, r)
+		if !ok {
+			return
+		}
+		claims, err := serviceClaims(r, s.Tokens, s.Replay, NotificationAudience, "customer.reconcile", raw)
 		if err != nil {
 			writeWorkerAuthError(w, err)
 			return
 		}
-		if !decodeBounded(w, r, &req) {
+		if !decodeWorkerBody(w, raw, &req) {
 			return
 		}
 		if rejectTenantMismatch(w, req.TenantID, claims.Tenant) {
@@ -718,12 +777,16 @@ func (s *InferenceServer) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/infer", func(w http.ResponseWriter, r *http.Request) {
 		var req InferenceRequest
-		claims, err := serviceClaims(r, s.Tokens, s.Replay, InferenceAudience, "infer")
+		raw, ok := readWorkerBody(w, r)
+		if !ok {
+			return
+		}
+		claims, err := serviceClaims(r, s.Tokens, s.Replay, InferenceAudience, "infer", raw)
 		if err != nil {
 			writeWorkerAuthError(w, err)
 			return
 		}
-		if !decodeBounded(w, r, &req) {
+		if !decodeWorkerBody(w, raw, &req) {
 			return
 		}
 		if rejectTenantMismatch(w, req.TenantID, claims.Tenant) {

@@ -54,7 +54,7 @@ type fakeReplay struct {
 	calls int
 }
 
-func (f *fakeReplay) Check(_ context.Context, _, _, _ string) error {
+func (f *fakeReplay) Check(_ context.Context, _, _, _, _, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++

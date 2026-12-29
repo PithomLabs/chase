@@ -513,9 +513,16 @@ func (h *Host) handleServiceTokenConsume(w http.ResponseWriter, r *http.Request)
 	var in struct {
 		Audience  string `json:"audience"`
 		Operation string `json:"operation"`
+		// InvocationKey + RequestFingerprint bind this consume to
+		// one immutable logical invocation: an exact retry after
+		// a lost response returns the stored receipt instead of a
+		// replay rejection; any mismatch stays rejected.
+		InvocationKey      string `json:"invocation_key"`
+		RequestFingerprint string `json:"request_fingerprint"`
 	}
-	if err := decodeJSON(r, &in); err != nil || in.Audience == "" || in.Operation == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("audience and operation required"))
+	if err := decodeJSON(r, &in); err != nil || in.Audience == "" || in.Operation == "" ||
+		in.InvocationKey == "" || in.RequestFingerprint == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("audience, operation, invocation_key, and request_fingerprint required"))
 		return
 	}
 	raw := bearer(r)
@@ -528,17 +535,23 @@ func (h *Host) handleServiceTokenConsume(w http.ResponseWriter, r *http.Request)
 		writeErr(w, statusForError(err), err)
 		return
 	}
-	fresh, err := store.ConsumeCoreTokenNonce(r.Context(), h.Pool, claims.Tenant, claims.TokenID,
-		claims.Audience, in.Operation, time.Unix(claims.ExpiresAt, 0))
+	receiptID, fresh, err := store.ConsumeServiceTokenInvocation(r.Context(), h.Pool,
+		claims.Tenant, claims.TokenID, claims.RunID,
+		claims.Audience, in.Operation, in.InvocationKey, in.RequestFingerprint,
+		time.Unix(claims.ExpiresAt, 0))
 	if err != nil {
+		if errors.Is(err, store.ErrTokenInvocationMismatch) {
+			writeErr(w, http.StatusUnauthorized, security.ErrCoreTokenReplay)
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	resp := map[string]any{"consumed": true, "receipt_id": receiptID, "audience": in.Audience, "operation": in.Operation}
 	if !fresh {
-		writeErr(w, http.StatusUnauthorized, security.ErrCoreTokenReplay)
-		return
+		resp["replayed"] = true
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"consumed": true, "audience": in.Audience, "operation": in.Operation})
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (h *Host) handleAgentContext(w http.ResponseWriter, r *http.Request) {
