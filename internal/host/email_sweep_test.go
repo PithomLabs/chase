@@ -292,8 +292,10 @@ WHERE tenant_id=$1 AND id=$2`, DemoTenantID, approval.ID); err != nil {
 }
 
 // C2 RLS regression: miniapp_exec_refs is FORCE-RLS tenant-scoped.
-// Under a production-equivalent NOBYPASSRLS role (with the Flow
-// runtime also bound to the role pool), the sweep must resolve the
+// Under a production-equivalent NOBYPASSRLS role (pool AND durable
+// Flow store/runtime bound to the role; the runtime's audit sink
+// remains the golden host's keystore — best-effort audit only, not
+// part of the safety-critical path), the sweep must resolve the
 // exec ref inside a tenant-armed transaction, fence a RUNNING
 // workflow via CAS, and finalize — while a bare pool query proves
 // the row would be invisible without tenant context.
@@ -335,8 +337,11 @@ DROP ROLE IF EXISTS chase_sweep_rls_test`)
 	}
 	defer rolePool.Close()
 
-	// Manufacture a RUNNING workflow on the role-backed runtime (the
-	// production Step 0 shape: stuck, non-terminal).
+	// Manufacture a RUNNING workflow on the role-backed store (the
+	// production Step 0 shape: stuck, non-terminal). Create()
+	// initializes StatusPending; the Pending->Running CAS below
+	// (role-backed store, tenant-armed tx) makes the fixture
+	// genuinely RUNNING before the sweep fences it.
 	roleStore, err := tdurable.NewPGStore(rolePool)
 	if err != nil {
 		t.Fatal(err)
@@ -363,6 +368,24 @@ DROP ROLE IF EXISTS chase_sweep_rls_test`)
 	const testExecRef = "v1:rls-sweep-test-ref"
 	if err := roleRT.Create(ctx, DemoTenantID, "chase.sweep.rls.test", wfID, []byte(`{}`)); err != nil {
 		t.Fatalf("create role-runtime workflow: %v", err)
+	}
+	created, err := roleStore.GetWorkflow(ctx, DemoTenantID, wfID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Status != tdurable.StatusPending {
+		t.Fatalf("created workflow status = %v, want pending before CAS", created.Status)
+	}
+	if err := roleStore.CompareAndSwapStatus(ctx, DemoTenantID, wfID, created.Fence,
+		[]tdurable.Status{tdurable.StatusPending}, tdurable.StatusRunning); err != nil {
+		t.Fatalf("CAS pending->running under restricted role: %v", err)
+	}
+	runningWf, err := roleStore.GetWorkflow(ctx, DemoTenantID, wfID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runningWf.Status != tdurable.StatusRunning {
+		t.Fatalf("workflow status before sweep = %v, want RUNNING (evidence, not comment)", runningWf.Status)
 	}
 	if _, err := superPool.Exec(ctx, `INSERT INTO miniapp_exec_refs (exec_ref, tenant_id, operation, logical_key)
 VALUES ($1,$2,'chase.gmail.send',$3) ON CONFLICT (exec_ref) DO NOTHING`,
@@ -435,6 +458,6 @@ WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, actionID); err != nil {
 		t.Fatal(err)
 	}
 	if wf.Status != tdurable.StatusCanceled {
-		t.Fatalf("role-runtime workflow status = %v, want canceled (CAS fence under restricted role)", wf.Status)
+		t.Fatalf("role-runtime workflow status = %v, want canceled (RUNNING->CANCELED CAS fence under restricted role)", wf.Status)
 	}
 }

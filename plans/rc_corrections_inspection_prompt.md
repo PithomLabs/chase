@@ -66,5 +66,9 @@ role. Regression test `TestSweepExecRefResolutionUnderRLSRole`
 builds a restricted role pool AND a role-backed Flow runtime/store:
 negative control (bare query → ErrNoRows), then sweep resolves the
 ref, CAS-cancels a RUNNING workflow, and finalizes the Step 0
-shape — all under the restricted role. C1/C3/ProviderIDFor
-untouched since their PASS.
+shape — all under the restricted role. The fixture manufactures
+RUNNING honestly (Create → StatusPending, then a role-backed
+Pending→Running CAS asserted before the sweep); the runtime's
+best-effort audit sink remains the golden host's keystore — the
+durable store and cancellation CAS are the role-backed parts.
+C1/C3/ProviderIDFor untouched since their PASS.
