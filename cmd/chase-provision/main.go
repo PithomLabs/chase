@@ -302,6 +302,12 @@ func appName(values map[string]string, key string) (string, error) {
 	return v, nil
 }
 
+// canaryPassed reports whether Core canary output contains the PASS
+// line. The gate fails closed on any other output.
+func canaryPassed(out string) bool {
+	return strings.Contains(out, "CANARY box_verify: PASS")
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "usage: chase-provision <fly-check|plan|provision|secrets|migrate|deploy|seed|verify|rollback> --profile live|local [--dir path] [--manifest path]")
@@ -725,6 +731,26 @@ func main() {
 		if verr != nil {
 			fmt.Printf("CONFIGURATION: BLOCKED (%v)\n", verr)
 			failed = true
+		}
+		// Deployment canary (prompt19): prove the real Core -> Provider
+		// Worker -> Fly Gateway -> Box path with a read-only synthetic
+		// BoxVerify against the registered SOW document. Health
+		// endpoints alone never pass this gate; failure is BLOCKED.
+		if *profile == "live" {
+			out, cerr := flyClient(values).MachineExec(ctx, values["CHASE_CORE_APP"], "/usr/local/bin/chase -canary")
+			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+				if strings.Contains(line, "CANARY") {
+					fmt.Println(line)
+				}
+			}
+			if cerr != nil || !canaryPassed(out) {
+				fmt.Printf("CANARY box_verify: BLOCKED (Core->Provider Worker->Fly Gateway->Box path not proven)\n")
+				failed = true
+			} else {
+				fmt.Printf("CANARY box_verify: LIVE PASS\n")
+			}
+		} else {
+			fmt.Printf("CANARY box_verify: SKIPPED (local profile)\n")
 		}
 		if failed {
 			os.Exit(1)

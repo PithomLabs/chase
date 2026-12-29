@@ -16,11 +16,16 @@ import (
 )
 
 func main() {
-	cfg := host.LoadConfig()
 	seed := flag.Bool("seed-demo", false, "seed the single Acme demo tenant and return")
 	verifyCorpus := flag.Bool("verify-corpus", false, "verify deterministic demo corpus metadata and return")
 	migrateOnly := flag.Bool("migrate-only", false, "apply database migrations using CHASE_MIGRATION_DATABASE_URL and return")
+	canary := flag.Bool("canary", false, "run the read-only synthetic BoxVerify deployment canary and return")
 	flag.Parse()
+	if *canary {
+		// The canary is read-only: never migrate on this path.
+		os.Setenv("CHASE_SKIP_STARTUP_MIGRATIONS", "true")
+	}
+	cfg := host.LoadConfig()
 	if *migrateOnly {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
@@ -49,6 +54,24 @@ func main() {
 		log.Fatalf("chase-core: %v", err)
 	}
 	defer h.Close()
+	if *canary {
+		// Deployment canary (prompt19): build only — Run (listeners,
+		// workers, jobs) is never called on this path.
+		res, err := h.RunCanary(ctx)
+		if err != nil {
+			fmt.Printf("CANARY box_verify: FAIL class=worker_internal code=canary_setup elapsed_ms=%d\n", res.Elapsed.Milliseconds())
+			h.Close()
+			os.Exit(1)
+		}
+		if !res.Passed {
+			fmt.Printf("CANARY box_verify: FAIL class=%s code=%s upstream_status=%d transport=%s request_id=%s elapsed_ms=%d\n",
+				res.FailureClass, res.Code, res.UpstreamStatus, res.Transport, res.RequestID, res.Elapsed.Milliseconds())
+			h.Close()
+			os.Exit(1)
+		}
+		fmt.Printf("CANARY box_verify: PASS elapsed_ms=%d\n", res.Elapsed.Milliseconds())
+		return
+	}
 	if *seed {
 		scenario, err := benchmark.LoadEmbedded(benchmark.ReferenceScenarioID)
 		if err != nil {

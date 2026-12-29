@@ -730,6 +730,30 @@ type boxFetchResult struct {
 
 type boxFetchFunc func(ctx context.Context, tenantID, tenantRootID string, doc domain.Document) (providers.BoxVerifyResponse, error)
 
+// validateFetchedBox applies the shared post-fetch source checks
+// (file/version identity, content hash, verified extraction) and
+// returns the safe failure code, or "" when the fetched Box response
+// satisfies the registered document.
+func validateFetchedBox(doc domain.Document, box providers.BoxVerifyResponse) string {
+	if box.FileID != doc.BoxFileID || box.VersionID != doc.BoxVersionID {
+		return "version_mismatch"
+	}
+	if box.SHA256 != doc.ContentHash {
+		return "hash_mismatch"
+	}
+	if !box.Verified || len(box.PageTexts) == 0 {
+		return "box_validation_failed"
+	}
+	return ""
+}
+
+// ValidateFetchedBoxResponse exposes the shared post-fetch source
+// checks to the deployment canary so it verifies exactly what
+// evidence verification verifies.
+func ValidateFetchedBoxResponse(doc domain.Document, box providers.BoxVerifyResponse) string {
+	return validateFetchedBox(doc, box)
+}
+
 // verifyCandidateForRun returns a nil failure only for a verified
 // candidate. Every rejection carries a safe stage/code classification;
 // the caller assigns the candidate ordinal. The Box fetch is injected
@@ -770,14 +794,8 @@ func (s *Service) verifyCandidateForRun(ctx context.Context, db store.DB, tenant
 			RetryAfter: providers.RetryAfterFromErr(berr),
 		}, nil
 	}
-	if box.FileID != doc.BoxFileID || box.VersionID != doc.BoxVersionID {
-		return fail("box_validation", "version_mismatch", false)
-	}
-	if box.SHA256 != doc.ContentHash {
-		return fail("box_validation", "hash_mismatch", false)
-	}
-	if !box.Verified || len(box.PageTexts) == 0 {
-		return fail("box_validation", "box_validation_failed", false)
+	if code := validateFetchedBox(doc, box); code != "" {
+		return fail("box_validation", code, false)
 	}
 	if err := pdftext.VerifyPassage(box.PageTexts, cand.Page, cand.Section, cand.Text); err != nil {
 		return fail("passage_validation", "passage_mismatch", false)

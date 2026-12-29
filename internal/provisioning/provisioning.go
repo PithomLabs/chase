@@ -335,6 +335,22 @@ func (f *FlyClient) SpriteExec(ctx context.Context, sprite, script, stdin string
 	return stdout, nil
 }
 
+// MachineExec runs one command inside a Fly Machine (app) via
+// `fly ssh console -C` and returns its stdout even when the command
+// exits non-zero, so callers can surface the precise failure line.
+// Used only for read-only diagnostics (the deployment canary).
+func (f *FlyClient) MachineExec(ctx context.Context, app, command string) (string, error) {
+	if app == "" || command == "" {
+		return "", fmt.Errorf("app and command required")
+	}
+	args := []string{"ssh", "console", "-a", app, "-C", command}
+	stdout, _, err := f.Run.Run(ctx, f.Bin, args, "", f.Extra)
+	if err != nil {
+		return stdout, fmt.Errorf("machine command failed for %s", app)
+	}
+	return stdout, nil
+}
+
 // SpriteCurlRaw performs an HTTP request from inside a Sprite with explicit
 // headers/body. No provider credential is included by callers; gateways attach
 // credentials inside the Sprite.

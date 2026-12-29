@@ -205,7 +205,7 @@ tasks:
     cmds:
       - go run ./cmd/chase-provision seed --profile live
   owner:live:verify:
-    desc: Read-only live health/configuration verification
+    desc: Read-only live health/configuration verification incl. synthetic BoxVerify canary gate (live profile)
     cmds:
       - go run ./cmd/chase-provision verify --profile live
   owner:live:status:

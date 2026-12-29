@@ -204,3 +204,18 @@ func TestPlanBoundAuthorizationRejectsDriftAndReplay(t *testing.T) {
 		t.Fatalf("replayed operation accepted: %v", err)
 	}
 }
+
+func TestCanaryPassedGate(t *testing.T) {
+	if !canaryPassed("CANARY box_verify: PASS elapsed_ms=42\n") {
+		t.Fatal("PASS line not accepted")
+	}
+	if canaryPassed("CANARY box_verify: FAIL class=upstream_http code=upstream_http_5xx\n") {
+		t.Fatal("FAIL line accepted")
+	}
+	if canaryPassed("") {
+		t.Fatal("empty output accepted")
+	}
+	if canaryPassed("CANARY box_verify: BLOCKED\n") {
+		t.Fatal("BLOCKED line accepted")
+	}
+}
