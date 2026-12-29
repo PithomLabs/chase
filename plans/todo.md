@@ -1,58 +1,128 @@
-NOT APPROVED — DIGEST REVIEW BLOCKED
+I've now reviewed the actual `rc_digest3_plan.md`. My verdict is **APPROVED FOR IMPLEMENTATION, WITH FOUR FOCUSED REFINEMENTS**.
 
-Restoring the 24-hour expiry was the right correction. I verified commit `c20f6d1b5e62d1216f8a12d1a7da5d98f3421952`: `DefaultPlanTTL` is again `24 * time.Hour`, and plan generation sets expiry to `issued time + 24 hours`. The commit only changes the expiry implementation and its associated test. [Commit](https://github.com/PithomLabs/chase/commit/c20f6d1b5e62d1216f8a12d1a7da5d98f3421952?utm_source=chatgpt.com)
+The plan is appropriately limited to the deployment safeguards. It does not introduce unrelated product or architecture work.&#x20;
 
-However, **the previous F2 blocker remains unresolved**.
+rc_digest3_plan.md
 
-### **1. P0 — Evidence manifest still attests to the wrong execution plan**
 
-The plan and manifest files on `main` have the same Git blob identities as in the previous review. Their contents have not been corrected:
 
-| Check                              | SHA-256                                                            |
-| ---------------------------------- | ------------------------------------------------------------------ |
-| Actual `prompt10_plan.md`          | `3d0e9dec5a18bbedbf00ab72de3dcc454fcdc373dae732e93e3fe21d844d00de` |
-| Manifest's `execution_plan_sha256` | `e3d25852b82f01a2240408e2d13c333860cc98bfc725c67983b5965aadbea897` |
-| Actual evidence manifest           | `edde41ca69bba15bf05d434734b6887d82d65f55a5c9c2393c938f39c3432f85` |
+I also confirm my earlier attestation objection was wrong. The evidence-manifest hash and execution-plan hash match when calculated from the actual decoded Git blob bytes. That dispute is closed.
 
-The first two values must match. They do not.
+## **Four refinements before implementation**
 
-The current `deploymentBindings()` implementation explicitly rejects this condition when both files are present. Consequently, generating the plan from the normal repository root should fail. A digest generated despite this mismatch raises an important question: was it generated without both evidence files present, from a different checkout, or by different code? [Builder](https://github.com/PithomLabs/chase/blob/c20f6d1b5e62d1216f8a12d1a7da5d98f3421952/cmd/chase-provision/main.go?utm_source=chatgpt.com) · [Execution plan](https://github.com/PithomLabs/chase/blob/main/plans/prompt10_plan.md?utm_source=chatgpt.com) · [Evidence manifest](https://github.com/PithomLabs/chase/blob/main/plans/prompt10_evidence_manifest.json?utm_source=chatgpt.com)
+**1. Do not manufacture an attestation correction.**
 
-**Required correction:** update the manifest attestation to the actual execution-plan SHA-256, regenerate the plan from the clean repository root, and produce a new digest. That will supersede `e88fbeb6…`.
+Item 1 proposes rewriting the manifest attestation. But the existing values already match. Keep the mechanical recomputation and final verification; rewrite the manifest only if the actual blob comparison detects a mismatch.
 
-### **2. P0 — Rollback preflight is documented but not enforced**
+The important deliverable is the fresh digest and complete, unmodified `live-plan.json`, with independently reproducible source and evidence bindings. No unnecessary commit just to rewrite an already-correct hash.&#x20;
 
-The execution plan makes rollback preflight mandatory before the first mutation. But the current command paths do not enforce that prerequisite:
+rc_digest3_plan.md
 
-- `migrate` authorizes the operation and calls `host.MigrateOnly`.
-- `secrets` stages service secrets and writes its stage marker.
-- `deploy` requires only the migration-ready and secrets-staged markers.
-- The `rollback` command explicitly returns `BLOCKED`; there is no automatic rollback snapshot available.
 
-I see no preflight marker or durable write-ahead-journal verification required by these mutation paths.
 
-This is not just a documentation gap. An approved operator can run migration without the CLI proving that the required target inventory, verified Neon restore point, and journal are ready.
+**2. Correct the Neon restore-point verification approach.**
 
-**Required correction:** make successful rollback preflight a digest-bound prerequisite for the first mutation. The journal must record the prior state before each mutation, not merely describe the intended rollback procedure. Alternatively, an independently controlled manual process needs durable, auditable evidence and an execution gate that cannot be bypassed.
+One technical adjustment: current Neon documentation describes point-in-time recovery through retained branch history, controlled by `history_retention_seconds`. Restoration uses a branch ID and timestamp or LSN; it is not simply a matter of finding a separately enumerated restore-point object.&#x20;
 
-### **3. P1 — The digest does not yet guarantee the deployed source snapshot**
+[image](https://www.google.com/s2/favicons?domain=https://neon.com\&sz=32)
 
-The builder binds Git `HEAD` and its tree, but does not establish that the working tree is clean. The deployment path builds Sprite binaries and invokes Core deployment from the working directory.
+Neon Docs+1
 
-Therefore, a dirty checkout could produce deployed artifacts that differ from the commit/tree represented in the digest.
 
-**Required correction:** reject dirty working trees and deploy from an isolated, immutable checkout or source archive matching the approved commit and tree. [Deployment implementation](https://github.com/PithomLabs/chase/blob/main/cmd/chase-provision/main.go?utm_source=chatgpt.com)
 
-### **4. Verification status**
+Keep preflight read-only. Have it verify and record:
 
-You report that the touched-package tests pass. I found no associated push workflow run or commit status check through the GitHub repository interface, so I cannot independently verify that test evidence.
+- Exact Neon project and branch identity.
+- Actual configured history-retention window.
+- A pre-migration timestamp within that recoverable window.
+- The restore parameters needed to restore the same branch, including preservation of the pre-restore state.
 
-The 24-hour TTL restoration itself is confirmed in source. The precise expiry recorded in the generated plan still needs to be checked against its `issued_at` value.
+Do not call the restore endpoint during preflight. That endpoint changes database state. Automatic rollback remains out of scope.
 
-### **What I need for the next review**
+**3. Correct the approval and journal ordering.**
 
-Please provide the complete, unmodified `~/.chase/state/live-plan.json` generated for `e88fbeb6078dc46c9460966c5bb607e866a8e293d687d530500ca95733ba6196`. It should contain no secret values; it is needed to verify the exact digest inputs, source/evidence bindings, sender configuration, operations, targets, and expiry.
+This is the most important implementation detail.
 
-**Do not sign&#x20;**`e88fbeb6…`**, and do not run rollback preflight followed by mutations under this digest yet.** The 24-hour expiry correction is accepted; the release digest and execution gates are not.
+The existing `RequireApprovedOperation` does not merely verify approval; it consumes the operation-specific approval marker. Each of `migrate`, `secrets`, and `deploy` has its own one-time consumption. [Approval implementation](https://github.com/PithomLabs/chase/blob/c20f6d1b5e62d1216f8a12d1a7da5d98f3421952/internal/ownerapproval/approval.go?utm_source=chatgpt.com).
 
-Once the manifest attestation, preflight enforcement, and immutable source-build requirement are resolved, I can complete the architect review. Owner signature and deployment authorization remain separate subsequent steps.
+Therefore:
+
+- Preflight must verify the signature and confirm all three operations remain unconsumed, without consuming any.
+- Check the current preflight marker before invoking `RequireApprovedOperation`. Otherwise, a missing marker could consume authorization before the operation is blocked.
+- Validate journal readiness before consuming authorization.
+- Durably write the operation intent before making its external mutation.
+- Write completion evidence after the mutation.
+
+Also, journal separately for the independently mutating targets in `secrets` and `deploy`—not just once before the first target. That lets us identify partial execution accurately. Keep the journal append-only and flush intent records durably.
+
+rc_digest3_plan.md
+
+**4. Make live deployment Git-checkout-only.**
+
+I approve the archive approach. One qualification: the environment-snapshot exception is not sufficiently proven. Environment variables containing a commit and tree hash bind those claims, but do not independently establish that the available source files match them.
+
+For this demo, simplify: require the Git checkout, clean tracked tree, exact bound commit, and `git archive` build context. Reject live deployment from an unverified environment snapshot.
+
+No need to build a generic source-artifact framework.&#x20;
+
+rc_digest3_plan.md
+
+
+
+## **One documentation correction**
+
+There is a discrepancy in the cleanliness note:
+
+- Your message identified `plans/video_demo_plan_review.md` as modified.
+- The uploaded plan says `plans/todo.md` is modified.
+
+Please make the plan reflect the actual remaining tracked modification. My preference remains to preserve an intentional change to the video-demo review document by committing it verbatim after reviewing its diff, not restoring it blindly. `todo.md` should not be listed as modified if it has already been committed.
+
+rc_digest3_plan.md
+
+## **Authorization boundary**
+
+Architect approval — implementation plan
+
+The implementation may proceed after your Owner approval of this plan.
+
+The next release sequence remains:
+
+1. Implement these focused corrections.
+2. Run the relevant provisioning tests, PG18 verification, race checks for touched packages, vet and gitleaks.
+3. Commit and push the implementation.
+4. Verify final HEAD, clean tracked tree and blob hashes.
+5. Generate a fresh 24-hour digest and deliver the complete `live-plan.json`.
+6. Bring that digest back for architect signature review, followed by your separate Owner signature.
+7. Execute preflight → migrate → secrets → deploy → verify.
+8. Confirm Step 0 reconciliation before recording the video.
+
+`e88fbeb6…`**&#x20;remains DO NOT SIGN.**
+
+The objective is now clear: get CHASE deployed, prove the real golden path, and capture a credible demo. We should not add further release gates unless implementation exposes a concrete blocker to that objective.
+
+Agreed. That is the **primary acceptance gate**, and it must happen before automated video capture.
+
+A successful deployment, healthy services, and passing canary are not sufficient. We need to prove that the actual product workflow works when a human uses it.
+
+### **Revised acceptance sequence**
+
+1. **Deploy and verify:** Core, all four Sprites, database migrations, configuration, and Box verification canary.
+2. **Manual product acceptance test — Owner-operated:**
+   - Open CHASE and start a review.
+   - Verify correspondence and supporting Box documents.
+   - Generate the collection draft.
+   - Inspect the exact sender, recipient, subject, and body.
+   - Click **Approve & Send** yourself.
+   - Confirm successful delivery and the resulting Email receipt.
+   - Confirm the sent action is persisted correctly and the UI reaches its expected completed state.
+3. **Acceptance decision:** You confirm that Approve & Send works as intended.
+4. **Automated video demo:** Only after your acceptance, run the Playwright recording workflow against the proven golden path.
+
+The manual test should use a controlled demo recipient, not an unsuspecting real customer. It should exercise the actual delivery path, not merely a local adapter or simulated success.
+
+### **Revised non-negotiable rule**
+
+**No automated video recording before the Owner has personally tested and accepted Approve & Send in the deployed application.**
+
+This is the real product acceptance criterion. The video is evidence of a working product, not a substitute for proving that it works.&#x20;
