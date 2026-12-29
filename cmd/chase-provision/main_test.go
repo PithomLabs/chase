@@ -324,3 +324,29 @@ func TestDeploymentPlanRequiresResendSenderBinding(t *testing.T) {
 		t.Fatal("sender value change did not change digest (not bound)")
 	}
 }
+
+func TestBuildDeploymentPlanRejectsEnvSnapshotOverride(t *testing.T) {
+	t.Setenv("CHASE_SOURCE_COMMIT", "deadbeefcafe")
+	t.Setenv("CHASE_SOURCE_TREE", "treebeef")
+	manifestPath := filepath.Join("..", "..", "config", "chase-config.json")
+	m, err := ownerconfig.LoadManifest(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := map[string]string{
+		"CHASE_CORE_APP":                "chase-core",
+		"CHASE_AGENT_APP":               "chase-agent",
+		"CHASE_PROVIDER_WORKER_APP":     "chase-provider",
+		"CHASE_NOTIFICATION_WORKER_APP": "chase-notification",
+		"CHASE_INFERENCE_WORKER_APP":    "chase-inference",
+		"NEON_PROJECT_ID":               "proj-1",
+		"NEON_BRANCH_NAME":              "main",
+		"CHASE_GMAIL_SEND_MODE":         "resend",
+		"CHASE_DELIVERY_FROM":           "CHASE <onboarding@resend.dev>",
+		"RESEND_FROM":                   "CHASE <onboarding@resend.dev>",
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := buildDeploymentPlan(m, manifestPath, values, now, now.Add(time.Hour)); err == nil || !strings.Contains(err.Error(), "Git checkout") {
+		t.Fatalf("env snapshot override err = %v, want Git-checkout rejection", err)
+	}
+}

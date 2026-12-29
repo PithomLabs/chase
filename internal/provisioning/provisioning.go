@@ -26,7 +26,16 @@ type Runner interface {
 type ExecRunner struct{}
 
 func (ExecRunner) Run(ctx context.Context, name string, args []string, stdin string, env []string) (string, string, error) {
+	return ExecRunner{}.RunInDir(ctx, name, args, stdin, env, "")
+}
+
+// RunInDir runs the command with an explicit working directory
+// (empty = process working directory). Deployments that must build
+// from an immutable source snapshot set the directory to the
+// extracted archive instead of the operator's checkout.
+func (ExecRunner) RunInDir(ctx context.Context, name string, args []string, stdin string, env []string, dir string) (string, string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(stdin)
 	if len(env) > 0 {
 		cmd.Env = append(os.Environ(), env...)
@@ -38,11 +47,30 @@ func (ExecRunner) Run(ctx context.Context, name string, args []string, stdin str
 	return out.String(), errb.String(), err
 }
 
+// DirRunner is implemented by runners that honor a working directory.
+type DirRunner interface {
+	RunInDir(ctx context.Context, name string, args []string, stdin string, env []string, dir string) (string, string, error)
+}
+
 type FlyClient struct {
 	Bin   string
 	Run   Runner
 	Org   string
 	Extra []string // env entries like FLY_API_TOKEN=... never logged
+	// Dir, when set, is the working directory for DeployApp
+	// (immutable archive extraction); other commands ignore it.
+	Dir string
+}
+
+func (f *FlyClient) runInDir(ctx context.Context, name string, args []string, stdin string) (string, string, error) {
+	if f.Dir == "" {
+		return f.Run.Run(ctx, name, args, stdin, f.Extra)
+	}
+	dr, ok := f.Run.(DirRunner)
+	if !ok {
+		return "", "", fmt.Errorf("command runner does not support a working directory")
+	}
+	return dr.RunInDir(ctx, name, args, stdin, f.Extra, f.Dir)
 }
 
 func NewFlyClient(runner Runner, env []string) *FlyClient {
@@ -96,7 +124,7 @@ func (f *FlyClient) DeployApp(ctx context.Context, app, configPath string) error
 	if configPath != "" {
 		args = append(args, "--config", configPath)
 	}
-	_, _, err := f.Run.Run(ctx, f.Bin, args, "", f.Extra)
+	_, _, err := f.runInDir(ctx, f.Bin, args, "")
 	if err != nil {
 		return fmt.Errorf("Fly deploy failed for %s", app)
 	}

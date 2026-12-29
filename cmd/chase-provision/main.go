@@ -40,6 +40,11 @@ func manifestFingerprint(path string) (string, error) {
 }
 
 func buildDeploymentPlan(m *ownerconfig.Manifest, manifestPath string, values map[string]string, issued, expires time.Time) (ownerapproval.Plan, error) {
+	// Live plans are Git-checkout-only: an env snapshot override
+	// binds claimed hashes without proving the source files match.
+	if strings.TrimSpace(os.Getenv("CHASE_SOURCE_COMMIT")) != "" || strings.TrimSpace(os.Getenv("CHASE_SOURCE_TREE")) != "" {
+		return ownerapproval.Plan{}, fmt.Errorf("live deployment plan requires a Git checkout; CHASE_SOURCE_* snapshot override rejected")
+	}
 	fp, err := manifestFingerprint(manifestPath)
 	if err != nil {
 		return ownerapproval.Plan{}, err
@@ -122,9 +127,12 @@ func buildDeploymentPlan(m *ownerconfig.Manifest, manifestPath string, values ma
 // authorization rebuild derive identical entries, so
 // VerifyPlanUnchanged passes only for the approved snapshot.
 //
-// Source identity comes from git (HEAD + tree) or, for archive
-// snapshots without .git, from the CHASE_SOURCE_COMMIT /
-// CHASE_SOURCE_TREE environment pair (both-or-none). The plan and
+// Source identity comes from git (HEAD + tree, clean tracked
+// tree required) or, for non-live/testing snapshot contexts, from
+// the CHASE_SOURCE_COMMIT / CHASE_SOURCE_TREE environment pair
+// (both-or-none). Live plan generation rejects the env override
+// (see buildDeploymentPlan): claimed hashes do not prove the
+// available source files match them. The plan and
 // manifest artifacts are bound only as a pair: exactly one present is
 // a hard error, neither present yields source-only binding (generic
 // tooling use outside a prompt10-style checkout).
@@ -141,6 +149,18 @@ func deploymentBindings() ([]string, error) {
 		}
 		if tree, err = gitOutput("rev-parse", "HEAD^{tree}"); err != nil {
 			return nil, fmt.Errorf("deployment binding: resolve tree: %w", err)
+		}
+		// The bound commit/tree guarantee the deployed snapshot
+		// only if the working tree matches them: reject any
+		// uncommitted tracked change (staged or unstaged).
+		// Untracked files cannot enter the deployed artifacts
+		// (deploy builds from `git archive`), so they are allowed.
+		dirty, err := gitOutput("status", "--porcelain", "--untracked-files=no")
+		if err != nil {
+			return nil, fmt.Errorf("deployment binding: check working tree cleanliness: %w", err)
+		}
+		if strings.TrimSpace(dirty) != "" {
+			return nil, fmt.Errorf("deployment binding: working tree has uncommitted tracked changes; commit or stash them before plan generation or authorization")
 		}
 	}
 	entries := []string{"source-commit:" + commit, "source-tree:" + tree}
@@ -636,7 +656,33 @@ func main() {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)
 		}
-		binaries, cleanup, err := buildSpriteBinaries(ctx)
+		// Build exclusively from the digest-bound committed tree:
+		// verify the checkout HEAD is the bound commit, extract
+		// `git archive` of that commit, and build/deploy from the
+		// extraction — never from the mutable working tree.
+		savedPlan, err := ownerapproval.LoadPlan(filepath.Join(*dir, "state"))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		boundCommit, err := boundSourceCommit(savedPlan.SeedActions)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		head, err := gitOutput("rev-parse", "HEAD")
+		if err != nil || head != boundCommit {
+			fmt.Fprintln(os.Stderr, "chase-provision: BLOCKED: checkout HEAD does not match digest-bound source commit")
+			os.Exit(1)
+		}
+		archiveDir, archiveCleanup, err := extractArchive(ctx, boundCommit)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "chase-provision:", err)
+			os.Exit(1)
+		}
+		defer archiveCleanup()
+		fly.Dir = archiveDir
+		binaries, cleanup, err := buildSpriteBinaries(ctx, archiveDir)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision:", err)
 			os.Exit(1)

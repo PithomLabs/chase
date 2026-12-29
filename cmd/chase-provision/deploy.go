@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 )
 
 type spriteBinary struct {
@@ -26,7 +28,45 @@ func spriteBinaries() []spriteBinary {
 	}
 }
 
-func buildSpriteBinaries(ctx context.Context) (map[string]string, func(), error) {
+// extractArchive materializes the exact committed tree of commit
+// into a temp directory via `git archive`, so deployment builds
+// cannot be influenced by working-tree modifications or untracked
+// files. The caller removes the directory via the returned cleanup.
+func extractArchive(ctx context.Context, commit string) (string, func(), error) {
+	dir, err := os.MkdirTemp("", "chase-archive-")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) }
+	archive, err := exec.CommandContext(ctx, "git", "archive", "--format=tar", commit).Output()
+	if err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("git archive %s failed", commit)
+	}
+	tarCmd := exec.CommandContext(ctx, "tar", "-x", "-C", dir)
+	tarCmd.Stdin = bytes.NewReader(archive)
+	if out, terr := tarCmd.CombinedOutput(); terr != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("extract archive failed (%d bytes output)", len(out))
+	}
+	return dir, cleanup, nil
+}
+
+// boundSourceCommit extracts the digest-bound source-commit entry
+// from a saved plan's seed actions.
+func boundSourceCommit(actions []string) (string, error) {
+	for _, a := range actions {
+		if strings.HasPrefix(a, "source-commit:") {
+			commit := strings.TrimSpace(strings.TrimPrefix(a, "source-commit:"))
+			if commit != "" {
+				return commit, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("saved plan carries no source-commit binding")
+}
+
+func buildSpriteBinaries(ctx context.Context, srcDir string) (map[string]string, func(), error) {
 	dir, err := os.MkdirTemp("", "chase-sprite-bin-")
 	if err != nil {
 		return nil, nil, err
@@ -36,6 +76,7 @@ func buildSpriteBinaries(ctx context.Context) (map[string]string, func(), error)
 	for _, b := range spriteBinaries() {
 		path := filepath.Join(dir, b.cmd)
 		cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-ldflags=-s -w", "-o", path, "./cmd/"+b.cmd)
+		cmd.Dir = srcDir
 		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64")
 		combined, berr := cmd.CombinedOutput()
 		if berr != nil {

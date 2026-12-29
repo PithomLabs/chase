@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -189,5 +190,46 @@ func TestDeploymentBindingsRejectStaleEvidencePair(t *testing.T) {
 	}
 	if _, err := deploymentBindings(); err == nil {
 		t.Fatal("manifest without execution_plan_sha256 accepted, want error")
+	}
+}
+
+func TestDeploymentBindingsRejectDirtyTrackedTree(t *testing.T) {
+	dir, _, _ := makeBindingRepo(t)
+	t.Chdir(dir)
+	// Uncommitted modification to a tracked file must fail closed.
+	p := filepath.Join(dir, "plans", "prompt10_plan.md")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, append(raw, []byte("dirty\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deploymentBindings(); err == nil || !strings.Contains(err.Error(), "uncommitted tracked changes") {
+		t.Fatalf("dirty tracked tree err = %v, want uncommitted-changes rejection", err)
+	}
+}
+
+func TestExtractArchiveMatchesCommittedTree(t *testing.T) {
+	dir, head, _ := makeBindingRepo(t)
+	t.Chdir(dir)
+	commit, err := boundSourceCommit([]string{"source-commit:" + head})
+	if err != nil || commit != head {
+		t.Fatalf("boundSourceCommit = %q, %v", commit, err)
+	}
+	if _, err := boundSourceCommit([]string{"evidence-manifest-sha256:x"}); err == nil {
+		t.Fatal("missing source-commit entry accepted")
+	}
+	archiveDir, cleanup, err := extractArchive(context.Background(), head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	raw, err := os.ReadFile(filepath.Join(archiveDir, "plans", "prompt10_plan.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != "# final plan\n" {
+		t.Fatalf("archived plan = %q, want committed content", raw)
 	}
 }

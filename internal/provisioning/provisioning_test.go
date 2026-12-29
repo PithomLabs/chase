@@ -358,3 +358,38 @@ func TestSpriteCurlRawSurfacesResponseBodyOnError(t *testing.T) {
 		t.Fatalf("curlraw error = %v, want response body surfaced", err)
 	}
 }
+
+type dirFakeRunner struct{ calls []string }
+
+func (f *dirFakeRunner) Run(_ context.Context, name string, args []string, stdin string, _ []string) (string, string, error) {
+	return "", "", fmt.Errorf("Run should not be used when Dir is set")
+}
+
+func (f *dirFakeRunner) RunInDir(_ context.Context, name string, args []string, stdin string, _ []string, dir string) (string, string, error) {
+	f.calls = append(f.calls, dir+"|"+name+" "+strings.Join(args, " "))
+	return "", "", nil
+}
+
+func TestDeployAppHonorsWorkingDirectory(t *testing.T) {
+	ctx := context.Background()
+	r := &dirFakeRunner{}
+	f := NewFlyClient(r, nil)
+	f.Dir = "/tmp/archive-xyz"
+	if err := f.DeployApp(ctx, "chase-core", "deploy/fly/chase-core.toml"); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.calls) != 1 || !strings.HasPrefix(r.calls[0], "/tmp/archive-xyz|") {
+		t.Fatalf("DeployApp calls = %v, want archive dir", r.calls)
+	}
+	// Dir set on a runner without RunInDir support fails closed.
+	plain := NewFlyClient(&fakeRunner{}, nil)
+	plain.Dir = "/tmp/archive-xyz"
+	if err := plain.DeployApp(ctx, "chase-core", ""); err == nil {
+		t.Fatal("DeployApp with Dir on plain runner accepted, want error")
+	}
+	// No Dir: legacy Run path unchanged.
+	legacy := NewFlyClient(&fakeRunner{}, nil)
+	if err := legacy.DeployApp(ctx, "chase-core", ""); err != nil {
+		t.Fatalf("DeployApp without Dir: %v", err)
+	}
+}
