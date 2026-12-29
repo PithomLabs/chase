@@ -72,11 +72,13 @@ func buildDeploymentPlan(m *ownerconfig.Manifest, manifestPath string, values ma
 			secretKeys[d] = append(secretKeys[d], k.Name)
 		}
 	}
-	seedActions := []string{
-		"box-provision-verify-demo-documents",
-		"pinecone-ensure-index-and-upsert:" + strings.TrimSpace(firstNonEmpty(values["CHASE_TENANT_ID"], "unconfigured")),
-		"stripe-ensure-saas-price",
-	}
+	// The signed plan authorizes only the operations this release
+	// executes. Provisioning and live seeding are deliberately NOT
+	// in scope: authorizeOperation fails closed for ops absent
+	// from the plan, so those CLI paths cannot run under this
+	// digest. Functional seed actions are likewise excluded;
+	// SeedActions carries only source/evidence bindings (below).
+	seedActions := []string{}
 	bindings, err := deploymentBindings()
 	if err != nil {
 		return ownerapproval.Plan{}, err
@@ -85,7 +87,7 @@ func buildDeploymentPlan(m *ownerconfig.Manifest, manifestPath string, values ma
 	return ownerapproval.NormalizePlan(ownerapproval.Plan{
 		Version: ownerapproval.PlanVersion, Profile: "live",
 		IssuedAt: issued, ExpiresAt: expires, Targets: targets,
-		Operations: []string{"provision", "migrate", "secrets", "deploy", "seed"},
+		Operations: []string{"migrate", "secrets", "deploy"},
 		Migrations: names, SecretKeys: secretKeys, SeedActions: seedActions,
 		ConfigFingerprint: fp,
 	}), nil

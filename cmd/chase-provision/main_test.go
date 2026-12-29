@@ -40,6 +40,9 @@ func TestDeploymentPlanBindsStructuralTargetsAndKeyNames(t *testing.T) {
 		"NEON_BRANCH_NAME":              "main",
 		"CHASE_TENANT_ID":               "tenant-acme-demo",
 		"BOX_TENANT_ROOT_FOLDER_ID":     "box-root",
+		"CHASE_GMAIL_SEND_MODE":         "resend",
+		"CHASE_DELIVERY_FROM":           "CHASE <onboarding@resend.dev>",
+		"RESEND_FROM":                   "CHASE <onboarding@resend.dev>",
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	p, err := buildDeploymentPlan(m, manifestPath, values, now, now.Add(time.Hour))
@@ -54,8 +57,16 @@ func TestDeploymentPlanBindsStructuralTargetsAndKeyNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	joined := strings.Join(p.Operations, ",") + strings.Join(p.Migrations, ",")
-	if !strings.Contains(joined, "provision") || !strings.Contains(joined, "deploy") || !strings.Contains(joined, "000004_gmail_send_attempts.up.sql") {
+	if strings.Contains(joined, "provision") || strings.Contains(joined, "seed") {
+		t.Fatalf("plan authorizes out-of-scope operations: %s", joined)
+	}
+	if !strings.Contains(joined, "deploy") || !strings.Contains(joined, "migrate") || !strings.Contains(joined, "secrets") || !strings.Contains(joined, "000004_gmail_send_attempts.up.sql") {
 		t.Fatalf("plan missing operations/migrations: %s", joined)
+	}
+	for _, a := range p.SeedActions {
+		if strings.HasPrefix(a, "box-provision") || strings.HasPrefix(a, "pinecone-ensure") || strings.HasPrefix(a, "stripe-ensure") {
+			t.Fatalf("functional seed action leaked into scoped plan: %s", a)
+		}
 	}
 	if len(p.SecretKeys["core"]) == 0 || len(p.SecretKeys["provider-worker"]) == 0 {
 		t.Fatalf("plan missing secret key names: %+v", p.SecretKeys)

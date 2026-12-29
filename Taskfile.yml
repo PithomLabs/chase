@@ -185,7 +185,7 @@ tasks:
     cmds:
       - go run ./cmd/chase-approve --profile live --redirect-url http://localhost:8099/auth/callback
   owner:live:provision:
-    desc: Authorized provisioning of Neon roles and Fly apps/Sprites (requires genuine plan-bound Owner approval)
+    desc: Provisioning of Neon roles and Fly apps/Sprites (NOT in current signed plan scope; fails closed)
     cmds:
       - go run ./cmd/chase-provision provision --profile live
   owner:live:migrate:
@@ -201,7 +201,7 @@ tasks:
     cmds:
       - go run ./cmd/chase-provision deploy --profile live
   owner:live:seed:
-    desc: Authorized Box-verified / Pinecone seeding (no synthetic Gmail rows)
+    desc: Box-verified / Pinecone seeding (NOT in current signed plan scope; fails closed)
     cmds:
       - go run ./cmd/chase-provision seed --profile live
   owner:live:verify:
@@ -220,7 +220,7 @@ tasks:
     desc: Gated orchestration; generates the read-only plan digest and stops for genuine Owner browser approval before any external mutation
     cmds:
       - task: owner:live:plan
-      - 'echo "STOP: complete genuine Owner approval via owner:live:approve before running owner:live:provision/migrate/secrets/deploy/seed"'
+      - 'echo "STOP: complete genuine Owner approval via owner:live:approve before running owner:live:migrate/secrets/deploy"'
   config:test:
     desc: Owner configuration parser/manifest and provisioning isolation tests
     cmds:
