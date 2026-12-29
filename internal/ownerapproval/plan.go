@@ -21,8 +21,16 @@ import (
 const (
 	PlanVersion     = 1
 	ApprovalVersion = 1
-	DefaultPlanTTL  = 24 * time.Hour
 )
+
+// PlanExpiry is the fixed expiry stamped on generated deployment
+// plans (Owner-directed: 2027-02-28, end of day UTC). Plans are
+// short-lived credentials in effect; the long window exists so a
+// reviewed digest stays signable across the demo preparation
+// period. Generation after this instant fails closed.
+func PlanExpiry() time.Time {
+	return time.Date(2027, time.February, 28, 23, 59, 59, 0, time.UTC)
+}
 
 type Target struct {
 	Service string `json:"service"`
