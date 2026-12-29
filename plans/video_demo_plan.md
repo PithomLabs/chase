@@ -53,6 +53,21 @@ by Playwright automation, with the Owner attending live.
   Gmail flow and really sends. Step 0's send completed (approval
   `consumed`, flow ref present). Each future completed take therefore
   sends one more real email to the controlled demo client inbox.
+- Verified 2026-12-29 (Owner double-check request): today's send does
+  **not** use Resend. The Core-process `GmailSendCapability` builds an
+  RFC822 message (To/Subject/Message-ID, optional In-Reply-To/
+  References, Gmail `threadId`) and POSTs it to
+  `https://gmail.googleapis.com/gmail/v1/users/me/messages/send` with
+  an OAuth access token minted in Core from the vault-decrypted
+  receiver refresh token; the sender is the connected Gmail mailbox
+  and the reply threads into the dispute thread. Resend is configured
+  (`RESEND_API_BASE_URL` = sprite gateway, `RESEND_FROM` on
+  pithomlabs.com, no `RESEND_API_KEY` in live.env — gateway-attached)
+  but wired **only** for approval-needed notifications in the
+  notification-worker sprite. Its `chase_external_actions` row was
+  still `pending` at check time (sweep-touched), so Step 0's applied
+  transition had not landed in that table even though the approval
+  was consumed — the demo inbox arrival remains the ground truth.
 - Timing reference (Step 0): click→approval-ready ~64s (evidence ~5s
   warm, drafting ~25–30s), send completes in seconds. Box warm-path
   latency is ~0.15s/call; provider sprites hibernate between runs
@@ -102,6 +117,52 @@ by Playwright automation, with the Owner attending live.
    agreed before recording. The sent email's arrival is verified by
    the Owner in the demo inbox browser before the video is used.
 
+## Send Transport Change — Resend (Owner-directed; plan only, pre-recording)
+
+The Owner requires the actual Approve & Send delivery to use Resend
+(configured in live.env). This joins the combined RC as Commit V3
+before the digest; recording happens only on the Resend build.
+
+- **Design:** a Resend transport behind the existing
+  `GmailSendCapability` transport seam in Core. The capability's
+  Gmail-shaped wire request (already built by `Call`) is translated
+  by the transport into a Resend `POST /emails`
+  {from: `RESEND_FROM`, to, subject, text, headers: Message-ID/
+  In-Reply-To/References extracted from the RFC822, `Idempotency-Key`
+  derived deterministically from the Message-ID effect component}.
+  Credential path options: (A, recommended) Core-direct to
+  `https://api.resend.com` with a Bearer key the Owner adds to Fly
+  secrets in the browser (same pattern as the existing Google client
+  secret in Core) — simplest, keeps the capability's
+  unknown/not-applied recorder semantics untouched; (B) mediated by
+  the provider worker (new `gmail.send` op, gateway-attached Resend
+  credential like Box/Pinecone) — no new Core secret, but adds a
+  worker op and envelope/outcome translation. Decide A vs B at
+  approval; architect may redirect at RC inspection.
+- **Semantics preserved:** approval payload/digest unchanged;
+  transport timeout/5xx → existing UNKNOWN recording (never blind
+  resend; sweep does not retry Resend unknowns — Owner reconciles in
+  the Resend dashboard); 4xx → not-applied. `flow_tx` applied check
+  currently requires a non-empty ThreadID (Gmail semantics): for
+  Resend, either synthesize thread = provider message id or relax
+  the check mode-aware — plan default: relax for Resend mode and
+  store the Resend id as provider_ref with empty thread (Completed
+  screen already tolerates empty thread text).
+- **Config:** new send-mode value (e.g. `CHASE_GMAIL_SEND_MODE=resend`)
+  counts as send-enabled beside `option-a`/`local`; `RESEND_FROM`
+  already configured. Pre-flight (Owner browser, zero-CLI): confirm
+  the `RESEND_FROM` domain is verified (SPF/DKIM) in the Resend
+  dashboard before any take; unverified domain ⇒ Resend rejects and
+  the take stops at not-applied, by design.
+- **Tests:** transport translation unit tests (RFC822 parse → Resend
+  payload incl. headers + idempotency key), httptest Resend fake
+  (success → applied without thread; 5xx/timeout → UNKNOWN recorded;
+  422 → not-applied), mode-gating tests, golden-path send test in
+  Resend mode with the local fake. Sender identity changes visibly:
+  mail arrives **from** `RESEND_FROM`, not the Owner mailbox — the
+  approval card (To/Subject/Body) is unchanged; judges see the
+  Completed receipt with a Resend provider id.
+
 ## Work Plan
 
 ### Commit V1 — recurring-cycle derivation + completed-state Start review
@@ -119,7 +180,7 @@ by Playwright automation, with the Owner attending live.
 
 ### Deploy gate (existing sequence, no new machinery)
 
-Architect inspects the combined RC (prompt18 + prompt19 + V1) →
+Architect inspects the combined RC (prompt18 + prompt19 + V1 + V3) →
 fresh digest → Owner signature → secrets (none new) → deploy →
 verify (health + canary PASS required) → sprite restart proof.
 Recording starts only after canary PASS on the new build.
@@ -182,9 +243,10 @@ Recording starts only after canary PASS on the new build.
 - Box/Meta latency variance: waits are state-based with 5-minute
   ceilings; a prompt18 recoverable cycle mid-take renders as
   progress + retry — acceptable, even illustrative, content.
-- Each completed take emails the demo client inbox for real
-  (`option-a`): duplicates are visible to judges only if they see
-  the inbox (they don't — video ends at the receipt). Budget ≤3.
+- Each completed take emails the demo client inbox for real (via
+  Resend after Commit V3): duplicates are visible to judges only if
+  they see the inbox (they don't — video ends at the receipt).
+  Budget ≤3. Resend domain verification is a hard pre-flight (above).
 - If Playwright browser download is blocked at implementation,
   fall back to the cached Chromium via `executablePath` pinning
   before considering any other capture tool.
