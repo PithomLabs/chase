@@ -1,1 +1,74 @@
-{"core_app":"chase-core","core_machines":[{"id":"185e7ddcd4d498","previous_image":"chase-core:deployment-01MAY212317D8TKXAE9QBE639T"},{"id":"d8d0155f3d1d08","previous_image":"chase-core:deployment-01MAY212317D8TKXAE9QBE639T"}],"execution_plan_sha256":"2fc8fbdfbe640e16b6c6c1ac3d90c5efc81403177b6fd61ac322973c6242fb78","migrations":["000001_chase_core.up.sql","000002_security_integrity.up.sql","000003_demo_readiness.up.sql","000004_gmail_send_attempts.up.sql","000005_corpus_senders.up.sql","000006_scenario_identity.up.sql","000007_scenario_registry.up.sql"],"neon_target":"tiny-unit-50022931/chase","operations":["deploy","migrate","provision","secrets","seed"],"rollback_policy":"write-ahead-changed-set-v1","secret_names_by_destination":{"agent":["CHASE_AGENT_PRIVATE_KEY"],"core":["CHASE_CORE_SIGNING_KEY","CHASE_DATABASE_URL","CHASE_GMAIL_KEY","GOOGLE_CLIENT_SECRET","RESEND_WEBHOOK_SECRET","STRIPE_WEBHOOK_SECRET"],"inference-worker":["INFERENCE_API_KEY"],"notification-worker":["RESEND_API_KEY"],"provider-worker":["BOX_ACCESS_TOKEN","PINECONE_API_KEY","STRIPE_SECRET_KEY"],"taskfile":["CHASE_DATABASE_URL","CHASE_MIGRATION_DATABASE_URL","FLY_API_TOKEN","NEON_API_KEY"]},"sprites":[{"id":"6bdfc188-e24e-4e16-85f9-26070cb34b4a","name":"chase-agent","previous_binary_sha256":"347a35ac3aa2c1e39309a9a3cf2d3665126a61f9ebcf4c5e90dbcc331e61ff5f"},{"id":"65121fe5-0292-4098-ba19-572beab8ebca","name":"chase-provider-worker","previous_binary_sha256":"fdc5a3f73441f7b3ee518ae203543f30ce200587b2a815f445d55d7c395cc18d"},{"id":"99362ec8-3099-463f-be7b-b7d9d42c3b46","name":"chase-notification-worker","previous_binary_sha256":"8e225d6d40d666e745b8f8aa9abecca003ca9a3c1866ca1995263ca9721a5357"},{"id":"36f06f36-6aff-487e-9af9-83d29d614c70","name":"chase-inference-worker","previous_binary_sha256":"7af0fbef9c07d605e0479acf7a465f0c9bd82f053c6802d187dcc3f933a60034"}],"targets":[{"kind":"sprite","name":"chase-agent","service":"agent"},{"kind":"fly-app","name":"chase-core","service":"core"},{"kind":"neon-database","name":"tiny-unit-50022931/chase","service":"database"},{"kind":"sprite","name":"chase-inference-worker","service":"inference-worker"},{"kind":"sprite","name":"chase-notification-worker","service":"notification-worker"},{"kind":"sprite","name":"chase-provider-worker","service":"provider-worker"}]}
+{
+  "core_app": "chase-core",
+  "execution_plan_sha256": "e3d25852b82f01a2240408e2d13c333860cc98bfc725c67983b5965aadbea897",
+  "migrations": [
+    "000001_chase_core.up.sql",
+    "000002_security_integrity.up.sql",
+    "000003_demo_readiness.up.sql",
+    "000004_gmail_send_attempts.up.sql",
+    "000005_corpus_senders.up.sql",
+    "000006_scenario_identity.up.sql",
+    "000007_scenario_registry.up.sql",
+    "000008_delivery_binding.up.sql",
+    "000009_attempt_initiated.up.sql"
+  ],
+  "neon_target": "tiny-unit-50022931/chase",
+  "operations": [
+    "deploy",
+    "migrate",
+    "secrets"
+  ],
+  "rollback_policy": "write-ahead-changed-set-v1",
+  "secret_names_by_destination": {
+    "agent": [
+      "CHASE_AGENT_PRIVATE_KEY"
+    ],
+    "core": [
+      "CHASE_CORE_SIGNING_KEY",
+      "CHASE_DATABASE_URL",
+      "CHASE_GMAIL_KEY",
+      "GOOGLE_CLIENT_SECRET",
+      "RESEND_WEBHOOK_SECRET",
+      "STRIPE_WEBHOOK_SECRET"
+    ],
+    "inference-worker": [
+      "INFERENCE_API_KEY"
+    ],
+    "notification-worker": [
+      "RESEND_API_KEY"
+    ],
+    "provider-worker": [
+      "BOX_ACCESS_TOKEN",
+      "PINECONE_API_KEY",
+      "STRIPE_SECRET_KEY"
+    ],
+    "taskfile": [
+      "CHASE_DATABASE_URL",
+      "CHASE_MIGRATION_DATABASE_URL",
+      "FLY_API_TOKEN",
+      "NEON_API_KEY"
+    ]
+  },
+  "sprites": [
+    {
+      "name": "chase-agent"
+    },
+    {
+      "name": "chase-provider-worker"
+    },
+    {
+      "name": "chase-notification-worker"
+    },
+    {
+      "name": "chase-inference-worker"
+    }
+  ],
+  "targets": [
+    "core",
+    "agent",
+    "provider-worker",
+    "notification-worker",
+    "inference-worker",
+    "database"
+  ]
+}

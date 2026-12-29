@@ -36,7 +36,9 @@ func makeBindingRepo(t *testing.T) (dir, head, tree string) {
 	if err := os.WriteFile(filepath.Join(dir, "plans", "prompt10_plan.md"), []byte("# final plan\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "plans", "prompt10_evidence_manifest.json"), []byte(`{"k":"v"}`), 0o644); err != nil {
+	planHash := hex.EncodeToString(sha256Sum([]byte("# final plan\n")))
+	manifest := `{"execution_plan_sha256":"` + planHash + `"}`
+	if err := os.WriteFile(filepath.Join(dir, "plans", "prompt10_evidence_manifest.json"), []byte(manifest), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	run("add", "-A")
@@ -155,5 +157,34 @@ func TestDeploymentPlanRebuildReproducesBoundDigest(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("bound source-commit entry missing from segment actions: %v", p1.SeedActions)
+	}
+}
+
+func TestDeploymentBindingsRejectStaleEvidencePair(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("CHASE_SOURCE_COMMIT", "c0ffee")
+	t.Setenv("CHASE_SOURCE_TREE", "tree01")
+	if err := os.MkdirAll(filepath.Join(dir, "plans"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "plans", "prompt10_plan.md"), []byte("# current plan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Manifest attests to a DIFFERENT (stale) plan hash.
+	if err := os.WriteFile(filepath.Join(dir, "plans", "prompt10_evidence_manifest.json"),
+		[]byte(`{"execution_plan_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deploymentBindings(); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("stale pair err = %v, want execution_plan_sha256 mismatch", err)
+	}
+	// Missing attestation field is likewise rejected.
+	if err := os.WriteFile(filepath.Join(dir, "plans", "prompt10_evidence_manifest.json"),
+		[]byte(`{"k":"v"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deploymentBindings(); err == nil {
+		t.Fatal("manifest without execution_plan_sha256 accepted, want error")
 	}
 }

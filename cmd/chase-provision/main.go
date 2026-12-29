@@ -137,8 +137,21 @@ func deploymentBindings() ([]string, error) {
 		}
 		return entries, nil
 	}
+	// Cross-check: the manifest must attest to THIS execution plan.
+	// A stale pair (old plan hashed inside a newer manifest, or
+	// vice versa) must never reach a signature.
+	var attestation struct {
+		ExecutionPlanSHA256 string `json:"execution_plan_sha256"`
+	}
+	if err := json.Unmarshal(manRaw, &attestation); err != nil {
+		return nil, fmt.Errorf("deployment binding: evidence manifest is not parseable: %w", err)
+	}
+	planHash := hex.EncodeToString(sha256Sum(planRaw))
+	if attestation.ExecutionPlanSHA256 == "" || attestation.ExecutionPlanSHA256 != planHash {
+		return nil, fmt.Errorf("deployment binding: evidence manifest execution_plan_sha256 does not match current execution plan")
+	}
 	entries = append(entries,
-		"execution-plan-sha256:"+hex.EncodeToString(sha256Sum(planRaw)),
+		"execution-plan-sha256:"+planHash,
 		"evidence-manifest-sha256:"+hex.EncodeToString(sha256Sum(manRaw)),
 		"evidence-manifest:"+string(manRaw),
 	)
