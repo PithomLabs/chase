@@ -323,7 +323,7 @@ func TestAdoptProtectedValuesRecordsProvenanceWithoutDisclosure(t *testing.T) {
 		"GOOGLE_CLIENT_SECRET":       "owner-secret-LEAKMARKER",
 		"CHASE_CLIENT_SENDER_EMAILS": "owner@example.test",
 		"CHASE_OWNER_EMAIL":          "ask@example.test",
-		"CHASE_GMAIL_SEND_MODE":      "option-a",
+		"CHASE_GMAIL_SEND_MODE":      "resend",
 		"INFERENCE_MODEL":            "muse-ember-1.1",
 		"INFERENCE_BASE_URL":         "https://inference.example.test/v1",
 		"INFERENCE_API_KEY":          "inference-secret-LEAKMARKER",

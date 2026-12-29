@@ -258,8 +258,8 @@
       "format": "enum",
       "enum": [
         "disabled",
-        "option-a",
-        "local"
+        "local",
+        "resend"
       ],
       "destinations": [
         "core"
@@ -759,6 +759,19 @@
       "format": "nonempty",
       "destinations": [
         "notification-worker"
+      ],
+      "acquisition": "connector"
+    },
+    {
+      "name": "CHASE_DELIVERY_FROM",
+      "profiles": [
+        "live"
+      ],
+      "required_for": [],
+      "secret": false,
+      "format": "nonempty",
+      "destinations": [
+        "core"
       ],
       "acquisition": "connector"
     },
