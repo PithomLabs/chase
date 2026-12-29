@@ -197,6 +197,16 @@ type ProviderCallError struct {
 	// RetryAfter is the worker-propagated provider minimum wait
 	// (envelope retry_after_ms), clamped. Zero = no hint.
 	RetryAfter time.Duration
+	// FailureClass is the worker's normalized safe failure class
+	// (gateway_transport, transport_error, upstream_http,
+	// worker_internal, malformed_response, validation_failure).
+	FailureClass string
+	// UpstreamStatus is the provider HTTP status when available.
+	UpstreamStatus int
+	// Transport is the worker-side path kind: gateway, direct, local.
+	Transport string
+	// RequestID correlates this failure with the worker diagnostic log.
+	RequestID string
 }
 
 func (e *ProviderCallError) Error() string {
@@ -210,6 +220,11 @@ var (
 	ErrBoxMetadataMismatch = errors.New("box: incomplete or mismatched file metadata")
 	ErrBoxOutsideRoot      = errors.New("box: file is outside the registered tenant root")
 	ErrBoxExtractionFailed = errors.New("box: page-preserving text extraction failed")
+	// ErrMalformedResponse marks a provider response whose body could
+	// not be decoded (invalid JSON after a success status). The worker
+	// maps it to the malformed_response failure class; bounded
+	// read-only retries apply, never acceptance of unverified data.
+	ErrMalformedResponse = errors.New("provider: malformed response")
 )
 
 func retryableProviderCode(code string, status int) bool {
@@ -220,7 +235,7 @@ func retryableProviderCode(code string, status int) bool {
 		"upstream_http_4xx", "tenant_mismatch", "bad_request", "unauthorized":
 		return false
 	case "timeout", "transport_error", "upstream_http_5xx", "upstream_http_429",
-		"replay_unavailable", "provider_unavailable", "internal_error":
+		"replay_unavailable", "provider_unavailable", "internal_error", "malformed_response":
 		return true
 	}
 	return status == 429 || status >= 500

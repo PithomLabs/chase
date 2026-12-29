@@ -2,9 +2,13 @@ package providers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -205,5 +209,95 @@ func TestDoReadOnlyRetryAfterExceedsCapReturnsLastErr(t *testing.T) {
 	}
 	if delays := sleeper.recorded(); len(delays) != 0 {
 		t.Fatalf("delays = %v, want none (cap exceeded before any wait)", delays)
+	}
+}
+
+// Worker diagnostics (prompt19): every backend error kind maps to a
+// precise safe failure class with upstream status, transport, and a
+// correlation request ID in the envelope; bodies never leak.
+func TestWriteProviderErrorClassification(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		transport  string
+		wantHTTP   int
+		wantCode   string
+		wantClass  string
+		wantStatus int
+		wantRetry  int64
+	}{
+		{"validation outside root", fmtErrorf("detail", ErrBoxOutsideRoot), "gateway", 422, "box_outside_root", "validation_failure", 0, 0},
+		{"upstream 503", &ProviderHTTPError{Op: "box.metadata", Status: 503, Body: "SENTINEL-BODY"}, "gateway", 502, "upstream_http_5xx", "upstream_http", 503, 0},
+		{"upstream 429 retry-after", &ProviderHTTPError{Op: "box.metadata", Status: 429, Body: "SENTINEL-BODY", RetryAfter: 2 * time.Second}, "direct", 502, "upstream_http_429", "upstream_http", 429, 2000},
+		{"malformed", fmtErrorf("bad json", ErrMalformedResponse), "gateway", 502, "malformed_response", "malformed_response", 0, 0},
+		{"deadline via gateway", context.DeadlineExceeded, "gateway", 504, "timeout", "gateway_transport", 0, 0},
+		{"net error direct", &net.OpError{Op: "dial"}, "direct", 502, "transport_error", "transport_error", 0, 0},
+		{"net error gateway", &net.OpError{Op: "dial"}, "gateway", 502, "transport_error", "gateway_transport", 0, 0},
+		{"internal", errors.New("boom"), "direct", 502, "internal_error", "worker_internal", 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			writeProviderErrorDiag(rec, tc.err, workerDiag{Operation: "box.verify", Transport: tc.transport, Start: time.Now().Add(-3 * time.Millisecond)})
+			if rec.Code != tc.wantHTTP {
+				t.Fatalf("http = %d, want %d", rec.Code, tc.wantHTTP)
+			}
+			var env workerErrorEnvelope
+			if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+				t.Fatalf("envelope decode: %v body=%s", err, rec.Body.String())
+			}
+			if env.Code != tc.wantCode || env.FailureClass != tc.wantClass || env.UpstreamStatus != tc.wantStatus || env.Transport != tc.transport || env.RetryAfterMs != tc.wantRetry {
+				t.Fatalf("envelope = %+v, want code=%s class=%s upstream=%d transport=%s retry_ms=%d", env, tc.wantCode, tc.wantClass, tc.wantStatus, tc.transport, tc.wantRetry)
+			}
+			if env.RequestID == "" {
+				t.Fatal("envelope request_id empty, want correlation id")
+			}
+			if strings.Contains(rec.Body.String(), "SENTINEL-BODY") {
+				t.Fatal("envelope leaks upstream body")
+			}
+		})
+	}
+}
+
+func fmtErrorf(detail string, err error) error {
+	return fmt.Errorf("%w: %s", err, detail)
+}
+
+// Malformed responses propagate through the real client path with
+// their class and request ID, and retry boundedly (malformed is a
+// retryable envelope code) before surfacing.
+func TestProviderClientMalformedClassRoundTrip(t *testing.T) {
+	sleeper := &delayRecorder{}
+	box := &fakeBoxOps{errs: []error{
+		fmtErrorf("bad json", ErrMalformedResponse),
+		fmtErrorf("bad json", ErrMalformedResponse),
+		fmtErrorf("bad json", ErrMalformedResponse),
+		fmtErrorf("bad json", ErrMalformedResponse),
+	}}
+	client, _ := boxVerifyClient(t, box, sleeper)
+	_, err := client.BoxVerify(context.Background(), BoxVerifyRequest{
+		TenantID: "t1", TenantRootID: "root", BoxFileID: "f1", BoxVersionID: "v1",
+	})
+	var callErr *ProviderCallError
+	if !errors.As(err, &callErr) {
+		t.Fatalf("error type = %T (%v), want *ProviderCallError", err, err)
+	}
+	if callErr.Code != "malformed_response" || callErr.FailureClass != "malformed_response" {
+		t.Fatalf("call error = %+v, want malformed_response class", callErr)
+	}
+	if callErr.RequestID == "" {
+		t.Fatal("request_id empty after round-trip")
+	}
+	if callErr.Transport != "local" {
+		t.Fatalf("transport = %q, want local for fake backend", callErr.Transport)
+	}
+	if !callErr.Retryable {
+		t.Fatal("malformed_response must be retryable (bounded)")
+	}
+	box.mu.Lock()
+	calls := box.calls
+	box.mu.Unlock()
+	if calls != 4 {
+		t.Fatalf("box calls = %d, want 4 bounded attempts", calls)
 	}
 }

@@ -101,6 +101,14 @@ func NewLiveBoxOps(token, baseURL, uploadURL string) (*LiveBoxOps, error) {
 	return &LiveBoxOps{Token: token, BaseURL: strings.TrimRight(baseURL, "/"), UploadURL: uploadURL, gateway: gateway}, nil
 }
 
+// TransportPath reports the worker-side transport kind for diagnostics.
+func (b *LiveBoxOps) TransportPath() string {
+	if b.gateway {
+		return "gateway"
+	}
+	return "direct"
+}
+
 func (b *LiveBoxOps) bearer() string {
 	if b.gateway {
 		return ""
@@ -128,7 +136,7 @@ func (b *LiveBoxOps) getJSON(ctx context.Context, endpoint string, out any) erro
 		return &ProviderHTTPError{Op: "box.metadata", Status: resp.StatusCode, Body: truncateBody(raw), RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"))}
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("box: malformed metadata response: %w", err)
+		return fmt.Errorf("%w: box malformed metadata response: %w", ErrMalformedResponse, err)
 	}
 	return nil
 }
@@ -270,7 +278,7 @@ func (b *LiveBoxOps) UploadIndex(ctx context.Context, req BoxUploadIndexRequest)
 		} `json:"entries"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return BoxUploadIndexResponse{}, fmt.Errorf("box: malformed upload response: %w", err)
+		return BoxUploadIndexResponse{}, fmt.Errorf("%w: box malformed upload response: %w", ErrMalformedResponse, err)
 	}
 	if len(out.Entries) == 0 || out.Entries[0].ID == "" {
 		return BoxUploadIndexResponse{}, fmt.Errorf("box: upload response had no file id")
@@ -307,6 +315,14 @@ func NewLivePineconeOps(apiKey, indexHost string) (*LivePineconeOps, error) {
 	return &LivePineconeOps{APIKey: apiKey, IndexHost: host, gateway: gateway}, nil
 }
 
+// TransportPath reports the worker-side transport kind for diagnostics.
+func (p *LivePineconeOps) TransportPath() string {
+	if p.gateway {
+		return "gateway"
+	}
+	return "direct"
+}
+
 func (p *LivePineconeOps) requestHeaders() map[string]string {
 	h := map[string]string{"X-Pinecone-Api-Version": "2026-10"}
 	if !p.gateway && strings.TrimSpace(p.APIKey) != "" {
@@ -339,7 +355,7 @@ func (p *LivePineconeOps) doJSON(ctx context.Context, endpoint string, body []by
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
-			return fmt.Errorf("pinecone: malformed JSON response: %w", err)
+			return fmt.Errorf("%w: pinecone malformed JSON response: %w", ErrMalformedResponse, err)
 		}
 	}
 	return nil
@@ -503,6 +519,14 @@ func NewLiveStripeOpsWithBase(secretKey, priceID, successURL, cancelURL, baseURL
 		cancelURL = "https://example.invalid/chase/stripe/cancel"
 	}
 	return &LiveStripeOps{SecretKey: secretKey, PriceID: priceID, SuccessURL: successURL, CancelURL: cancelURL, baseURL: baseURL, gateway: gateway}, nil
+}
+
+// TransportPath reports the worker-side transport kind for diagnostics.
+func (s *LiveStripeOps) TransportPath() string {
+	if s.gateway {
+		return "gateway"
+	}
+	return "direct"
 }
 
 func (s *LiveStripeOps) CreateCheckout(ctx context.Context, req StripeCheckoutRequest) (StripeCheckoutResponse, error) {

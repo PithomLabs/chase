@@ -27,6 +27,11 @@ func TestClassifyEvidenceErr(t *testing.T) {
 		{"upstream 404", &providers.ProviderHTTPError{Op: "box.metadata", Status: 404}, "upstream_http_4xx", false},
 		{"deadline", context.DeadlineExceeded, "timeout", true},
 		{"wrapped timeout code", fmt.Errorf("wrap: %w", &providers.ProviderCallError{Code: "timeout", Status: 504}), "timeout", true},
+		{"malformed class", &providers.ProviderCallError{Code: "malformed_response", FailureClass: "malformed_response", Status: 502}, "malformed_response", true},
+		{"gateway transport class", &providers.ProviderCallError{Code: "transport_error", FailureClass: "gateway_transport", Status: 502}, "gateway_transport", true},
+		{"worker internal class", &providers.ProviderCallError{Code: "internal_error", FailureClass: "worker_internal", Status: 502}, "worker_internal", true},
+		{"upstream class keeps 5xx", &providers.ProviderCallError{Code: "upstream_http_5xx", FailureClass: "upstream_http", UpstreamStatus: 503, Status: 502}, "upstream_http_5xx", true},
+		{"validation code beats class", &providers.ProviderCallError{Code: "box_outside_root", FailureClass: "validation_failure", Status: 422}, "outside_root", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

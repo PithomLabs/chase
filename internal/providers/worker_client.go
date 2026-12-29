@@ -58,15 +58,23 @@ func (c *ProviderClient) doJSON(ctx context.Context, tenant, operation, path str
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var env struct {
-			Error        string `json:"error"`
-			Code         string `json:"code"`
-			RetryAfterMs int64  `json:"retry_after_ms,omitempty"`
+			Error          string `json:"error"`
+			Code           string `json:"code"`
+			RetryAfterMs   int64  `json:"retry_after_ms,omitempty"`
+			FailureClass   string `json:"failure_class,omitempty"`
+			UpstreamStatus int    `json:"upstream_status,omitempty"`
+			Transport      string `json:"transport,omitempty"`
+			RequestID      string `json:"request_id,omitempty"`
 		}
 		if json.Unmarshal(resp.Body, &env) == nil && env.Code != "" {
 			return &ProviderCallError{
 				Op: path, Code: env.Code, Status: resp.StatusCode,
-				Retryable:  retryableProviderCode(env.Code, resp.StatusCode),
-				RetryAfter: clampRetryAfter(time.Duration(env.RetryAfterMs) * time.Millisecond),
+				Retryable:      retryableProviderCode(env.Code, resp.StatusCode),
+				RetryAfter:     clampRetryAfter(time.Duration(env.RetryAfterMs) * time.Millisecond),
+				FailureClass:   env.FailureClass,
+				UpstreamStatus: env.UpstreamStatus,
+				Transport:      env.Transport,
+				RequestID:      env.RequestID,
 			}
 		}
 		body := strings.TrimSpace(string(resp.Body))
@@ -131,6 +139,28 @@ var readOnlyRetryPolicy = kernelretry.Policy{
 	InitialBackoff: 250 * time.Millisecond,
 	Multiplier:     2,
 	MaxBackoff:     5 * time.Second,
+}
+
+// providerDiagFields extracts the safe diagnostic tuple (failure
+// class, upstream status, transport, worker request ID) for attempt
+// logging and correlation with the worker-side diagnostic line.
+func providerDiagFields(err error) (class string, upstreamStatus int, transport, requestID string) {
+	var ce *ProviderCallError
+	if errors.As(err, &ce) {
+		return ce.FailureClass, ce.UpstreamStatus, ce.Transport, ce.RequestID
+	}
+	var he *ProviderHTTPError
+	if errors.As(err, &he) {
+		return "upstream_http", he.Status, "", ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "transport_error", 0, "", ""
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return "transport_error", 0, "", ""
+	}
+	return "worker_internal", 0, "", ""
 }
 
 // providerErrCode renders a safe enum for attempt diagnostics: typed
@@ -198,8 +228,11 @@ func (c *ProviderClient) doReadOnly(ctx context.Context, tenant, operation, path
 			return kernelretry.Terminal, 0, nil
 		}
 		lastErr = err
+		failureClass, upstreamStatus, transport, requestID := providerDiagFields(err)
 		slog.Warn("provider read-only attempt failed", "operation", operation, "attempt", attempt,
-			"code", providerErrCode(err), "elapsed_ms", elapsed.Milliseconds(),
+			"code", providerErrCode(err), "failure_class", failureClass,
+			"upstream_status", upstreamStatus, "transport", transport, "request_id", requestID,
+			"elapsed_ms", elapsed.Milliseconds(),
 			"retry_after_ms", retryAfterFromErr(err).Milliseconds())
 		if ctx.Err() != nil || !isRetryableProviderErr(err) || attempt >= readOnlyRetryPolicy.MaxAttempts {
 			return kernelretry.Terminal, 0, err

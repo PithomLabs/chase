@@ -486,6 +486,24 @@ func classifyEvidenceErr(err error) (string, bool) {
 			// not-applied auth failure, never transient (mirrors
 			// retryableProviderCode).
 			return "provider_auth", false
+		case "upstream_http_4xx":
+			return "upstream_http_4xx", false
+		}
+		// Worker failure-class refinement (prompt19): precise classes
+		// stay bounded-transient; validation failures above remain
+		// permanent. Absent class (older worker) falls through to the
+		// code mapping below unchanged.
+		switch ce.FailureClass {
+		case "malformed_response":
+			return "malformed_response", true
+		case "gateway_transport":
+			return "gateway_transport", true
+		case "transport_error":
+			return "transport_error", true
+		case "worker_internal":
+			return "worker_internal", true
+		}
+		switch ce.Code {
 		case "replay_unavailable":
 			return "replay_unavailable", true
 		case "timeout":

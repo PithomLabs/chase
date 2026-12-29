@@ -2,9 +2,12 @@ package providers
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -55,6 +58,16 @@ type workerErrorEnvelope struct {
 	// milliseconds (429/5xx mappings only). Safe integer; no raw
 	// provider header text ever crosses the envelope.
 	RetryAfterMs int64 `json:"retry_after_ms,omitempty"`
+	// FailureClass is the normalized safe failure taxonomy
+	// (gateway_transport, transport_error, upstream_http,
+	// worker_internal, malformed_response, validation_failure).
+	FailureClass string `json:"failure_class,omitempty"`
+	// UpstreamStatus is the provider HTTP status, when available.
+	UpstreamStatus int `json:"upstream_status,omitempty"`
+	// Transport is the worker-side path kind: gateway, direct, local.
+	Transport string `json:"transport,omitempty"`
+	// RequestID correlates this envelope with the worker diagnostic log.
+	RequestID string `json:"request_id,omitempty"`
 }
 
 var workerCodeMessages = map[string]string{
@@ -71,6 +84,7 @@ var workerCodeMessages = map[string]string{
 	"inference_empty_response":   "inference returned an empty draft",
 	"inference_invalid_response": "inference returned an invalid response",
 	"inference_token_limit":      "inference exhausted its token budget",
+	"malformed_response":         "upstream provider returned an invalid response",
 	"token_rejected":             "service token rejected",
 	"token_replay_rejected":      "service token replay rejected",
 	"replay_unavailable":         "token replay authority unavailable",
@@ -103,50 +117,160 @@ type workerAuthError struct {
 func (e *workerAuthError) Error() string { return "worker auth: " + e.code }
 
 func writeWorkerAuthError(w http.ResponseWriter, err error) {
-	var ae *workerAuthError
-	if errors.As(err, &ae) {
-		writeWorkerError(w, ae.status, ae.code)
-		return
-	}
-	writeWorkerError(w, http.StatusUnauthorized, "token_rejected")
+	writeWorkerAuthErrorDiag(w, err, "unknown", "")
 }
 
-// writeProviderError maps a backend error to a safe envelope. Deterministic
-// Box validation sentinels become non-retryable 422 codes; upstream HTTP,
-// timeout, and transport failures become retryable 502/504 codes.
-func writeProviderError(w http.ResponseWriter, err error) {
+// writeWorkerAuthErrorDiag logs an operation-tagged authentication
+// diagnostic (worker logs only; the envelope is unchanged) and writes
+// the existing safe auth envelope.
+func writeWorkerAuthErrorDiag(w http.ResponseWriter, err error, operation, transport string) {
+	status, code := http.StatusUnauthorized, "token_rejected"
+	var ae *workerAuthError
+	if errors.As(err, &ae) {
+		status, code = ae.status, ae.code
+	}
+	slog.Warn("provider worker authentication failed", "operation", operation, "code", code,
+		"status", status, "transport", transport, "request_id", newWorkerRequestID())
+	writeWorkerError(w, status, code)
+}
+
+func newWorkerRequestID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "unknown"
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// transportPather is implemented by live backends that can report
+// their transport kind for diagnostics.
+type transportPather interface {
+	TransportPath() string
+}
+
+func transportOf(op any) string {
+	if tp, ok := op.(transportPather); ok {
+		return tp.TransportPath()
+	}
+	return "local"
+}
+
+func transportFailureClass(transport string) string {
+	if transport == "gateway" {
+		return "gateway_transport"
+	}
+	return "transport_error"
+}
+
+// classifyWorkerFailure maps a backend error to its envelope code,
+// HTTP status, normalized failure class, and upstream status. The six
+// classes (prompt19 approval #3): gateway_transport (through the Fly
+// gateway), transport_error (direct provider transport),
+// upstream_http (upstream response with status), worker_internal,
+// malformed_response, validation_failure.
+func classifyWorkerFailure(err error, transport string) (httpStatus int, code, class string, upstreamStatus int) {
 	switch {
 	case errors.Is(err, ErrBoxRootRequired):
-		writeWorkerError(w, http.StatusUnprocessableEntity, "box_root_required")
+		return http.StatusUnprocessableEntity, "box_root_required", "validation_failure", 0
 	case errors.Is(err, ErrBoxMetadataMismatch):
-		writeWorkerError(w, http.StatusUnprocessableEntity, "box_metadata_mismatch")
+		return http.StatusUnprocessableEntity, "box_metadata_mismatch", "validation_failure", 0
 	case errors.Is(err, ErrBoxOutsideRoot):
-		writeWorkerError(w, http.StatusUnprocessableEntity, "box_outside_root")
+		return http.StatusUnprocessableEntity, "box_outside_root", "validation_failure", 0
 	case errors.Is(err, ErrBoxExtractionFailed):
-		writeWorkerError(w, http.StatusUnprocessableEntity, "box_extraction_failed")
+		return http.StatusUnprocessableEntity, "box_extraction_failed", "validation_failure", 0
 	case errors.Is(err, ErrInferenceTokenLimit):
-		writeWorkerError(w, http.StatusBadGateway, "inference_token_limit")
-	default:
-		var httpErr *ProviderHTTPError
-		var netErr net.Error
-		switch {
-		case errors.As(err, &httpErr):
-			switch {
-			case httpErr.Status == http.StatusTooManyRequests:
-				writeWorkerErrorRetryAfter(w, http.StatusBadGateway, "upstream_http_429", httpErr.RetryAfter)
-			case httpErr.Status >= 500:
-				writeWorkerErrorRetryAfter(w, http.StatusBadGateway, "upstream_http_5xx", httpErr.RetryAfter)
-			default:
-				writeWorkerError(w, http.StatusBadGateway, "upstream_http_4xx")
-			}
-		case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
-			writeWorkerError(w, http.StatusGatewayTimeout, "timeout")
-		case errors.As(err, &netErr):
-			writeWorkerError(w, http.StatusBadGateway, "transport_error")
-		default:
-			writeWorkerError(w, http.StatusBadGateway, "internal_error")
-		}
+		return http.StatusBadGateway, "inference_token_limit", "validation_failure", 0
+	case errors.Is(err, ErrMalformedResponse):
+		return http.StatusBadGateway, "malformed_response", "malformed_response", 0
 	}
+	var httpErr *ProviderHTTPError
+	var netErr net.Error
+	switch {
+	case errors.As(err, &httpErr):
+		code = "upstream_http_4xx"
+		switch {
+		case httpErr.Status == http.StatusTooManyRequests:
+			code = "upstream_http_429"
+		case httpErr.Status >= 500:
+			code = "upstream_http_5xx"
+		}
+		return http.StatusBadGateway, code, "upstream_http", httpErr.Status
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
+		return http.StatusGatewayTimeout, "timeout", transportFailureClass(transport), 0
+	case errors.As(err, &netErr):
+		return http.StatusBadGateway, "transport_error", transportFailureClass(transport), 0
+	default:
+		return http.StatusBadGateway, "internal_error", "worker_internal", 0
+	}
+}
+
+// workerDiag carries per-handler diagnostic context into
+// writeProviderErrorDiag.
+type workerDiag struct {
+	Operation string
+	Transport string
+	Start     time.Time
+	RequestID string
+}
+
+func (d workerDiag) operationFor(err error) string {
+	if d.Operation != "" {
+		return d.Operation
+	}
+	var he *ProviderHTTPError
+	if errors.As(err, &he) && he.Op != "" {
+		return he.Op
+	}
+	var ce *ProviderCallError
+	if errors.As(err, &ce) && ce.Op != "" {
+		return ce.Op
+	}
+	return "unknown"
+}
+
+// writeProviderErrorDiag logs one structured diagnostic line and
+// maps a backend error to a safe typed envelope immediately before
+// responding. Only safe enums/numbers cross into logs or the
+// envelope: never credentials, headers, bodies, or document content.
+// Deterministic validation sentinels become non-retryable 422 codes;
+// upstream HTTP, timeout, transport, malformed, and internal failures
+// become bounded retryable 502/504 codes.
+func writeProviderErrorDiag(w http.ResponseWriter, err error, diag workerDiag) {
+	if diag.RequestID == "" {
+		diag.RequestID = newWorkerRequestID()
+	}
+	httpStatus, code, class, upstreamStatus := classifyWorkerFailure(err, diag.Transport)
+	retryAfter := retryAfterFromErr(err)
+	env := workerErrorEnvelope{
+		Error: workerCodeMessages[code], Code: code,
+		FailureClass: class, UpstreamStatus: upstreamStatus,
+		Transport: diag.Transport, RequestID: diag.RequestID,
+	}
+	if env.Error == "" {
+		env.Error = workerCodeMessages["internal_error"]
+	}
+	if retryAfter > 0 && class == "upstream_http" {
+		clamped := clampRetryAfter(retryAfter)
+		env.RetryAfterMs = clamped.Milliseconds()
+		w.Header().Set("Retry-After", strconv.FormatInt(int64(clamped/time.Second), 10))
+	}
+	attrs := []any{
+		"operation", diag.operationFor(err), "request_id", diag.RequestID,
+		"failure_class", class, "upstream_status", upstreamStatus,
+		"transport", diag.Transport, "retry_after_ms", retryAfter.Milliseconds(),
+	}
+	if !diag.Start.IsZero() {
+		attrs = append(attrs, "elapsed_ms", time.Since(diag.Start).Milliseconds())
+	}
+	slog.Warn("provider worker operation failed", attrs...)
+	writeJSON(w, httpStatus, env)
+}
+
+// writeProviderError maps a backend error to a safe envelope,
+// generating its own diagnostic context (used by the notification
+// and inference servers).
+func writeProviderError(w http.ResponseWriter, err error) {
+	writeProviderErrorDiag(w, err, workerDiag{})
 }
 
 func decodeBounded(w http.ResponseWriter, r *http.Request, out any) bool {
@@ -248,7 +372,7 @@ func (s *ProviderServer) Handler() http.Handler {
 		var req BoxVerifyRequest
 		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "box.verify")
 		if err != nil {
-			writeWorkerAuthError(w, err)
+			writeWorkerAuthErrorDiag(w, err, "box.verify", transportOf(s.Box))
 			return
 		}
 		if !decodeBounded(w, r, &req) {
@@ -262,9 +386,10 @@ func (s *ProviderServer) Handler() http.Handler {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "box backend unavailable"})
 			return
 		}
+		start := time.Now()
 		out, err := s.Box.Verify(r.Context(), req)
 		if err != nil {
-			writeProviderError(w, err)
+			writeProviderErrorDiag(w, err, workerDiag{Operation: "box.verify", Transport: transportOf(s.Box), Start: start})
 			return
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -273,7 +398,7 @@ func (s *ProviderServer) Handler() http.Handler {
 		var req BoxUploadIndexRequest
 		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "box.evidence-index")
 		if err != nil {
-			writeWorkerAuthError(w, err)
+			writeWorkerAuthErrorDiag(w, err, "box.evidence-index", transportOf(s.Box))
 			return
 		}
 		if !decodeBounded(w, r, &req) {
@@ -287,9 +412,10 @@ func (s *ProviderServer) Handler() http.Handler {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "box backend unavailable"})
 			return
 		}
+		start := time.Now()
 		out, err := s.Box.UploadIndex(r.Context(), req)
 		if err != nil {
-			writeProviderError(w, err)
+			writeProviderErrorDiag(w, err, workerDiag{Operation: "box.evidence-index", Transport: transportOf(s.Box), Start: start})
 			return
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -298,7 +424,7 @@ func (s *ProviderServer) Handler() http.Handler {
 		var req PineconeUpsertRequest
 		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "pinecone.upsert")
 		if err != nil {
-			writeWorkerAuthError(w, err)
+			writeWorkerAuthErrorDiag(w, err, "pinecone.upsert", transportOf(s.Pinecone))
 			return
 		}
 		if !decodeBounded(w, r, &req) {
@@ -318,9 +444,10 @@ func (s *ProviderServer) Handler() http.Handler {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "pinecone backend unavailable"})
 			return
 		}
+		start := time.Now()
 		out, err := s.Pinecone.Upsert(r.Context(), req)
 		if err != nil {
-			writeProviderError(w, err)
+			writeProviderErrorDiag(w, err, workerDiag{Operation: "pinecone.upsert", Transport: transportOf(s.Pinecone), Start: start})
 			return
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -329,7 +456,7 @@ func (s *ProviderServer) Handler() http.Handler {
 		var req PineconeQueryRequest
 		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "pinecone.query")
 		if err != nil {
-			writeWorkerAuthError(w, err)
+			writeWorkerAuthErrorDiag(w, err, "pinecone.query", transportOf(s.Pinecone))
 			return
 		}
 		if !decodeBounded(w, r, &req) {
@@ -349,9 +476,10 @@ func (s *ProviderServer) Handler() http.Handler {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "pinecone backend unavailable"})
 			return
 		}
+		start := time.Now()
 		out, err := s.Pinecone.Query(r.Context(), req)
 		if err != nil {
-			writeProviderError(w, err)
+			writeProviderErrorDiag(w, err, workerDiag{Operation: "pinecone.query", Transport: transportOf(s.Pinecone), Start: start})
 			return
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -360,7 +488,7 @@ func (s *ProviderServer) Handler() http.Handler {
 		var req StripeCheckoutRequest
 		claims, err := serviceClaims(r, s.Tokens, s.Replay, ProviderAudience, "stripe.checkout")
 		if err != nil {
-			writeWorkerAuthError(w, err)
+			writeWorkerAuthErrorDiag(w, err, "stripe.checkout", transportOf(s.Stripe))
 			return
 		}
 		if !decodeBounded(w, r, &req) {
@@ -374,9 +502,10 @@ func (s *ProviderServer) Handler() http.Handler {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "stripe backend unavailable"})
 			return
 		}
+		start := time.Now()
 		out, err := s.Stripe.CreateCheckout(r.Context(), req)
 		if err != nil {
-			writeProviderError(w, err)
+			writeProviderErrorDiag(w, err, workerDiag{Operation: "stripe.checkout", Transport: transportOf(s.Stripe), Start: start})
 			return
 		}
 		writeJSON(w, http.StatusOK, out)
