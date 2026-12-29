@@ -615,7 +615,7 @@ func (h *Host) handleAgentEvidenceSearch(w http.ResponseWriter, r *http.Request)
 		case errors.Is(err, app.ErrEvidenceCheckUnavailable) || unavailable:
 			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, step, domain.BlockedEvidenceCheckUnavailable, detailFor(domain.BlockedEvidenceCheckUnavailable))
 		case errors.Is(err, app.ErrNoEvidenceCandidate):
-			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepEvidenceSearching, domain.BlockedPineconeNoCandidate, "")
+			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepEvidenceSearching, domain.BlockedPineconeNoCandidate, detailFor(domain.BlockedPineconeNoCandidate))
 		case errors.Is(err, app.ErrEvidenceUnverifiable):
 			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepEvidenceVerifying, domain.BlockedBoxUnverifiable, detailFor(domain.BlockedBoxUnverifiable))
 		}

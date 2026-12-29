@@ -335,6 +335,11 @@ type EvidenceFailure struct {
 	Code      string
 	Candidate int
 	Transient bool
+	// Stale marks a discarded stale-discovery candidate: its
+	// pre-fetch metadata disagreed with the registered document.
+	// Stale candidates are never evidence and never count as
+	// permanent source failures. Always non-transient.
+	Stale bool
 	// RetryAfter is the provider's clamped minimum wait carried from
 	// the typed provider error. Zero means no hint.
 	RetryAfter time.Duration
@@ -351,6 +356,11 @@ type evidenceFailureError struct {
 	// claim cycle instead of terminal-blocking. It is never set for
 	// mixed/permanent outcomes or the draft-time re-verification path.
 	recoverable bool
+	// noEvidence marks the all-stale-discarded outcome: candidates
+	// existed but every one was discarded as stale discovery, so
+	// there is no evidence to verify. Matches
+	// ErrNoEvidenceCandidate (terminal, fail closed).
+	noEvidence bool
 }
 
 func newEvidenceFailureError(unavailable bool, failures []EvidenceFailure) error {
@@ -359,6 +369,10 @@ func newEvidenceFailureError(unavailable bool, failures []EvidenceFailure) error
 
 func newRecoverableEvidenceFailureError(failures []EvidenceFailure) error {
 	return &evidenceFailureError{unavailable: true, recoverable: true, failures: failures}
+}
+
+func newNoEvidenceFailureError(failures []EvidenceFailure) error {
+	return &evidenceFailureError{noEvidence: true, failures: failures}
 }
 
 // MaxRecoverableEvidenceCycles bounds reclaim-based evidence recovery:
@@ -385,6 +399,9 @@ func EvidenceRetryAfter(err error) time.Duration {
 	}
 	var max time.Duration
 	for _, f := range efe.failures {
+		if f.Stale {
+			continue
+		}
 		if f.RetryAfter > max {
 			max = f.RetryAfter
 		}
@@ -403,6 +420,9 @@ func (e *evidenceFailureError) Error() string {
 }
 
 func (e *evidenceFailureError) Is(target error) bool {
+	if e.noEvidence {
+		return target == ErrNoEvidenceCandidate
+	}
 	if e.unavailable {
 		return target == ErrEvidenceCheckUnavailable
 	}
@@ -433,6 +453,10 @@ func summarizeEvidenceFailures(failures []EvidenceFailure) string {
 	parts := make([]string, 0, n)
 	for i := 0; i < n; i++ {
 		f := failures[i]
+		if f.Stale {
+			parts = append(parts, fmt.Sprintf("c%d:stale/%s/%s", f.Candidate, f.Stage, f.Code))
+			continue
+		}
 		parts = append(parts, fmt.Sprintf("c%d:%s/%s", f.Candidate, f.Stage, f.Code))
 	}
 	summary := strings.Join(parts, ",")
@@ -616,23 +640,44 @@ func (s *Service) SearchEvidence(ctx context.Context, db store.DB, tenantID, run
 	}
 	if len(verified) == 0 {
 		_ = store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceVerifying, "blocked", "no Box-verifiable evidence")
-		// Strict transient-only recovery: recoverable only when EVERY
-		// candidate failure is transient. Any permanent failure
-		// (version/hash/passage/registration) mixed in blocks
-		// terminally as unverifiable, immediately.
-		allTransient := len(failures) > 0
+		// Outcome algebra (prompt19 ruling 2): stale discards are
+		// discovery artifacts, not failures. Recovery requires at
+		// least one transient failure and zero genuine permanent
+		// source-verification failures; all-stale is no-evidence.
+		hasTransient, hasPermanent, allStale := false, false, len(failures) > 0
 		for _, f := range failures {
-			if !f.Transient {
-				allTransient = false
-				break
+			if f.Stale {
+				continue
+			}
+			allStale = false
+			if f.Transient {
+				hasTransient = true
+			} else {
+				hasPermanent = true
 			}
 		}
-		if allTransient {
+		if allStale {
+			return nil, newNoEvidenceFailureError(failures)
+		}
+		if hasPermanent {
+			return nil, newEvidenceFailureError(false, failures)
+		}
+		if hasTransient {
 			return nil, newRecoverableEvidenceFailureError(failures)
 		}
 		return nil, newEvidenceFailureError(false, failures)
 	}
-	if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceVerifying, "completed", fmt.Sprintf("%d verified", len(verified))); err != nil {
+	completedDetail := fmt.Sprintf("%d verified", len(verified))
+	var staleFailures []EvidenceFailure
+	for _, f := range failures {
+		if f.Stale {
+			staleFailures = append(staleFailures, f)
+		}
+	}
+	if len(staleFailures) > 0 {
+		completedDetail = fmt.Sprintf("%d verified (%d stale discarded: %s)", len(verified), len(staleFailures), summarizeEvidenceFailures(staleFailures))
+	}
+	if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepEvidenceVerifying, "completed", completedDetail); err != nil {
 		return nil, err
 	}
 	return verified, nil
@@ -676,18 +721,25 @@ func (s *Service) verifyCandidateForRun(ctx context.Context, db store.DB, tenant
 	fail := func(stage, code string, transient bool) (domain.EvidenceRef, *EvidenceFailure, error) {
 		return domain.EvidenceRef{}, &EvidenceFailure{Stage: stage, Code: code, Transient: transient}, nil
 	}
+	// failStale discards a pre-fetch candidate whose metadata disagrees
+	// with the registered document: a stale discovery artifact, not a
+	// source-verification failure (prompt19 ruling 2). The candidate
+	// is never fetched and never becomes evidence.
+	failStale := func(stage, code string) (domain.EvidenceRef, *EvidenceFailure, error) {
+		return domain.EvidenceRef{}, &EvidenceFailure{Stage: stage, Code: code, Stale: true}, nil
+	}
 	if tenantRoot == "" {
 		return fail("box_validation", "tenant_root_missing", false)
 	}
 	doc, ok := docs[cand.DocumentID]
 	if !ok || doc.TenantID != tenantID || !doc.Verified {
-		return fail("box_validation", "document_unregistered", false)
+		return failStale("box_validation", "document_unregistered")
 	}
 	if cand.BoxFileID != doc.BoxFileID || cand.BoxVersionID != doc.BoxVersionID {
-		return fail("box_validation", "version_mismatch", false)
+		return failStale("box_validation", "version_mismatch")
 	}
 	if cand.ContentHash == "" || cand.ContentHash != doc.ContentHash {
-		return fail("box_validation", "hash_mismatch", false)
+		return failStale("box_validation", "hash_mismatch")
 	}
 	if cand.Page < 1 || strings.TrimSpace(cand.Text) == "" || strings.TrimSpace(cand.Section) == "" {
 		return fail("passage_validation", "missing_metadata", false)

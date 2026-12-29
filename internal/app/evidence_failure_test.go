@@ -91,6 +91,41 @@ func TestEvidenceFailureRecoverableSemantics(t *testing.T) {
 	}
 }
 
+// Stale discards render distinctly, map to the no-evidence sentinel
+// only in the all-stale outcome, are never recoverable, and never
+// contribute a Retry-After lease extension.
+func TestEvidenceStaleSemantics(t *testing.T) {
+	noEv := newNoEvidenceFailureError([]EvidenceFailure{
+		{Stage: "box_validation", Code: "version_mismatch", Candidate: 4, Stale: true},
+	})
+	if !errors.Is(noEv, ErrNoEvidenceCandidate) {
+		t.Fatal("all-stale error must match ErrNoEvidenceCandidate")
+	}
+	if errors.Is(noEv, ErrEvidenceCheckUnavailable) || errors.Is(noEv, ErrEvidenceUnverifiable) {
+		t.Fatal("all-stale error must not match unavailable/unverifiable sentinels")
+	}
+	if EvidenceRecoverable(noEv) {
+		t.Fatal("all-stale error must not be recoverable")
+	}
+	summary := SummarizeEvidenceFailures([]EvidenceFailure{
+		{Stage: "box_fetch", Code: "upstream_http_5xx", Candidate: 1, Transient: true},
+		{Stage: "box_validation", Code: "version_mismatch", Candidate: 4, Stale: true},
+	})
+	if !strings.Contains(summary, "c1:box_fetch/upstream_http_5xx") {
+		t.Fatalf("summary missing transient entry: %q", summary)
+	}
+	if !strings.Contains(summary, "c4:stale/box_validation/version_mismatch") {
+		t.Fatalf("summary missing stale marker: %q", summary)
+	}
+	mixed := newRecoverableEvidenceFailureError([]EvidenceFailure{
+		{Stage: "box_validation", Code: "version_mismatch", Candidate: 4, Stale: true, RetryAfter: time.Minute},
+		{Stage: "box_fetch", Code: "upstream_http_429", Candidate: 1, Transient: true, RetryAfter: 3 * time.Second},
+	})
+	if got := EvidenceRetryAfter(mixed); got != 3*time.Second {
+		t.Fatalf("EvidenceRetryAfter = %v, want 3s (stale entries excluded)", got)
+	}
+}
+
 func TestSummarizeEvidenceFailuresBounded(t *testing.T) {
 	var failures []EvidenceFailure
 	for i := 1; i <= 20; i++ {

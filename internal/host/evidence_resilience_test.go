@@ -23,18 +23,22 @@ import (
 // set, then delegates to the real local Box. Call counting supports
 // dedup assertions.
 type stubBoxOps struct {
-	mu         sync.Mutex
-	fail       bool
-	status     int
-	retryAfter time.Duration
-	real       *providers.LocalBoxOps
-	calls      int
+	mu           sync.Mutex
+	fail         bool
+	failFiles    map[string]bool
+	corruptFiles map[string]bool
+	status       int
+	retryAfter   time.Duration
+	real         *providers.LocalBoxOps
+	calls        int
 }
 
 func (s *stubBoxOps) Verify(ctx context.Context, req providers.BoxVerifyRequest) (providers.BoxVerifyResponse, error) {
 	s.mu.Lock()
 	s.calls++
-	fail, status, retryAfter := s.fail, s.status, s.retryAfter
+	fail := s.fail || s.failFiles[req.BoxFileID]
+	corrupt := s.corruptFiles[req.BoxFileID]
+	status, retryAfter := s.status, s.retryAfter
 	s.mu.Unlock()
 	if fail {
 		if status == 0 {
@@ -44,7 +48,29 @@ func (s *stubBoxOps) Verify(ctx context.Context, req providers.BoxVerifyRequest)
 			Op: "box.metadata", Status: status, Body: "SENTINEL-DETAIL", RetryAfter: retryAfter,
 		}
 	}
-	return s.real.Verify(ctx, req)
+	resp, err := s.real.Verify(ctx, req)
+	if err == nil && corrupt {
+		resp.PageTexts = []string{"unrelated corrupted content"}
+	}
+	return resp, err
+}
+
+func (s *stubBoxOps) setFailFile(fileID string, fail bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failFiles == nil {
+		s.failFiles = map[string]bool{}
+	}
+	s.failFiles[fileID] = fail
+}
+
+func (s *stubBoxOps) setCorruptFile(fileID string, corrupt bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.corruptFiles == nil {
+		s.corruptFiles = map[string]bool{}
+	}
+	s.corruptFiles[fileID] = corrupt
 }
 
 func (s *stubBoxOps) UploadIndex(ctx context.Context, req providers.BoxUploadIndexRequest) (providers.BoxUploadIndexResponse, error) {
@@ -110,14 +136,18 @@ func swapProviderOps(t *testing.T, gw *goldenWorld, boxOps providers.BoxOps, pin
 }
 
 func cannedCandidates(t *testing.T, gw *goldenWorld, n int) []providers.PineconeCandidate {
+	return cannedCandidatesForDoc(t, gw, 0, n)
+}
+
+func cannedCandidatesForDoc(t *testing.T, gw *goldenWorld, docIdx, n int) []providers.PineconeCandidate {
 	t.Helper()
 	docs := evidence.DocumentsFromScenario(gw.scenario)
-	if len(docs) == 0 {
-		t.Fatal("scenario has no documents")
+	if len(docs) <= docIdx {
+		t.Fatalf("scenario docs = %d, want > docIdx %d", len(docs), docIdx)
 	}
-	chunks := evidence.DemoChunks(docs[0])
+	chunks := evidence.DemoChunks(docs[docIdx])
 	if len(chunks) < n {
-		t.Fatalf("scenario doc 0 chunks = %d, want >= %d", len(chunks), n)
+		t.Fatalf("scenario doc %d chunks = %d, want >= %d", docIdx, len(chunks), n)
 	}
 	out := make([]providers.PineconeCandidate, 0, n)
 	for _, rec := range chunks[:n] {
@@ -254,18 +284,23 @@ func TestEvidenceTransientBoundThreeRecoverableFourthTerminal(t *testing.T) {
 	}
 }
 
-// Mixed transient + permanent with zero verified blocks IMMEDIATELY
-// (no recoverable cycle): candidate 1 hits transient Box 503,
-// candidate 2 is a stale version (permanent pre-fetch rejection).
+// Genuine mixed failure with zero verified blocks IMMEDIATELY (no
+// recoverable cycle): candidate 1 (doc-sow) hits transient Box 503;
+// candidate 2 (doc-rate) fetches successfully but its passage does
+// not match the fetched content — a post-fetch permanent
+// source-verification failure. (A pre-fetch version mismatch is now
+// stale discovery, covered by the stale tests below.)
 func TestEvidenceMixedFailuresBlockImmediately(t *testing.T) {
 	gw := newGoldenWorld(t)
 	gw.host.Cfg.AgentPollTimeout = 120 * time.Millisecond
 	ctx := context.Background()
 	corrSeedReceiver(t, gw)
-	cands := cannedCandidates(t, gw, 2)
-	cands[1].BoxVersionID += "-stale"
-	stub := &stubBoxOps{fail: true, status: 503, real: gw.box}
-	swapProviderOps(t, gw, stub, &cannedPineconeOps{candidates: cands})
+	candA := cannedCandidatesForDoc(t, gw, 0, 1)[0]
+	candB := cannedCandidatesForDoc(t, gw, 1, 1)[0]
+	stub := &stubBoxOps{real: gw.box}
+	stub.setFailFile(candA.BoxFileID, true)
+	stub.setCorruptFile(candB.BoxFileID, true)
+	swapProviderOps(t, gw, stub, &cannedPineconeOps{candidates: []providers.PineconeCandidate{candA, candB}})
 	runID := corrRequestRun(t, gw, "req-ev-mixed")
 	ag, assign := pollRun(t, gw, runID)
 	if _, err := ag.ExecuteRun(ctx, assign); err == nil {
@@ -273,6 +308,9 @@ func TestEvidenceMixedFailuresBlockImmediately(t *testing.T) {
 	}
 	if status, code := runStatusCode(t, gw, runID); status != domain.RunFailed || code != domain.BlockedBoxUnverifiable {
 		t.Fatalf("run = %s/%s, want failed/%s (mixed blocks as unverifiable)", status, code, domain.BlockedBoxUnverifiable)
+	}
+	if detail := evidenceEventDetail(t, gw, runID, "blocked"); !strings.Contains(detail, "passage_mismatch") || !strings.Contains(detail, "upstream_http_5xx") {
+		t.Fatalf("blocked detail = %q, want typed passage_mismatch + upstream_http_5xx", detail)
 	}
 	if n := evidenceEventCount(t, gw, runID, "failed"); n != 0 {
 		t.Fatalf("evidence failed events = %d, want 0 (mixed must not record a recoverable cycle)", n)
@@ -382,5 +420,134 @@ func TestEvidencePineconePermanentFailureTerminal(t *testing.T) {
 	again, err := corrAgent(t, gw).Poll(ctx)
 	if err != nil || again != nil {
 		t.Fatalf("poll after permanent Pinecone failure = %+v, %v; want nil,nil", again, err)
+	}
+}
+
+// Stale discovery must not defeat transient recovery (prompt19
+// ruling 2; the live candidate shape): candidate 1 valid but Box
+// 503 transient, candidate 2 stale version (discarded). Cycle 1
+// records a recoverable failed cycle carrying both classifications;
+// cycle 2 (Box recovered) completes the same run.
+func TestEvidenceStaleCandidateDoesNotDefeatTransientRecovery(t *testing.T) {
+	gw := newGoldenWorld(t)
+	ctx := context.Background()
+	corrSeedReceiver(t, gw)
+	cands := cannedCandidates(t, gw, 2)
+	cands[1].BoxVersionID += "-stale"
+	stub := &stubBoxOps{real: gw.box}
+	stub.setFailFile(cands[0].BoxFileID, true)
+	swapProviderOps(t, gw, stub, &cannedPineconeOps{candidates: cands})
+	runID := corrRequestRun(t, gw, "req-ev-stale-transient")
+	ag, assign := pollRun(t, gw, runID)
+	if _, err := ag.ExecuteRun(ctx, assign); err == nil {
+		t.Fatal("ExecuteRun with transient Box 503 succeeded")
+	}
+	if status, _ := runStatusCode(t, gw, runID); status == domain.RunFailed {
+		t.Fatal("transient+stale evidence failure terminally failed the run")
+	}
+	if n := evidenceEventCount(t, gw, runID, "failed"); n != 1 {
+		t.Fatalf("evidence failed events = %d, want 1 recoverable cycle", n)
+	}
+	if n := evidenceEventCount(t, gw, runID, "blocked"); n != 0 {
+		t.Fatalf("evidence blocked events = %d, want 0", n)
+	}
+	detail := evidenceEventDetail(t, gw, runID, "failed")
+	if !strings.Contains(detail, "upstream_http_5xx") || !strings.Contains(detail, "stale/box_validation/version_mismatch") {
+		t.Fatalf("transient detail = %q, want typed 5xx + stale marker", detail)
+	}
+	stub.setFailFile(cands[0].BoxFileID, false)
+	expireRunLease(t, gw, runID)
+	ag2, assign2 := pollRun(t, gw, runID)
+	if _, err := ag2.ExecuteRun(ctx, assign2); err != nil {
+		t.Fatalf("reclaimed ExecuteRun after Box recovery: %v", err)
+	}
+	if status, _ := runStatusCode(t, gw, runID); status == domain.RunFailed {
+		t.Fatal("recovered run ended failed")
+	}
+}
+
+// All candidates stale-discarded: terminal no-evidence fail-closed,
+// no recoverable cycles.
+func TestEvidenceAllStaleCandidatesFailClosedNoEvidence(t *testing.T) {
+	gw := newGoldenWorld(t)
+	gw.host.Cfg.AgentPollTimeout = 120 * time.Millisecond
+	ctx := context.Background()
+	corrSeedReceiver(t, gw)
+	cands := cannedCandidates(t, gw, 2)
+	cands[0].BoxVersionID += "-stale"
+	cands[1].BoxVersionID += "-stale"
+	swapProviderOps(t, gw, nil, &cannedPineconeOps{candidates: cands})
+	runID := corrRequestRun(t, gw, "req-ev-allstale")
+	ag, assign := pollRun(t, gw, runID)
+	if _, err := ag.ExecuteRun(ctx, assign); err == nil {
+		t.Fatal("ExecuteRun with all-stale candidates succeeded")
+	}
+	if status, code := runStatusCode(t, gw, runID); status != domain.RunFailed || code != domain.BlockedPineconeNoCandidate {
+		t.Fatalf("run = %s/%s, want failed/%s (all-stale = no evidence)", status, code, domain.BlockedPineconeNoCandidate)
+	}
+	if n := evidenceEventCount(t, gw, runID, "failed"); n != 0 {
+		t.Fatalf("evidence failed events = %d, want 0 (all-stale must not cycle recoverably)", n)
+	}
+	if detail := evidenceEventDetail(t, gw, runID, "blocked"); !strings.Contains(detail, "stale/box_validation/version_mismatch") {
+		t.Fatalf("blocked detail = %q, want stale diagnostic", detail)
+	}
+}
+
+// Pinecone succeeds with zero candidates and zero failures: terminal
+// no-evidence, never a recoverable provider-outage cycle
+// (prompt19 approval clarification 2).
+func TestEvidenceZeroCandidatesTerminalNoEvidence(t *testing.T) {
+	gw := newGoldenWorld(t)
+	gw.host.Cfg.AgentPollTimeout = 120 * time.Millisecond
+	ctx := context.Background()
+	corrSeedReceiver(t, gw)
+	swapProviderOps(t, gw, nil, &cannedPineconeOps{candidates: nil})
+	runID := corrRequestRun(t, gw, "req-ev-zerocand")
+	ag, assign := pollRun(t, gw, runID)
+	if _, err := ag.ExecuteRun(ctx, assign); err == nil {
+		t.Fatal("ExecuteRun with zero candidates succeeded")
+	}
+	if status, code := runStatusCode(t, gw, runID); status != domain.RunFailed || code != domain.BlockedPineconeNoCandidate {
+		t.Fatalf("run = %s/%s, want failed/%s (zero candidates = no evidence)", status, code, domain.BlockedPineconeNoCandidate)
+	}
+	if n := evidenceEventCount(t, gw, runID, "failed"); n != 0 {
+		t.Fatalf("evidence failed events = %d, want 0", n)
+	}
+	again, err := corrAgent(t, gw).Poll(ctx)
+	if err != nil || again != nil {
+		t.Fatalf("poll after zero-candidate block = %+v, %v; want nil,nil", again, err)
+	}
+}
+
+// Successful search with a stale discard: refs exclude the stale
+// candidate, the stale doc is never fetched, and the completed
+// event carries the discard diagnostic.
+func TestEvidenceSuccessRecordsStaleDiagnostic(t *testing.T) {
+	gw := newGoldenWorld(t)
+	ctx := context.Background()
+	corrSeedReceiver(t, gw)
+	cands := cannedCandidates(t, gw, 2)
+	cands[1].BoxVersionID += "-stale"
+	stub := &stubBoxOps{real: gw.box}
+	swapProviderOps(t, gw, stub, &cannedPineconeOps{candidates: cands})
+	runID := corrRequestRun(t, gw, "req-ev-stale-success")
+	_, _ = pollRun(t, gw, runID)
+	var refs []domain.EvidenceRef
+	if err := store.InTenantTx(ctx, gw.host.Pool, DemoTenantID, func(db store.DB) error {
+		var serr error
+		refs, serr = gw.host.Service.SearchEvidence(ctx, db, DemoTenantID, runID, "stale probe")
+		return serr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) != 1 {
+		t.Fatalf("verified refs = %d, want 1 (stale candidate excluded)", len(refs))
+	}
+	if calls := stub.callCount(); calls != 1 {
+		t.Fatalf("box verify calls = %d, want 1 (stale candidate never fetched)", calls)
+	}
+	detail := evidenceEventDetail(t, gw, runID, "completed")
+	if !strings.Contains(detail, "stale discarded") || !strings.Contains(detail, "c2:stale/box_validation/version_mismatch") {
+		t.Fatalf("completed detail = %q, want stale discard diagnostic", detail)
 	}
 }
