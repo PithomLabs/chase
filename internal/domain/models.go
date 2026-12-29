@@ -199,13 +199,18 @@ type GmailConnection struct {
 }
 
 type GmailMessageRef struct {
-	ID              string    `json:"id"`
-	ThreadID        string    `json:"thread_id"`
-	From            string    `json:"from"`
-	To              string    `json:"to"`
-	Subject         string    `json:"subject"`
-	Snippet         string    `json:"snippet"`
-	RFC822MessageID string    `json:"rfc822_message_id,omitempty"`
+	ID              string `json:"id"`
+	ThreadID        string `json:"thread_id"`
+	From            string `json:"from"`
+	To              string `json:"to"`
+	Subject         string `json:"subject"`
+	Snippet         string `json:"snippet"`
+	RFC822MessageID string `json:"rfc822_message_id,omitempty"`
+	// LogicalThreadID is the application-level corpus conversation
+	// identity (authoritative corpus delivery records only); the
+	// provider ThreadID above remains provenance and is preserved.
+	LogicalThreadID string    `json:"logical_thread_id,omitempty"`
+	CorpusSeq       int       `json:"corpus_seq,omitempty"`
 	ReceivedAt      time.Time `json:"received_at"`
 }
 

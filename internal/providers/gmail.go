@@ -502,39 +502,83 @@ func (g *HTTPGmailReader) do(ctx context.Context, method, path string, query str
 	return raw, nil
 }
 
-func (g *HTTPGmailReader) ListRecent(ctx context.Context, query string, max int) ([]GmailMessage, error) {
-	if max <= 0 || max > 100 {
-		max = 25
+// GmailFetchFailure records one message whose individual fetch
+// failed during a listing sync. The message stays retry-eligible:
+// callers record it and retry by ID on the next sync.
+type GmailFetchFailure struct {
+	ID    string
+	Class string
+}
+
+func classifyGmailFetchError(err error) string {
+	var pe *ProviderHTTPError
+	if errors.As(err, &pe) {
+		return fmt.Sprintf("http_%d", pe.Status)
 	}
-	q := "maxResults=" + fmt.Sprint(max)
-	if query != "" {
-		q += "&q=" + urlQueryEscape(query)
+	return classifyTransportError(err)
+}
+
+// ListRecentDetailed paginates the Gmail message list to completion
+// (up to maxTotal) and fetches each message. Individual fetch
+// failures are collected (never aborting the batch) and returned
+// for caller-side retry recording.
+func (g *HTTPGmailReader) ListRecentDetailed(ctx context.Context, query string, maxTotal int) ([]GmailMessage, []GmailFetchFailure, error) {
+	if maxTotal <= 0 {
+		maxTotal = 100
 	}
-	raw, err := g.do(ctx, http.MethodGet, "/gmail/v1/users/me/messages", q)
-	if err != nil {
-		return nil, err
+	if maxTotal > 500 {
+		maxTotal = 500
 	}
-	var list struct {
-		Messages []struct {
-			ID       string `json:"id"`
-			ThreadID string `json:"threadId"`
-		} `json:"messages"`
-	}
-	if err := json.Unmarshal(raw, &list); err != nil {
-		return nil, err
-	}
-	out := make([]GmailMessage, 0, len(list.Messages))
-	for _, m := range list.Messages {
-		msg, err := g.Get(ctx, m.ID)
+	var out []GmailMessage
+	var failed []GmailFetchFailure
+	pageToken := ""
+	for len(out)+len(failed) < maxTotal {
+		q := "maxResults=100"
+		if pageToken != "" {
+			q += "&pageToken=" + urlQueryEscape(pageToken)
+		}
+		if query != "" {
+			q += "&q=" + urlQueryEscape(query)
+		}
+		raw, err := g.do(ctx, http.MethodGet, "/gmail/v1/users/me/messages", q)
 		if err != nil {
-			return nil, err
+			return out, failed, err
 		}
-		if msg.ThreadID == "" {
-			msg.ThreadID = m.ThreadID
+		var list struct {
+			Messages []struct {
+				ID       string `json:"id"`
+				ThreadID string `json:"threadId"`
+			} `json:"messages"`
+			NextPageToken string `json:"nextPageToken"`
 		}
-		out = append(out, msg)
+		if err := json.Unmarshal(raw, &list); err != nil {
+			return out, failed, err
+		}
+		for _, m := range list.Messages {
+			if len(out)+len(failed) >= maxTotal {
+				break
+			}
+			msg, gerr := g.Get(ctx, m.ID)
+			if gerr != nil {
+				failed = append(failed, GmailFetchFailure{ID: m.ID, Class: classifyGmailFetchError(gerr)})
+				continue
+			}
+			if msg.ThreadID == "" {
+				msg.ThreadID = m.ThreadID
+			}
+			out = append(out, msg)
+		}
+		if list.NextPageToken == "" {
+			break
+		}
+		pageToken = list.NextPageToken
 	}
-	return out, nil
+	return out, failed, nil
+}
+
+func (g *HTTPGmailReader) ListRecent(ctx context.Context, query string, max int) ([]GmailMessage, error) {
+	msgs, _, err := g.ListRecentDetailed(ctx, query, max)
+	return msgs, err
 }
 
 func (g *HTTPGmailReader) Get(ctx context.Context, id string) (GmailMessage, error) {

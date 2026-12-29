@@ -201,14 +201,16 @@ type GmailMessageFull struct {
 func InsertGmailMessage(ctx context.Context, e Execer, tenantID string, m GmailMessageFull) error {
 	_, err := e.Exec(ctx, `
 INSERT INTO chase_gmail_messages
-(tenant_id, id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at, client_id, invoice_id, rfc822_message_id)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+(tenant_id, id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at, client_id, invoice_id, rfc822_message_id, logical_thread_id, corpus_seq)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 ON CONFLICT (tenant_id, id) DO UPDATE SET
   client_id = CASE WHEN EXCLUDED.client_id <> '' THEN EXCLUDED.client_id ELSE chase_gmail_messages.client_id END,
   invoice_id = CASE WHEN EXCLUDED.invoice_id <> '' THEN EXCLUDED.invoice_id ELSE chase_gmail_messages.invoice_id END,
-  rfc822_message_id = CASE WHEN EXCLUDED.rfc822_message_id <> '' THEN EXCLUDED.rfc822_message_id ELSE chase_gmail_messages.rfc822_message_id END`,
+  rfc822_message_id = CASE WHEN EXCLUDED.rfc822_message_id <> '' THEN EXCLUDED.rfc822_message_id ELSE chase_gmail_messages.rfc822_message_id END,
+  logical_thread_id = CASE WHEN EXCLUDED.logical_thread_id <> '' THEN EXCLUDED.logical_thread_id ELSE chase_gmail_messages.logical_thread_id END,
+  corpus_seq = CASE WHEN EXCLUDED.corpus_seq <> 0 THEN EXCLUDED.corpus_seq ELSE chase_gmail_messages.corpus_seq END`,
 		tenantID, m.ID, m.ThreadID, m.From, m.To, m.Subject, m.Snippet, m.BodyText,
-		m.ReceivedAt, m.ClientID, m.InvoiceID, m.RFC822MessageID)
+		m.ReceivedAt, m.ClientID, m.InvoiceID, m.RFC822MessageID, m.LogicalThreadID, m.CorpusSeq)
 	return err
 }
 
@@ -217,9 +219,14 @@ func ListGmailMessagesForCase(ctx context.Context, q Queryer, tenantID, clientID
 		limit = 50
 	}
 	rows, err := q.Query(ctx, `
-SELECT id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at, rfc822_message_id
+SELECT id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at, rfc822_message_id, logical_thread_id, corpus_seq
 FROM chase_gmail_messages
-WHERE tenant_id = $1 AND client_id = $2 AND (invoice_id = $3 OR invoice_id = '')
+WHERE tenant_id = $1 AND (
+  (client_id = $2 AND (invoice_id = $3 OR invoice_id = ''))
+  OR (logical_thread_id <> '' AND EXISTS (
+    SELECT 1 FROM chase_gmail_messages b
+    WHERE b.tenant_id = $1 AND b.client_id = $2 AND b.invoice_id = $3
+      AND b.logical_thread_id = chase_gmail_messages.logical_thread_id)))
 ORDER BY received_at DESC LIMIT $4`, tenantID, clientID, invoiceID, limit)
 	if err != nil {
 		return nil, err
@@ -229,7 +236,7 @@ ORDER BY received_at DESC LIMIT $4`, tenantID, clientID, invoiceID, limit)
 	for rows.Next() {
 		var m GmailMessageFull
 		if err := rows.Scan(&m.ID, &m.ThreadID, &m.From, &m.To, &m.Subject, &m.Snippet,
-			&m.BodyText, &m.ReceivedAt, &m.RFC822MessageID); err != nil {
+			&m.BodyText, &m.ReceivedAt, &m.RFC822MessageID, &m.LogicalThreadID, &m.CorpusSeq); err != nil {
 			return nil, err
 		}
 		m.ClientID, m.InvoiceID = clientID, invoiceID
@@ -243,7 +250,7 @@ func ListGmailMessages(ctx context.Context, q Queryer, tenantID string, limit in
 		limit = 50
 	}
 	rows, err := q.Query(ctx, `
-SELECT id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at, rfc822_message_id
+SELECT id, thread_id, from_addr, to_addr, subject, snippet, body_text, received_at, rfc822_message_id, logical_thread_id, corpus_seq
 FROM chase_gmail_messages WHERE tenant_id = $1 ORDER BY received_at DESC LIMIT $2`, tenantID, limit)
 	if err != nil {
 		return nil, err
@@ -253,7 +260,7 @@ FROM chase_gmail_messages WHERE tenant_id = $1 ORDER BY received_at DESC LIMIT $
 	for rows.Next() {
 		var m GmailMessageFull
 		if err := rows.Scan(&m.ID, &m.ThreadID, &m.From, &m.To, &m.Subject,
-			&m.Snippet, &m.BodyText, &m.ReceivedAt, &m.RFC822MessageID); err != nil {
+			&m.Snippet, &m.BodyText, &m.ReceivedAt, &m.RFC822MessageID, &m.LogicalThreadID, &m.CorpusSeq); err != nil {
 			return nil, err
 		}
 		out = append(out, m)

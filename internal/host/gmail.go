@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/mail"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -96,8 +97,20 @@ func (h *Host) gmailAccessTokenForRole(ctx context.Context, tenantID, role strin
 	return doc.AccessToken, nil
 }
 
-// SyncGmail fetches bounded Gmail messages through Core's Gmail extension and
-// stores them as correspondence. This is separate from approved Gmail sending.
+// gmailSyncReader abstracts the Gmail listing/fetch surface used by
+// sync (production: HTTPGmailReader; tests: fakes).
+type gmailSyncReader interface {
+	Get(ctx context.Context, id string) (providers.GmailMessage, error)
+	ListRecentDetailed(ctx context.Context, query string, maxTotal int) ([]providers.GmailMessage, []providers.GmailFetchFailure, error)
+}
+
+// SyncGmail fetches Gmail messages through Core's Gmail extension and
+// stores them as correspondence. This is separate from approved
+// customer sending. Listing paginates to completion (bounded cap);
+// per-message fetch failures are recorded and retried next sync —
+// never silently dropped. Messages are grouped by authoritative
+// logical corpus thread when a delivery record exists, otherwise by
+// provider thread ID (provider IDs are always preserved verbatim).
 func (h *Host) SyncGmail(ctx context.Context, tenantID string) (int, error) {
 	access, err := h.gmailAccessToken(ctx, tenantID)
 	if err != nil {
@@ -108,60 +121,165 @@ func (h *Host) SyncGmail(ctx context.Context, tenantID string) (int, error) {
 		Client:  &http.Client{Timeout: 20 * time.Second},
 		Token:   func(context.Context) (string, error) { return access, nil },
 	}
-	msgs, err := reader.ListRecent(ctx, "", 25)
+	return h.syncGmailWithReader(ctx, reader, tenantID)
+}
+
+func syncFailureClass(err error) string {
+	var pe *providers.ProviderHTTPError
+	if errors.As(err, &pe) {
+		return fmt.Sprintf("http_%d", pe.Status)
+	}
+	return "fetch_failed"
+}
+
+func (h *Host) syncGmailWithReader(ctx context.Context, reader gmailSyncReader, tenantID string) (int, error) {
+	// Phase R: retry previously failed fetches first (by ID).
+	var retryIDs []string
+	if err := store.InTenantReadTx(ctx, h.Pool, tenantID, func(db store.DB) error {
+		var lerr error
+		retryIDs, lerr = store.ListGmailSyncFailureIDs(ctx, db, tenantID, 100)
+		return lerr
+	}); err != nil {
+		return 0, err
+	}
+	var msgs []providers.GmailMessage
+	var failures []providers.GmailFetchFailure
+	seen := map[string]bool{}
+	for _, id := range retryIDs {
+		m, gerr := reader.Get(ctx, id)
+		if gerr != nil {
+			failures = append(failures, providers.GmailFetchFailure{ID: id, Class: syncFailureClass(gerr)})
+			continue
+		}
+		if !seen[m.ID] {
+			seen[m.ID] = true
+			msgs = append(msgs, m)
+		}
+	}
+	listed, listedFailures, err := reader.ListRecentDetailed(ctx, "", 500)
 	if err != nil {
 		return 0, err
 	}
+	for _, m := range listed {
+		if !seen[m.ID] {
+			seen[m.ID] = true
+			msgs = append(msgs, m)
+		}
+	}
+	failures = append(failures, listedFailures...)
+
 	if err := store.InTenantTx(ctx, h.Pool, tenantID, func(db store.DB) error {
 		candidates, err := store.ListCaseCandidates(ctx, db, tenantID)
 		if err != nil {
 			return err
 		}
-		threads := map[string][]providers.GmailMessage{}
+		type threadGroup struct {
+			logical string
+			msgs    []providers.GmailMessage
+			fulls   []store.GmailMessageFull
+		}
+		groups := map[string]*threadGroup{}
+		var groupKeys []string
 		for _, m := range msgs {
 			threadID := strings.TrimSpace(m.ThreadID)
 			if threadID == "" {
 				threadID = m.ID
 			}
-			threads[threadID] = append(threads[threadID], m)
-		}
-		bindings := map[string]*store.GmailThreadBinding{}
-		for threadID, threadMsgs := range threads {
-			b, berr := store.GetGmailThreadBinding(ctx, db, tenantID, threadID)
-			if berr != nil {
-				return berr
+			m.ThreadID = threadID
+			logical, seq, hasLogical := store.CorpusLogicalForGmailMessage(ctx, db, tenantID, m.ID)
+			key := "provider:" + threadID
+			if hasLogical {
+				key = "logical:" + logical
 			}
-			if b == nil {
-				if cand, ok := h.matchCaseThread(threadMsgs, candidates); ok {
-					now := time.Now().UTC()
-					b = &store.GmailThreadBinding{
-						TenantID: tenantID, ThreadID: threadID,
-						ClientID: cand.ClientID, InvoiceID: cand.InvoiceID,
-						BindingSource: "config", ConfirmedAt: &now,
-					}
-					if err := store.BindGmailThread(ctx, db, *b); err != nil {
-						return err
-					}
-				}
+			g, ok := groups[key]
+			if !ok {
+				g = &threadGroup{logical: logical}
+				groups[key] = g
+				groupKeys = append(groupKeys, key)
 			}
-			if b != nil {
-				bindings[threadID] = b
-			}
-		}
-		for _, m := range msgs {
-			threadID := strings.TrimSpace(m.ThreadID)
-			if threadID == "" {
-				threadID = m.ID
-			}
+			g.msgs = append(g.msgs, m)
 			full := store.GmailMessageFull{
 				GmailMessageRef: domainGmailRef(m),
 				BodyText:        m.Body,
 			}
-			if b := bindings[threadID]; b != nil {
-				full.ClientID = b.ClientID
-				full.InvoiceID = b.InvoiceID
+			if hasLogical {
+				full.LogicalThreadID = logical
+				full.CorpusSeq = seq
 			}
-			if err := store.InsertGmailMessage(ctx, db, tenantID, full); err != nil {
+			g.fulls = append(g.fulls, full)
+		}
+		sort.Strings(groupKeys)
+		bindings := map[string]*store.GmailThreadBinding{} // provider thread -> binding
+		for _, key := range groupKeys {
+			g := groups[key]
+			providerThreads := map[string]bool{}
+			for _, m := range g.msgs {
+				providerThreads[m.ThreadID] = true
+			}
+			var groupBinding *store.GmailThreadBinding
+			for pt := range providerThreads {
+				b, berr := store.GetGmailThreadBinding(ctx, db, tenantID, pt)
+				if berr != nil {
+					return berr
+				}
+				if b != nil {
+					bindings[pt] = b
+					if groupBinding == nil {
+						groupBinding = b
+					}
+				}
+			}
+			if groupBinding == nil {
+				if cand, ok := h.matchCaseThread(g.msgs, candidates); ok {
+					now := time.Now().UTC()
+					for pt := range providerThreads {
+						b := &store.GmailThreadBinding{
+							TenantID: tenantID, ThreadID: pt,
+							ClientID: cand.ClientID, InvoiceID: cand.InvoiceID,
+							BindingSource: "config", ConfirmedAt: &now,
+						}
+						if err := store.BindGmailThread(ctx, db, *b); err != nil {
+							return err
+						}
+						bindings[pt] = b
+					}
+					groupBinding = bindings[firstProviderThread(g.msgs)]
+				}
+			}
+			// Logical siblings inherit the group binding for case
+			// association; a provider thread bound to a different
+			// case keeps its own binding (per-thread precedence).
+			for i := range g.fulls {
+				pt := g.msgs[i].ThreadID
+				if b := bindings[pt]; b != nil {
+					g.fulls[i].ClientID = b.ClientID
+					g.fulls[i].InvoiceID = b.InvoiceID
+				} else if groupBinding != nil {
+					g.fulls[i].ClientID = groupBinding.ClientID
+					g.fulls[i].InvoiceID = groupBinding.InvoiceID
+				}
+			}
+		}
+		inserted := map[string]bool{}
+		for _, key := range groupKeys {
+			for _, full := range groups[key].fulls {
+				if inserted[full.ID] {
+					continue
+				}
+				inserted[full.ID] = true
+				if err := store.InsertGmailMessage(ctx, db, tenantID, full); err != nil {
+					return err
+				}
+				if err := store.ClearGmailSyncFailure(ctx, db, tenantID, full.ID); err != nil {
+					return err
+				}
+			}
+		}
+		for _, f := range failures {
+			if inserted[f.ID] {
+				continue
+			}
+			if err := store.RecordGmailSyncFailure(ctx, db, tenantID, f.ID, f.Class); err != nil {
 				return err
 			}
 		}
@@ -170,6 +288,13 @@ func (h *Host) SyncGmail(ctx context.Context, tenantID string) (int, error) {
 		return 0, err
 	}
 	return len(msgs), nil
+}
+
+func firstProviderThread(msgs []providers.GmailMessage) string {
+	if len(msgs) == 0 {
+		return ""
+	}
+	return msgs[0].ThreadID
 }
 
 func (h *Host) clientSenderEmails() []string {

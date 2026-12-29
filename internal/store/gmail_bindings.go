@@ -68,25 +68,33 @@ func ListUnboundGmailThreads(ctx context.Context, q Queryer, tenantID string, li
 		limit = 10
 	}
 	rows, err := q.Query(ctx, `
-SELECT m.thread_id, m.subject, m.from_addr, m.snippet, m.received_at, c.n
-FROM (
-  SELECT DISTINCT ON (thread_id) thread_id, subject, from_addr, snippet, received_at
-  FROM chase_gmail_messages
-  WHERE tenant_id = $1
-    AND (client_id = '' OR invoice_id = '')
-    AND NOT EXISTS (
-      SELECT 1 FROM chase_gmail_thread_bindings b
-      WHERE b.tenant_id = chase_gmail_messages.tenant_id AND b.thread_id = chase_gmail_messages.thread_id
-    )
-  ORDER BY thread_id, received_at DESC
-) m
-JOIN (
-  SELECT thread_id, count(*) AS n
+WITH grouped AS (
+  SELECT *,
+    CASE WHEN logical_thread_id <> '' THEN 'logical:' || logical_thread_id
+         ELSE 'provider:' || thread_id END AS gkey
   FROM chase_gmail_messages
   WHERE tenant_id = $1 AND (client_id = '' OR invoice_id = '')
-  GROUP BY thread_id
-) c ON c.thread_id = m.thread_id
-ORDER BY m.received_at DESC LIMIT $2`, tenantID, limit)
+), unbound AS (
+  SELECT DISTINCT ON (gkey) gkey, thread_id, subject, from_addr, snippet, received_at
+  FROM grouped g
+  WHERE NOT EXISTS (
+      SELECT 1 FROM chase_gmail_thread_bindings b
+      WHERE b.tenant_id = $1 AND b.thread_id = g.thread_id
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM chase_gmail_thread_bindings b
+      JOIN chase_gmail_messages bm
+        ON bm.tenant_id = $1 AND bm.thread_id = b.thread_id
+      WHERE b.tenant_id = $1 AND g.logical_thread_id <> ''
+        AND bm.logical_thread_id = g.logical_thread_id
+    )
+  ORDER BY gkey, received_at DESC
+), counts AS (
+  SELECT gkey, count(*) AS n FROM grouped GROUP BY gkey
+)
+SELECT u.thread_id, u.subject, u.from_addr, u.snippet, u.received_at, c.n
+FROM unbound u JOIN counts c ON c.gkey = u.gkey
+ORDER BY u.received_at DESC LIMIT $2`, tenantID, limit)
 	if err != nil {
 		return nil, err
 	}
