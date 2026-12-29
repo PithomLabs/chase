@@ -456,10 +456,17 @@ func newNoEvidenceFailureError(failures []EvidenceFailure) error {
 	return &evidenceFailureError{noEvidence: true, failures: failures}
 }
 
-// MaxRecoverableEvidenceCycles bounds reclaim-based evidence recovery:
-// the first three transient-only failures are recorded recoverably;
-// the fourth terminal-blocks evidence_check_unavailable.
-const MaxRecoverableEvidenceCycles = 3
+// Evidence transient-failure bounds per run: recovery stops after
+// three CONSECUTIVE transient failures (a successful evidence
+// operation resets the consecutive counter) or six total transient
+// failures in the run's lifetime, whichever comes first. The
+// ceiling keeps intermittent flapping bounded without letting
+// sporadic infrastructure failures interleaved with successes
+// exhaust a run prematurely.
+const (
+	MaxConsecutiveEvidenceTransientFailures = 3
+	MaxEvidenceTransientFailuresPerRun      = 6
+)
 
 // EvidenceRecoverable reports whether err is a strict transient-only
 // evidence-search failure the run may recover from on reclaim.

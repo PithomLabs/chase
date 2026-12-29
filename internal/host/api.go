@@ -679,16 +679,38 @@ const (
 	evidenceTransientPersistFailed
 )
 
+// evidenceFailureCounts derives (consecutive, total) transient
+// evidence failures from the run's event history: total counts every
+// failed evidence event; consecutive counts the trailing failures
+// since the last completed evidence event (a search/verify success
+// resets it).
+func evidenceFailureCounts(events []domain.AgentRunEvent) (consecutive, total int) {
+	for _, e := range events {
+		if e.Step != domain.StepEvidenceSearching && e.Step != domain.StepEvidenceVerifying {
+			continue
+		}
+		switch e.Status {
+		case "failed":
+			total++
+			consecutive++
+		case "completed":
+			consecutive = 0
+		}
+	}
+	return consecutive, total
+}
+
 // recordEvidenceTransientFailure persists one recoverable evidence
 // failure cycle outside the rolled-back search transaction: a typed
 // `failed` event on the evidence step, plus a lease extension honoring
 // the provider's Retry-After so reclaim cannot call the provider
-// early. The run is NOT failed. After app.MaxRecoverableEvidenceCycles
-// recorded cycles the next failure reports exhausted and the caller
-// terminal-blocks. Cycle counting is events-based (advisory under
-// concurrent reclaim races; guarded terminal transitions preserve
-// correctness). Persistence failure leaves DB state untouched and the
-// caller still answers transiently.
+// early. The run is NOT failed. Recovery is exhausted after three
+// consecutive transient failures or six total per run (see
+// evidenceFailureCounts); the caller then terminal-blocks. Cycle
+// counting is events-based (advisory under concurrent reclaim races;
+// guarded terminal transitions preserve correctness). Persistence
+// failure leaves DB state untouched and the caller still answers
+// transiently.
 func (h *Host) recordEvidenceTransientFailure(ctx context.Context, tenant, runID, step string, failures []app.EvidenceFailure, retryAfter time.Duration) int {
 	summary := app.SummarizeEvidenceFailures(failures)
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -700,12 +722,13 @@ func (h *Host) recordEvidenceTransientFailure(ctx context.Context, tenant, runID
 		if err != nil {
 			return err
 		}
-		for _, e := range events {
-			if e.Status == "failed" && (e.Step == domain.StepEvidenceSearching || e.Step == domain.StepEvidenceVerifying) {
-				cycles++
-			}
-		}
-		if cycles >= app.MaxRecoverableEvidenceCycles {
+		consecutive, total := evidenceFailureCounts(events)
+		// The failure being recorded now is included prospectively:
+		// if it would reach either bound, this cycle is terminal.
+		consecutive++
+		total++
+		cycles = total
+		if consecutive > app.MaxConsecutiveEvidenceTransientFailures || total > app.MaxEvidenceTransientFailuresPerRun {
 			outcome = evidenceTransientExhausted
 			return nil
 		}
