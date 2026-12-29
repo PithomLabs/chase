@@ -15,6 +15,7 @@ import (
 	"github.com/PithomLabs/miniapp-studio/runtime/execa"
 	"github.com/PithomLabs/miniapp-studio/t1/webauth"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/pithomlabs/chase/internal/app"
@@ -995,6 +996,28 @@ func truncateForPrompt(s string, n int) string {
 
 // proposalErrorClass names the typed failure class for diagnostics.
 // Behavior-neutral: feeds logs only, never control flow.
+// proposalErrorDetail renders sanitized diagnostic detail: submission
+// stage plus SQLSTATE/constraint when the failure is a database error.
+// Never includes error text, payloads, or document content.
+func proposalErrorDetail(err error) string {
+	parts := []string{"stage=" + valueOrUnknown(app.ProposalStageOf(err))}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		parts = append(parts, "sqlstate="+pgErr.Code)
+		if pgErr.ConstraintName != "" {
+			parts = append(parts, "constraint="+pgErr.ConstraintName)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func valueOrUnknown(v string) string {
+	if v == "" {
+		return "unknown"
+	}
+	return v
+}
+
 func proposalErrorClass(err error) string {
 	switch {
 	case errors.Is(err, domain.ErrInvalidProposal):
@@ -1011,12 +1034,119 @@ func proposalErrorClass(err error) string {
 		return "evidence_check_unavailable"
 	case errors.Is(err, app.ErrClientCorrespondenceUnmatched):
 		return "client_correspondence_unmatched"
+	case errors.Is(err, app.ErrProposalRace):
+		return "proposal_race"
 	case errors.Is(err, app.ErrRunNotActive):
 		return "run_not_active"
 	case errors.Is(err, store.ErrNotFound):
 		return "not_found"
 	}
 	return "unclassified"
+}
+
+// submitProposalOrchestrated runs submission as three short phases:
+// Prepare (reads + external Box verification, no write tx held across
+// the network), Persist (bundle command, short write tx), then
+// StartApprovalFlow (separate command, idempotent). A flow-start
+// failure after persist commits leaves the proposal discoverable;
+// the next attempt resolves via the recorded-proposal pre-check and
+// retries only the missing startup step.
+func (h *Host) submitProposalOrchestrated(r *http.Request, claims security.CoreTokenClaims, p domain.AgentProposal) (app.ProposalSubmitOutput, error) {
+	var zero app.ProposalSubmitOutput
+	var prep *app.PreparedProposal
+	err := store.InTenantTx(r.Context(), h.Pool, claims.Tenant, func(db store.DB) error {
+		var perr error
+		prep, perr = h.Service.PrepareProposal(r.Context(), db, claims.Tenant, claims.RunID, p)
+		return perr
+	})
+	if err != nil {
+		return zero, err
+	}
+	var out app.ProposalSubmitOutput
+	if prep.ExistingID != "" {
+		err = store.InTenantReadTx(r.Context(), h.Pool, claims.Tenant, func(db store.DB) error {
+			var rerr error
+			out, _, rerr = h.Service.RecordedProposalOutput(r.Context(), db, claims.Tenant, claims.RunID)
+			return rerr
+		})
+		if err != nil {
+			return zero, err
+		}
+	} else {
+		out, err = execa.InvokeCommand(r.Context(), h.Exec, h.Bundle.PersistProposalOp,
+			claims.Tenant, claims.Subject, app.ProposalPersistInput{RunID: claims.RunID, Prepared: prep})
+		if err != nil && errors.Is(err, app.ErrProposalRace) {
+			// Concurrent winner committed first: resolve via
+			// read-back with canonical payload verification.
+			if rerr := h.resolveProposalRace(r, claims, prep, &out); rerr != nil {
+				return zero, rerr
+			}
+		} else if err != nil {
+			return zero, err
+		}
+	}
+	if out.ExecRef == "" && out.ApprovalID != "" {
+		startOut, serr := execa.InvokeCommand(r.Context(), h.Exec, h.Bundle.StartApprovalFlowOp,
+			claims.Tenant, claims.Subject, app.StartApprovalFlowInput{ApprovalID: out.ApprovalID, SendInput: out.SendInput})
+		if serr != nil {
+			return zero, serr
+		}
+		out.ExecRef = startOut.ExecRef
+	}
+	return out, nil
+}
+
+// resolveProposalRace reads the winning proposal after a 23505 insert
+// race and verifies it is the canonical same logical submission.
+func (h *Host) resolveProposalRace(r *http.Request, claims security.CoreTokenClaims, prep *app.PreparedProposal, out *app.ProposalSubmitOutput) error {
+	var resolveErr error
+	err := store.InTenantReadTx(r.Context(), h.Pool, claims.Tenant, func(db store.DB) error {
+		existing, gerr := store.GetProposalByRun(r.Context(), db, claims.Tenant, claims.RunID)
+		if gerr != nil {
+			resolveErr = gerr
+			return nil
+		}
+		if !app.CanonicalPreparedMatches(existing, prep) {
+			resolveErr = fmt.Errorf("%w: existing proposal payload differs", domain.ErrInvalidProposal)
+			return nil
+		}
+		*out, _, resolveErr = h.Service.RecordedProposalOutput(r.Context(), db, claims.Tenant, claims.RunID)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return resolveErr
+}
+
+// failProposalSubmission logs sanitized failure detail, terminalizes
+// known permanent classes visibly, and answers the agent.
+func (h *Host) failProposalSubmission(w http.ResponseWriter, r *http.Request, claims security.CoreTokenClaims, err error) {
+	slog.Warn("proposal submission failed",
+		"run_id", claims.RunID, "error_class", proposalErrorClass(err),
+		"error_detail", proposalErrorDetail(err),
+		"http_status", statusForError(err))
+	switch {
+	case errors.Is(err, domain.ErrInvalidProposal):
+		h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedAgentInvalidProposal, "")
+	case errors.Is(err, domain.ErrNoGoverningSOW):
+		h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedGoverningEvidenceMissing, "")
+	case errors.Is(err, domain.ErrAmbiguousGoverningSOW):
+		h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedGoverningSOWAmbiguous, "")
+	case errors.Is(err, app.ErrEvidenceCheckUnavailable):
+		failures, _ := app.EvidenceFailuresFromError(err)
+		summary := app.SummarizeEvidenceFailures(failures)
+		detail := ""
+		if summary != "" {
+			detail = domain.BlockedMessage(domain.BlockedEvidenceCheckUnavailable) + " [" + summary + "]"
+		}
+		h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedEvidenceCheckUnavailable, detail)
+	case errors.Is(err, app.ErrClientCorrespondenceUnmatched):
+		h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedClientCorrespondenceUnmatched, "")
+	case errors.Is(err, domain.ErrUnverifiedEvidence), errors.Is(err, app.ErrEvidenceUnverifiable):
+		h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedBoxUnverifiable, "")
+	}
+	writeErr(w, statusForError(err), err)
 }
 
 func (h *Host) handleAgentProposal(w http.ResponseWriter, r *http.Request) {
@@ -1042,31 +1172,9 @@ func (h *Host) handleAgentProposal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.InvoiceRef = run.InvoiceID
-	out, err := execa.InvokeCommand(r.Context(), h.Exec, h.Bundle.SubmitProposalOp,
-		claims.Tenant, claims.Subject, app.ProposalSubmitInput{RunID: claims.RunID, Proposal: p})
+	out, err := h.submitProposalOrchestrated(r, claims, p)
 	if err != nil {
-		slog.Warn("proposal submission failed",
-			"run_id", claims.RunID, "error_class", proposalErrorClass(err),
-			"http_status", statusForError(err))
-		switch {
-		case errors.Is(err, domain.ErrNoGoverningSOW):
-			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedGoverningEvidenceMissing, "")
-		case errors.Is(err, domain.ErrAmbiguousGoverningSOW):
-			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedGoverningSOWAmbiguous, "")
-		case errors.Is(err, app.ErrEvidenceCheckUnavailable):
-			failures, _ := app.EvidenceFailuresFromError(err)
-			summary := app.SummarizeEvidenceFailures(failures)
-			detail := ""
-			if summary != "" {
-				detail = domain.BlockedMessage(domain.BlockedEvidenceCheckUnavailable) + " [" + summary + "]"
-			}
-			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedEvidenceCheckUnavailable, detail)
-		case errors.Is(err, app.ErrClientCorrespondenceUnmatched):
-			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedClientCorrespondenceUnmatched, "")
-		case errors.Is(err, domain.ErrUnverifiedEvidence), errors.Is(err, app.ErrEvidenceUnverifiable):
-			h.persistRunFailure(r.Context(), claims.Tenant, claims.RunID, domain.StepProposalDrafting, domain.BlockedBoxUnverifiable, "")
-		}
-		writeErr(w, statusForError(err), err)
+		h.failProposalSubmission(w, r, claims, err)
 		return
 	}
 	// Supporting Resend notification is best-effort and never blocks proposal/approval.

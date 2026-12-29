@@ -211,6 +211,8 @@ WHERE tenant_id=$1 AND id = ANY($2)`, tenant, clearIDs); err != nil {
 		{owner, app.OpGmailSync, app.PermGmailSync},
 		{owner, app.OpGmailBindThread, app.PermGmailBind},
 		{DemoOwnerPrincipal, app.OpProposalSubmit, app.PermProposalSubmit},
+		{DemoOwnerPrincipal, app.OpProposalPersist, app.PermProposalSubmit},
+		{DemoOwnerPrincipal, app.OpApprovalFlowStart, app.PermProposalSubmit},
 		{DemoOwnerPrincipal, app.OpGmailSendFlow, "start"},
 		{DemoOwnerPrincipal, app.OpGmailSendFlow, app.PermGmailSend},
 		{DemoOwnerPrincipal, app.OpGmailSendFlow, app.PermApprovalDecide},

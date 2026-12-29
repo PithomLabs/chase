@@ -12,17 +12,19 @@ const (
 
 	ApprovalSignalName = "chase.send.approval"
 
-	OpDashboardGet     = "chase.dashboard.get"
-	OpProposalGet      = "chase.proposal.get"
-	OpRunRequest       = "chase.agent.run.request"
-	OpProposalSubmit   = "chase.agent.proposal.submit"
-	OpApprovalDecide   = "chase.approval.decide"
-	OpEscalate         = "chase.case.escalate"
-	OpGmailSendFlow    = "chase.gmail.send.flow"
-	OpGmailSync        = "chase.gmail.sync"
-	OpGmailBindThread  = "chase.gmail.bind.thread"
-	OpStripeCheckout   = "chase.stripe.checkout"
-	OpNotificationSend = "chase.notification.approval"
+	OpDashboardGet      = "chase.dashboard.get"
+	OpProposalGet       = "chase.proposal.get"
+	OpRunRequest        = "chase.agent.run.request"
+	OpProposalSubmit    = "chase.agent.proposal.submit"
+	OpProposalPersist   = "chase.agent.proposal.persist"
+	OpApprovalFlowStart = "chase.approval.flow.start"
+	OpApprovalDecide    = "chase.approval.decide"
+	OpEscalate          = "chase.case.escalate"
+	OpGmailSendFlow     = "chase.gmail.send.flow"
+	OpGmailSync         = "chase.gmail.sync"
+	OpGmailBindThread   = "chase.gmail.bind.thread"
+	OpStripeCheckout    = "chase.stripe.checkout"
+	OpNotificationSend  = "chase.notification.approval"
 
 	PermDashboard      = "chase.case.read"
 	PermRunRequest     = "chase.run.request"
@@ -57,6 +59,38 @@ type RunRequestOutput struct {
 type ProposalSubmitInput struct {
 	RunID    string               `json:"run_id"`
 	Proposal domain.AgentProposal `json:"proposal"`
+}
+
+// PreparedProposal is the validated, externally-verified submission
+// ready for short-transaction persistence.
+type PreparedProposal struct {
+	ExistingID      string                 `json:"existing_id,omitempty"`
+	Proposal        domain.Proposal        `json:"proposal"`
+	Payload         domain.ApprovalPayload `json:"payload"`
+	OwnerEmail      string                 `json:"owner_email"`
+	InvoiceRevision int64                  `json:"invoice_revision"`
+	SowDocumentID   string                 `json:"sow_document_id"`
+	SowBoxVersionID string                 `json:"sow_box_version_id"`
+	SowContentHash  string                 `json:"sow_content_hash"`
+}
+
+// ProposalPersistInput carries a prepared proposal into the
+// persistence command (no external calls inside that transaction).
+type ProposalPersistInput struct {
+	RunID    string            `json:"run_id"`
+	Prepared *PreparedProposal `json:"prepared"`
+}
+
+// StartApprovalFlowInput retries/resumes approval-flow startup for an
+// already persisted proposal, idempotently.
+type StartApprovalFlowInput struct {
+	ApprovalID string         `json:"approval_id"`
+	SendInput  GmailSendInput `json:"send_input"`
+}
+
+type StartApprovalFlowOutput struct {
+	ExecRef        string `json:"exec_ref"`
+	AlreadyStarted bool   `json:"already_started"`
 }
 
 type ProposalSubmitOutput struct {

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/pithomlabs/chase/internal/domain"
 	"github.com/pithomlabs/chase/internal/pdftext"
 	"github.com/pithomlabs/chase/internal/providers"
@@ -994,83 +996,196 @@ func (s *Service) ResolveEvidenceForRun(ctx context.Context, q store.Queryer, te
 	return out, nil
 }
 
-func (s *Service) SubmitProposal(ctx context.Context, q store.Queryer, e store.Execer,
-	tenantID, runID string, p domain.AgentProposal,
-) (ProposalSubmitOutput, error) {
+// ErrProposalRace marks a lost concurrent-insert race on the per-run
+// proposal uniqueness constraint. The transaction is aborted; the
+// caller retries and resolves via the recorded-proposal read-back.
+var ErrProposalRace = errors.New("app: proposal persistence race")
+
+// ProposalStageError tags a submission failure with the stage that
+// produced it, for sanitized diagnostics (stage + SQLSTATE/constraint
+// only — never payloads). errors.Is/As still reach the underlying
+// typed errors.
+type ProposalStageError struct {
+	Stage string
+	Err   error
+}
+
+func (e *ProposalStageError) Error() string {
+	return "proposal stage=" + e.Stage + ": " + e.Err.Error()
+}
+func (e *ProposalStageError) Unwrap() error { return e.Err }
+
+func wrapProposalStage(stage string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &ProposalStageError{Stage: stage, Err: err}
+}
+
+// ProposalStageOf extracts the recorded submission stage, if any.
+func ProposalStageOf(err error) string {
+	var se *ProposalStageError
+	if errors.As(err, &se) {
+		return se.Stage
+	}
+	return ""
+}
+
+func isProposalUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505" &&
+		pgErr.ConstraintName == "chase_proposals_run_idx"
+}
+
+func evidenceIDSetEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	set := make(map[string]bool, len(a))
+	for _, id := range a {
+		set[id] = true
+	}
+	for _, id := range b {
+		if !set[id] {
+			return false
+		}
+	}
+	return true
+}
+
+// canonicalProposalMatches reports whether an existing persisted
+// proposal is the same logical submission as the incoming one.
+func canonicalProposalMatches(existing domain.Proposal, subject, body, action string, baseRevision int64, invoiceID string, evidenceIDs []string) bool {
+	if existing.Subject != subject || existing.Body != body || existing.Action != action ||
+		existing.BaseRevision != baseRevision || existing.InvoiceID != invoiceID {
+		return false
+	}
+	existingIDs := make([]string, 0, len(existing.EvidenceRefs))
+	for _, ref := range existing.EvidenceRefs {
+		existingIDs = append(existingIDs, ref.ID)
+	}
+	return evidenceIDSetEqual(existingIDs, evidenceIDs)
+}
+
+// CanonicalPreparedMatches reports whether a persisted proposal is
+// the canonical same logical submission as a prepared one.
+func CanonicalPreparedMatches(existing domain.Proposal, prep *PreparedProposal) bool {
+	if prep == nil {
+		return false
+	}
+	return canonicalProposalMatches(existing, prep.Proposal.Subject, prep.Proposal.Body,
+		prep.Proposal.Action, prep.Proposal.BaseRevision, prep.Proposal.InvoiceID,
+		evidenceIDsOf(prep.Proposal.EvidenceRefs))
+}
+
+// recordedProposalOutput builds the submit output for an already
+// persisted proposal (read-after-ambiguous recovery).
+func (s *Service) recordedProposalOutput(ctx context.Context, q store.Queryer, tenantID, runID string) (ProposalSubmitOutput, bool, error) {
 	var zero ProposalSubmitOutput
+	existing, err := store.GetProposalByRun(ctx, q, tenantID, runID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return zero, false, nil
+		}
+		return zero, false, err
+	}
+	approval, aerr := store.GetApprovalByProposal(ctx, q, tenantID, existing.ID)
+	if aerr != nil {
+		return zero, false, aerr
+	}
+	out := ProposalSubmitOutput{
+		ProposalID: existing.ID, PayloadDigest: existing.Digest,
+		ShortDigest: domain.ShortDigest(existing.Digest), AlreadyRecorded: true,
+	}
+	if approval != nil {
+		out.ApprovalID = approval.ID
+		out.ExecRef = approval.FlowExecRef
+		if inv2, ierr := store.GetInvoice(ctx, q, tenantID, existing.InvoiceID); ierr == nil {
+			if client2, cerr := store.GetClient(ctx, q, tenantID, inv2.ClientID); cerr == nil {
+				payload := s.buildApprovalPayload(tenantID, approval.Owner, inv2, client2,
+					existing.Action, existing.Subject, existing.Body, existing.ID,
+					approval.InReplyTo, approval.References)
+				out.SendInput = sendInputFromPayload(tenantID, inv2, existing.ID, approval.ID, payload, existing.Digest)
+			}
+		}
+	}
+	return out, true, nil
+}
+
+// RecordedProposalOutput exposes recordedProposalOutput to the host
+// orchestrator for read-after-ambiguous recovery.
+func (s *Service) RecordedProposalOutput(ctx context.Context, q store.Queryer, tenantID, runID string) (ProposalSubmitOutput, bool, error) {
+	return s.recordedProposalOutput(ctx, q, tenantID, runID)
+}
+
+// PrepareProposal validates a submission and performs the external
+// Box re-verification WITHOUT holding a write transaction (q is used
+// for short reads only). If this run already has a persisted
+// proposal, it returns PreparedProposal{ExistingID: ...} after a
+// canonical-payload check; a conflicting payload fails closed.
+func (s *Service) PrepareProposal(ctx context.Context, q store.Queryer, tenantID, runID string, p domain.AgentProposal) (*PreparedProposal, error) {
+	existing, err := store.GetProposalByRun(ctx, q, tenantID, runID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, wrapProposalStage("existing_proposal", err)
+	}
+	if err == nil {
+		ids := make([]string, 0, len(p.EvidenceRefs))
+		for _, r := range p.EvidenceRefs {
+			ids = append(ids, r.ID)
+		}
+		if !canonicalProposalMatches(existing, p.Subject, p.Body, p.Action, p.BaseRevision, p.InvoiceRef, ids) {
+			return nil, wrapProposalStage("existing_proposal", fmt.Errorf("%w: existing proposal payload differs", domain.ErrInvalidProposal))
+		}
+		return &PreparedProposal{ExistingID: existing.ID}, nil
+	}
 	run, err := store.GetRun(ctx, q, tenantID, runID)
 	if err != nil {
-		return zero, err
+		return nil, err
 	}
 	if run.Status == domain.RunCompleted {
-		if existing, gerr := store.GetProposalByRun(ctx, q, tenantID, runID); gerr == nil {
-			approval, aerr := store.GetApprovalByProposal(ctx, q, tenantID, existing.ID)
-			if aerr != nil {
-				return zero, aerr
-			}
-			out := ProposalSubmitOutput{
-				ProposalID: existing.ID, PayloadDigest: existing.Digest,
-				ShortDigest: domain.ShortDigest(existing.Digest), AlreadyRecorded: true,
-			}
-			if approval != nil {
-				out.ApprovalID = approval.ID
-				out.ExecRef = approval.FlowExecRef
-				if inv2, ierr := store.GetInvoice(ctx, q, tenantID, existing.InvoiceID); ierr == nil {
-					if client2, cerr := store.GetClient(ctx, q, tenantID, inv2.ClientID); cerr == nil {
-						payload := s.buildApprovalPayload(tenantID, approval.Owner, inv2, client2,
-							existing.Action, existing.Subject, existing.Body, existing.ID,
-							approval.InReplyTo, approval.References)
-						out.SendInput = sendInputFromPayload(tenantID, inv2, existing.ID, approval.ID, payload, existing.Digest)
-					}
-				}
-			}
-			return out, nil
-		}
-		return zero, ErrRunNotActive
+		return nil, ErrRunNotActive
 	}
 	if run.Status != domain.RunClaimed && run.Status != domain.RunRunning {
-		return zero, ErrRunNotActive
+		return nil, ErrRunNotActive
 	}
 	if err := store.AddRunEvent(ctx, q, tenantID, runID, domain.StepProposalDrafting, "running", "validating evidence-backed proposal"); err != nil {
-		return zero, err
+		return nil, err
 	}
 	tenant, err := store.GetTenant(ctx, q, tenantID)
 	if err != nil {
-		return zero, err
+		return nil, err
 	}
 	inv, err := store.GetInvoice(ctx, q, tenantID, run.InvoiceID)
 	if err != nil {
-		return zero, err
+		return nil, err
 	}
 	client, err := store.GetClient(ctx, q, tenantID, inv.ClientID)
 	if err != nil {
-		return zero, err
+		return nil, err
 	}
 	if p.RunRef != runID || p.InvoiceRef != inv.ID {
-		return zero, domain.ErrInvalidProposal
+		return nil, domain.ErrInvalidProposal
 	}
 	docs, err := store.ListDocuments(ctx, q, tenantID, inv.ClientID)
 	if err != nil {
-		return zero, err
+		return nil, err
 	}
 	docMap := store.DocumentMap(docs)
-	// Role 2a supplies evidence IDs only; Core replaces all supplied evidence
-	// fields with its server-issued, independently verified rows.
 	ids := make([]string, 0, len(p.EvidenceRefs))
 	seenIDs := map[string]bool{}
 	for _, supplied := range p.EvidenceRefs {
 		if supplied.ID == "" || seenIDs[supplied.ID] {
-			return zero, domain.ErrInvalidProposal
+			return nil, domain.ErrInvalidProposal
 		}
 		seenIDs[supplied.ID] = true
 		ids = append(ids, supplied.ID)
 	}
 	serverRefs, err := s.ResolveEvidenceForRun(ctx, q, tenantID, runID, ids)
 	if err != nil {
-		return zero, err
+		return nil, wrapProposalStage("resolve_evidence", err)
 	}
 	if len(ids) == 0 || len(serverRefs) != len(ids) {
-		return zero, fmt.Errorf("%w: unknown or foreign evidence reference", domain.ErrUnverifiedEvidence)
+		return nil, wrapProposalStage("resolve_evidence", fmt.Errorf("%w: unknown or foreign evidence reference", domain.ErrUnverifiedEvidence))
 	}
 	byID := make(map[string]domain.EvidenceRef, len(serverRefs))
 	for _, ref := range serverRefs {
@@ -1080,32 +1195,28 @@ func (s *Service) SubmitProposal(ctx context.Context, q store.Queryer, e store.E
 	for _, id := range ids {
 		p.EvidenceRefs = append(p.EvidenceRefs, byID[id])
 	}
-	// Facts are Core-derived: recompute from the verified client sender
-	// and replace whatever the agent submitted, so fact text, order,
-	// limit, and duplicates are authoritative by construction.
 	facts, err := s.correspondenceFactsForCase(ctx, q, tenantID, inv.ClientID, inv.ID)
 	if err != nil {
-		return zero, err
+		return nil, wrapProposalStage("correspondence_facts", err)
 	}
 	p.DisputeFacts = facts
 	if err := domain.ValidateProposal(p, tenantID, inv, docMap); err != nil {
-		return zero, err
+		return nil, err
 	}
 	sows, err := store.ListGoverningSOWs(ctx, q, tenantID, inv.ClientID)
 	if err != nil {
-		return zero, err
+		return nil, wrapProposalStage("governing_sow", err)
 	}
 	sow, err := domain.ResolveGoverningSOW(tenantID, inv.ClientID, inv.DueDate, sows)
 	if err != nil {
-		return zero, err
+		return nil, wrapProposalStage("governing_sow", err)
 	}
 	sowDoc, ok := docMap[sow.DocumentID]
-	if !ok || sowDoc.BoxFileID != sow.BoxFileID || sowDoc.BoxVersionID != sow.BoxVersionID ||
-		sowDoc.ContentHash == "" {
-		return zero, ErrEvidenceUnverifiable
+	if !ok || sowDoc.BoxFileID != sow.BoxFileID || sowDoc.BoxVersionID != sow.BoxVersionID || sowDoc.ContentHash == "" {
+		return nil, wrapProposalStage("governing_sow", ErrEvidenceUnverifiable)
 	}
 	if s.Providers == nil {
-		return zero, ErrEvidenceUnverifiable
+		return nil, wrapProposalStage("box_verify", ErrEvidenceUnverifiable)
 	}
 	box, berr := s.Providers.BoxVerify(ctx, providers.BoxVerifyRequest{
 		TenantID: tenantID, TenantRootID: tenant.BoxRootID,
@@ -1113,7 +1224,7 @@ func (s *Service) SubmitProposal(ctx context.Context, q store.Queryer, e store.E
 	})
 	if berr != nil || !box.Verified || box.FileID != sowDoc.BoxFileID ||
 		box.VersionID != sowDoc.BoxVersionID || box.SHA256 != sowDoc.ContentHash {
-		return zero, ErrEvidenceUnverifiable
+		return nil, wrapProposalStage("box_verify", ErrEvidenceUnverifiable)
 	}
 	proposalID := s.newID("prop_")
 	inReplyTo, references := s.latestThreadingHeaders(ctx, q, tenantID, client.ID, inv.ID)
@@ -1121,44 +1232,169 @@ func (s *Service) SubmitProposal(ctx context.Context, q store.Queryer, e store.E
 		p.Action, p.Subject, p.Body, proposalID, inReplyTo, references)
 	digest, err := domain.ComputeApprovalDigest(payload)
 	if err != nil {
-		return zero, err
+		return nil, err
 	}
 	now := s.now()
-	proposal := domain.Proposal{
-		ID: proposalID, TenantID: tenantID, RunID: runID, InvoiceID: inv.ID,
-		BaseRevision: p.BaseRevision, ClientEmail: client.ContactEmail,
-		Subject: p.Subject, Body: p.Body, Action: p.Action,
-		Facts: p.DisputeFacts, EvidenceRefs: p.EvidenceRefs,
-		Explanation: p.Explanation, Limitations: p.Limitations,
-		Digest: digest, Status: domain.ProposalPending, CreatedAt: now,
+	return &PreparedProposal{
+		Proposal: domain.Proposal{
+			ID: proposalID, TenantID: tenantID, RunID: runID, InvoiceID: inv.ID,
+			BaseRevision: p.BaseRevision, ClientEmail: client.ContactEmail,
+			Subject: p.Subject, Body: p.Body, Action: p.Action,
+			Facts: p.DisputeFacts, EvidenceRefs: p.EvidenceRefs,
+			Explanation: p.Explanation, Limitations: p.Limitations,
+			Digest: digest, Status: domain.ProposalPending, CreatedAt: now,
+		},
+		Payload: payload, OwnerEmail: tenant.OwnerEmail,
+		InvoiceRevision: inv.Revision,
+		SowDocumentID:   sow.DocumentID, SowBoxVersionID: sow.BoxVersionID, SowContentHash: sowDoc.ContentHash,
+	}, nil
+}
+
+// PersistProposal commits a prepared proposal in one short write
+// transaction, revalidating run state, invoice revision, and the SOW
+// document version/hash first (TOCTOU fail-closed). A concurrent
+// winner surfaces as ErrProposalRace (23505); the caller retries and
+// resolves via the recorded-proposal read-back.
+func (s *Service) PersistProposal(ctx context.Context, db store.DB, tenantID, runID string, prep *PreparedProposal) (ProposalSubmitOutput, error) {
+	var zero ProposalSubmitOutput
+	if prep == nil {
+		return zero, wrapProposalStage("persist_proposal", domain.ErrInvalidProposal)
 	}
-	if err := store.InsertProposal(ctx, e, proposal); err != nil {
-		return zero, err
+	if prep.ExistingID != "" {
+		out, found, err := s.recordedProposalOutput(ctx, db, tenantID, runID)
+		if err != nil {
+			return zero, wrapProposalStage("existing_proposal", err)
+		}
+		if !found {
+			return zero, wrapProposalStage("existing_proposal", ErrRunNotActive)
+		}
+		return out, nil
 	}
-	approval, err := domain.NewApproval(tenantID, tenant.OwnerEmail, proposalID, payload, now)
+	run, err := store.GetRun(ctx, db, tenantID, runID)
 	if err != nil {
-		return zero, err
+		return zero, wrapProposalStage("revalidate", err)
+	}
+	if run.Status == domain.RunCompleted {
+		existing, gerr := store.GetProposalByRun(ctx, db, tenantID, runID)
+		if gerr != nil {
+			if errors.Is(gerr, store.ErrNotFound) {
+				return zero, wrapProposalStage("revalidate", ErrRunNotActive)
+			}
+			return zero, wrapProposalStage("revalidate", gerr)
+		}
+		if !canonicalProposalMatches(existing, prep.Proposal.Subject, prep.Proposal.Body, prep.Proposal.Action, prep.Proposal.BaseRevision, prep.Proposal.InvoiceID, evidenceIDsOf(prep.Proposal.EvidenceRefs)) {
+			return zero, wrapProposalStage("existing_proposal", fmt.Errorf("%w: existing proposal payload differs", domain.ErrInvalidProposal))
+		}
+		out, _, rerr := s.recordedProposalOutput(ctx, db, tenantID, runID)
+		if rerr != nil {
+			return zero, wrapProposalStage("existing_proposal", rerr)
+		}
+		return out, nil
+	}
+	if run.Status != domain.RunClaimed && run.Status != domain.RunRunning {
+		return zero, wrapProposalStage("revalidate", ErrRunNotActive)
+	}
+	existing, err := store.GetProposalByRun(ctx, db, tenantID, runID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return zero, wrapProposalStage("revalidate", err)
+	}
+	if err == nil {
+		if !canonicalProposalMatches(existing, prep.Proposal.Subject, prep.Proposal.Body, prep.Proposal.Action, prep.Proposal.BaseRevision, prep.Proposal.InvoiceID, evidenceIDsOf(prep.Proposal.EvidenceRefs)) {
+			return zero, wrapProposalStage("existing_proposal", fmt.Errorf("%w: existing proposal payload differs", domain.ErrInvalidProposal))
+		}
+		out, _, rerr := s.recordedProposalOutput(ctx, db, tenantID, runID)
+		if rerr != nil {
+			return zero, wrapProposalStage("existing_proposal", rerr)
+		}
+		return out, nil
+	}
+	inv, err := store.GetInvoice(ctx, db, tenantID, run.InvoiceID)
+	if err != nil {
+		return zero, wrapProposalStage("revalidate", err)
+	}
+	if inv.Revision != prep.InvoiceRevision {
+		return zero, wrapProposalStage("revalidate", fmt.Errorf("%w: invoice revision changed during preparation", domain.ErrInvalidProposal))
+	}
+	docs, err := store.ListDocuments(ctx, db, tenantID, inv.ClientID)
+	if err != nil {
+		return zero, wrapProposalStage("revalidate", err)
+	}
+	sowDoc, ok := store.DocumentMap(docs)[prep.SowDocumentID]
+	if !ok || sowDoc.BoxVersionID != prep.SowBoxVersionID || sowDoc.ContentHash != prep.SowContentHash {
+		return zero, wrapProposalStage("revalidate", ErrEvidenceUnverifiable)
+	}
+	proposal := prep.Proposal
+	if err := store.InsertProposal(ctx, db, proposal); err != nil {
+		if isProposalUniqueViolation(err) {
+			return zero, wrapProposalStage("persist_proposal", ErrProposalRace)
+		}
+		return zero, wrapProposalStage("persist_proposal", err)
+	}
+	now := s.now()
+	approval, err := domain.NewApproval(tenantID, prep.OwnerEmail, proposal.ID, prep.Payload, now)
+	if err != nil {
+		return zero, wrapProposalStage("persist_approval", err)
 	}
 	approval.ID = s.newID("appr_")
-	if err := store.InsertApproval(ctx, e, approval); err != nil {
-		return zero, err
+	if err := store.InsertApproval(ctx, db, approval); err != nil {
+		return zero, wrapProposalStage("persist_approval", err)
 	}
-	if _, err := store.SetRunStatus(ctx, e, tenantID, runID, domain.RunCompleted); err != nil {
-		return zero, err
+	n, err := store.SetRunStatus(ctx, db, tenantID, runID, domain.RunCompleted)
+	if err != nil {
+		return zero, wrapProposalStage("run_complete", err)
 	}
-	if err := store.AddRunEvent(ctx, q, tenantID, runID, domain.StepProposalDrafting, "completed", "proposal ready for exact-payload approval"); err != nil {
-		return zero, err
+	if n != 1 {
+		return zero, wrapProposalStage("run_complete", ErrRunNotActive)
 	}
-	if err := store.AddAudit(ctx, e, tenantID, "chase-core", "proposal.created", proposalID, map[string]any{
-		"approval_id": approval.ID, "payload_digest": digest,
+	if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepProposalDrafting, "completed", "proposal ready for exact-payload approval"); err != nil {
+		return zero, wrapProposalStage("run_complete", err)
+	}
+	if err := store.AddAudit(ctx, db, tenantID, "chase-core", "proposal.created", proposal.ID, map[string]any{
+		"approval_id": approval.ID, "payload_digest": proposal.Digest,
 	}); err != nil {
-		return zero, err
+		return zero, wrapProposalStage("audit", err)
 	}
 	return ProposalSubmitOutput{
-		ProposalID: proposalID, ApprovalID: approval.ID,
-		PayloadDigest: digest, ShortDigest: domain.ShortDigest(digest),
-		SendInput: sendInputFromPayload(tenantID, inv, proposalID, approval.ID, payload, digest),
+		ProposalID: proposal.ID, ApprovalID: approval.ID,
+		PayloadDigest: proposal.Digest, ShortDigest: domain.ShortDigest(proposal.Digest),
+		SendInput: sendInputFromPayload(tenantID, inv, proposal.ID, approval.ID, prep.Payload, proposal.Digest),
 	}, nil
+}
+
+func evidenceIDsOf(refs []domain.EvidenceRef) []string {
+	ids := make([]string, 0, len(refs))
+	for _, r := range refs {
+		ids = append(ids, r.ID)
+	}
+	return ids
+}
+
+// SubmitProposal is the compatibility wrapper combining Prepare and
+// Persist over caller-provided query/exec handles. Production host
+// orchestration uses the split form so external verification never
+// runs inside the persistence transaction.
+func (s *Service) SubmitProposal(ctx context.Context, q store.Queryer, e store.Execer,
+	tenantID, runID string, p domain.AgentProposal,
+) (ProposalSubmitOutput, error) {
+	prep, err := s.PrepareProposal(ctx, q, tenantID, runID, p)
+	if err != nil {
+		return ProposalSubmitOutput{}, err
+	}
+	if prep.ExistingID != "" {
+		out, found, rerr := s.recordedProposalOutput(ctx, q, tenantID, runID)
+		if rerr != nil {
+			return ProposalSubmitOutput{}, rerr
+		}
+		if !found {
+			return ProposalSubmitOutput{}, ErrRunNotActive
+		}
+		return out, nil
+	}
+	db, ok := e.(store.DB)
+	if !ok {
+		return ProposalSubmitOutput{}, fmt.Errorf("proposal persist requires combined DB handle")
+	}
+	return s.PersistProposal(ctx, db, tenantID, runID, prep)
 }
 
 // BindGmailThread records a trusted one-time Owner confirmation linking a

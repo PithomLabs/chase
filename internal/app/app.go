@@ -20,15 +20,17 @@ type Bundle struct {
 	App     *sdk.App
 	Service *Service
 
-	DashboardOp       execa.QueryOp[DashboardInput, domain.DashboardState]
-	ProposalGetOp     execa.QueryOp[ProposalInput, domain.Proposal]
-	RunRequestOp      execa.CommandOp[RunRequestInput, RunRequestOutput]
-	SubmitProposalOp  execa.CommandOp[ProposalSubmitInput, ProposalSubmitOutput]
-	DecideApprovalOp  execa.CommandOp[ApprovalDecisionInput, ApprovalDecisionOutput]
-	EscalateOp        execa.CommandOp[EscalationInput, EscalationOutput]
-	GmailSyncOp       execa.CommandOp[GmailSyncInput, GmailSyncOutput]
-	GmailBindThreadOp execa.CommandOp[GmailBindThreadInput, GmailBindThreadOutput]
-	StripeCheckoutOp  execa.CommandOp[StripeCheckoutInput, StripeCheckoutOutput]
+	DashboardOp         execa.QueryOp[DashboardInput, domain.DashboardState]
+	ProposalGetOp       execa.QueryOp[ProposalInput, domain.Proposal]
+	RunRequestOp        execa.CommandOp[RunRequestInput, RunRequestOutput]
+	SubmitProposalOp    execa.CommandOp[ProposalSubmitInput, ProposalSubmitOutput]
+	PersistProposalOp   execa.CommandOp[ProposalPersistInput, ProposalSubmitOutput]
+	StartApprovalFlowOp execa.CommandOp[StartApprovalFlowInput, StartApprovalFlowOutput]
+	DecideApprovalOp    execa.CommandOp[ApprovalDecisionInput, ApprovalDecisionOutput]
+	EscalateOp          execa.CommandOp[EscalationInput, EscalationOutput]
+	GmailSyncOp         execa.CommandOp[GmailSyncInput, GmailSyncOutput]
+	GmailBindThreadOp   execa.CommandOp[GmailBindThreadInput, GmailBindThreadOutput]
+	StripeCheckoutOp    execa.CommandOp[StripeCheckoutInput, StripeCheckoutOutput]
 
 	GmailSendFlowRef      sdk.AsyncOperationRef[GmailSendInput]
 	GmailSendFlowSpec     sdk.Spec[GmailSendInput]
@@ -154,6 +156,48 @@ func Build(svc *Service) (*Bundle, error) {
 	b.SubmitProposalOp = execa.CommandOp[ProposalSubmitInput, ProposalSubmitOutput]{
 		Ref:  sdk.Command[ProposalSubmitInput, ProposalSubmitOutput](b.App, OpProposalSubmit, submitSpec, submitHandler),
 		Spec: submitSpec, Handler: submitHandler,
+	}
+
+	persistSpec := sdk.Spec[ProposalPersistInput]{
+		Permission: PermProposalSubmit,
+		LogicalKey: func(in ProposalPersistInput) string { return "proposal-persist:" + in.RunID },
+	}
+	persistHandler := func(ctx sdk.Writer, in ProposalPersistInput) (ProposalSubmitOutput, error) {
+		db := store.FromSDKWrite(ctx.DB())
+		tenant := ctx.Identity().Tenant
+		return svc.PersistProposal(ctx.Context(), db, tenant, in.RunID, in.Prepared)
+	}
+	b.PersistProposalOp = execa.CommandOp[ProposalPersistInput, ProposalSubmitOutput]{
+		Ref:  sdk.Command[ProposalPersistInput, ProposalSubmitOutput](b.App, OpProposalPersist, persistSpec, persistHandler),
+		Spec: persistSpec, Handler: persistHandler,
+	}
+
+	startFlowSpec := sdk.Spec[StartApprovalFlowInput]{
+		Permission: PermProposalSubmit,
+		LogicalKey: func(in StartApprovalFlowInput) string { return "approval-flow:" + in.ApprovalID },
+	}
+	startFlowHandler := func(ctx sdk.Writer, in StartApprovalFlowInput) (StartApprovalFlowOutput, error) {
+		db := store.FromSDKWrite(ctx.DB())
+		tenant := ctx.Identity().Tenant
+		approval, err := store.GetApproval(ctx.Context(), db, tenant, in.ApprovalID)
+		if err != nil {
+			return StartApprovalFlowOutput{}, wrapProposalStage("flow_ref_persist", err)
+		}
+		if approval != nil && approval.FlowExecRef != "" {
+			return StartApprovalFlowOutput{ExecRef: approval.FlowExecRef, AlreadyStarted: true}, nil
+		}
+		execRef, err := sdk.Start(ctx, "start_approval_flow", b.GmailSendFlowRef, in.SendInput)
+		if err != nil {
+			return StartApprovalFlowOutput{}, wrapProposalStage("flow_start", err)
+		}
+		if err := store.SetApprovalFlowExecRef(ctx.Context(), db, tenant, in.ApprovalID, execRef); err != nil {
+			return StartApprovalFlowOutput{}, wrapProposalStage("flow_ref_persist", err)
+		}
+		return StartApprovalFlowOutput{ExecRef: execRef}, nil
+	}
+	b.StartApprovalFlowOp = execa.CommandOp[StartApprovalFlowInput, StartApprovalFlowOutput]{
+		Ref:  sdk.Command[StartApprovalFlowInput, StartApprovalFlowOutput](b.App, OpApprovalFlowStart, startFlowSpec, startFlowHandler),
+		Spec: startFlowSpec, Handler: startFlowHandler,
 	}
 
 	decideSpec := sdk.Spec[ApprovalDecisionInput]{
