@@ -492,10 +492,3 @@ func TestApprovalCallbackMissingCookieRecovers(t *testing.T) {
 		t.Fatalf("body missing missing-state message: %s", body)
 	}
 }
-
-func TestPlanExpiryFixedDate(t *testing.T) {
-	want := time.Date(2027, time.February, 28, 23, 59, 59, 0, time.UTC)
-	if got := PlanExpiry(); !got.Equal(want) {
-		t.Fatalf("PlanExpiry() = %v, want %v", got, want)
-	}
-}

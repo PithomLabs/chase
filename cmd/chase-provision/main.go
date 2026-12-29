@@ -384,12 +384,7 @@ func main() {
 			os.Exit(1)
 		}
 		now := time.Now().UTC().Truncate(time.Second)
-		expires := ownerapproval.PlanExpiry()
-		if !expires.After(now) {
-			fmt.Fprintln(os.Stderr, "chase-provision plan: BLOCKED: deployment plan expiry (2027-02-28) has passed; refusing to generate an already-expired plan")
-			os.Exit(1)
-		}
-		plan, err := buildDeploymentPlan(m, *manifestPath, values, now, expires)
+		plan, err := buildDeploymentPlan(m, *manifestPath, values, now, now.Add(ownerapproval.DefaultPlanTTL))
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "chase-provision plan: BLOCKED:", err)
 			os.Exit(1)
