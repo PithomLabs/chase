@@ -1,47 +1,60 @@
-APPROVED — IMPLEMENTATION MAY PROCEED
+NOT APPROVED FOR SIGNATURE YET — TWO NARROW BLOCKERS
 
-This revision is approved. The four refinements are incorporated, and the most important product acceptance criterion is now explicit: **you personally test Approve & Send in the deployed application before automated video recording.**&#x20;
+The important progress: **the digest itself is correct.** I independently reconstructed the canonical Go plan serialization from your supplied `live-plan.json` and obtained exactly:
 
-rc_digest3_plan(1).md
+`6779f5fc6c702fcd104fd7a489e2b275a8bb162772ad0d2a863d26afabe646ee`
 
+### **What passed**
 
+| Verification                | Result                                        |
+| --------------------------- | --------------------------------------------- |
+| Plan SHA-256                | `e3d25852…` — PASS                            |
+| Evidence manifest SHA-256   | `edde41ca…` — PASS                            |
+| Config fingerprint          | `1b0542ae…` — PASS                            |
+| Canonical deployment digest | Exact match — PASS                            |
+| Source commit               | `9b558f2d…` — verified                        |
+| Expiry                      | Exactly 24 hours — PASS                       |
+| Signed operations           | migrate, secrets, deploy only — PASS          |
+| Sender identity             | Both values match and are digest-bound — PASS |
 
-The scope is right. We are protecting the deployment and demo workflow, not building a general-purpose deployment framework.
-
-### **Two implementation details to preserve**
-
-1\. **Neon retention verification:** Read `history_retention_seconds` from the Neon project settings, rather than assuming it is a branch-record field. For same-branch restoration, the API requires a source timestamp or LSN and `preserve_under_name`; preserve the pre-restore branch state. The restore itself remains outside preflight.&#x20;
+The GitHub source confirms the new preflight and archive-build implementation. The Neon approach also matches its documented API: project-level `history_retention_seconds`, and same-branch PITR using a timestamp or LSN with `preserve_under_name`.&#x20;
 
 [image](https://www.google.com/s2/favicons?domain=https://neon.com\&sz=32)
 
-Neon Docs+2
+Neon Docs+1
 
 
 
-2\. **Journal failure handling:** The planned ordering correctly checks prerequisites before consuming approval. One residual case needs explicit handling: if the actual durable intent append fails after operation authorization has been consumed, stop without making the external mutation. Do not manually clear the consumed marker; regenerate authorization rather than risk replay.
+### **Two corrections required**
 
-These are implementation details, not reasons to reopen the architecture or expand the plan.
+**1. Journal completion failures must stop execution.**
 
-### **Authorized implementation scope**
+In `preflight.go`, `journalDone()` currently logs a warning but does not return an error. Callers continue regardless.
 
-Proceed with the planned work:
+For example, if the migration succeeds but its completion record cannot be persisted, the code can still write `migrations-ready`, allowing secrets staging to proceed.
 
-- Verify-only digest attestation.
-- Read-only preflight and digest-bound marker.
-- Durable per-target write-ahead journal.
-- Git-checkout-only source verification and archive builds.
-- Focused tests, PG18, race, vet and gitleaks.
-- Commit and push the implementation.
-- Review and commit the intentional video-demo review-document change.
-- Generate the fresh 24-hour digest and deliver the complete `live-plan.json`.
+Required behavior: propagate the journal completion error and stop before any subsequent mutation or readiness marker. Report that the previous mutation occurred but its completion was not durably recorded. Do not blindly retry it.
 
-### **Acceptance remains in this order**
+[Implementation](https://github.com/PithomLabs/chase/blob/9b558f2d70035e89c420fc8c1c0bd47cab30b04f/cmd/chase-provision/preflight.go?utm_source=chatgpt.com)
 
-1. Deploy and verify health plus Box canary.
-2. **You manually test Approve & Send** using the controlled demo recipient. Verify actual delivery, Email receipt, persisted sent action and completed UI state.
-3. You explicitly accept the manual test.
-4. Only then run automated Playwright video capture.
+**2. Preflight must validate the actual Neon target identity.**
 
-**Authorization boundary:** this approves implementation of the plan. It does not sign a deployment digest or authorize live mutations. `e88fbeb6…` remains DO NOT SIGN. The new digest must return for signature review.
+The code fetches the configured Neon branch ID and records the returned branch name, but does not check that the returned name equals the digest-bound `NEON_BRANCH_NAME`.
 
-Let's keep the objective fixed: **prove CHASE can successfully collect through Approve & Send, then record that working experience.**
+It also accepts Core machine inventory entries without verifying that every machine has both a nonempty ID and image reference.
+
+Require exact branch ID/name correspondence and complete machine identities before writing `preflight-ready.json`. Otherwise an incorrectly configured branch or incomplete rollback inventory could pass preflight.
+
+[Preflight implementation](https://github.com/PithomLabs/chase/blob/9b558f2d70035e89c420fc8c1c0bd47cab30b04f/cmd/chase-provision/main.go?utm_source=chatgpt.com) · [Fly inventory](https://github.com/PithomLabs/chase/blob/9b558f2d70035e89c420fc8c1c0bd47cab30b04f/internal/provisioning/provisioning.go?utm_source=chatgpt.com)
+
+One smaller journal accuracy issue: migration intent currently records `migrations_in_plan`, not the actual previously applied migration set promised by the plan. Please record the actual prior state or clearly identify Neon PITR as the authoritative recovery anchor instead.
+
+### **Recommendation**
+
+These are focused corrections, not a reason to redesign CHASE or expand the MVP.
+
+Please fix them in the current implementation, run the focused tests and relevant verification, push, and regenerate the digest. Then bring back the complete `live-plan.json`.
+
+**Do not sign&#x20;**`6779f5fc…`**&#x20;yet.** The previous `e88fbeb6…` remains superseded and unsigned.
+
+The destination remains unchanged: deploy, verify, personally test Approve & Send, accept the result, and only then record the automated video demo.
