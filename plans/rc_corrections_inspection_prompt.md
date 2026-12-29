@@ -56,3 +56,15 @@ On APPROVED, the next step is one fresh Owner-signed digest
 covering the combined RC + migrations 000008/000009 + the
 `option-a`→`resend` secrets flip, then deploy → canary →
 Step 0 reconciliation observed before any recording.
+
+## Follow-up (C2 RLS blocker, commit fca418c)
+
+Per the focused reinspection P1: `miniapp_exec_refs` resolution now
+runs inside `store.InTenantReadTx` (tenant-armed read-only tx), so
+the FORCE-RLS row is visible under the production `NOBYPASSRLS`
+role. Regression test `TestSweepExecRefResolutionUnderRLSRole`
+builds a restricted role pool AND a role-backed Flow runtime/store:
+negative control (bare query → ErrNoRows), then sweep resolves the
+ref, CAS-cancels a RUNNING workflow, and finalizes the Step 0
+shape — all under the restricted role. C1/C3/ProviderIDFor
+untouched since their PASS.
