@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 )
 
 type consumeCall struct {
@@ -142,5 +143,32 @@ func TestClassifyTransportError(t *testing.T) {
 		if got := classifyTransportError(tc.err); got != tc.want {
 			t.Fatalf("%s: classify = %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestAttemptTracePhaseAttrs(t *testing.T) {
+	base := time.Now()
+	tr := &attemptTrace{start: base}
+	if attrs := tr.phaseAttrs(); len(attrs) != 0 {
+		t.Fatalf("empty trace attrs = %v, want none", attrs)
+	}
+	tr.dnsStart = base
+	tr.dnsDone = base.Add(12 * time.Millisecond)
+	tr.firstByte = base.Add(90 * time.Millisecond)
+	attrs := tr.phaseAttrs()
+	want := map[string]int64{"dns_ms": 12, "first_byte_ms": 90}
+	found := map[string]int64{}
+	for i := 0; i+1 < len(attrs); i += 2 {
+		if v, ok := attrs[i+1].(int64); ok {
+			found[attrs[i].(string)] = v
+		}
+	}
+	for k, v := range want {
+		if found[k] != v {
+			t.Fatalf("attrs %v missing %s=%d (found %v)", attrs, k, v, found)
+		}
+	}
+	if _, bad := found["connect_ms"]; bad {
+		t.Fatalf("unset connect phase must be omitted: %v", found)
 	}
 }

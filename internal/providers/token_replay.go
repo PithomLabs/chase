@@ -3,6 +3,7 @@ package providers
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
 	"time"
 )
@@ -69,6 +71,49 @@ func NewHTTPReplayChecker(coreURL string, client *http.Client) *HTTPReplayChecke
 		client = &http.Client{Timeout: 6 * time.Second}
 	}
 	return &HTTPReplayChecker{CoreURL: strings.TrimRight(strings.TrimSpace(coreURL), "/"), Client: client}
+}
+
+// attemptTrace captures transport phase timings for one consume
+// attempt (diagnostics only; unset phases stay zero and are omitted).
+type attemptTrace struct {
+	start     time.Time
+	dnsStart  time.Time
+	dnsDone   time.Time
+	connStart time.Time
+	connDone  time.Time
+	tlsDone   time.Time
+	firstByte time.Time
+}
+
+func (t *attemptTrace) trace() *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		DNSStart:             func(httptrace.DNSStartInfo) { t.dnsStart = time.Now() },
+		DNSDone:              func(httptrace.DNSDoneInfo) { t.dnsDone = time.Now() },
+		ConnectStart:         func(network, addr string) { t.connStart = time.Now() },
+		ConnectDone:          func(network, addr string, err error) { t.connDone = time.Now() },
+		TLSHandshakeStart:    func() {},
+		TLSHandshakeDone:     func(tls.ConnectionState, error) { t.tlsDone = time.Now() },
+		GotFirstResponseByte: func() { t.firstByte = time.Now() },
+		WroteRequest:         func(httptrace.WroteRequestInfo) {},
+	}
+}
+
+// phaseAttrs renders completed phase durations as slog attrs.
+func (t *attemptTrace) phaseAttrs() []any {
+	var attrs []any
+	if !t.dnsStart.IsZero() && !t.dnsDone.IsZero() {
+		attrs = append(attrs, "dns_ms", t.dnsDone.Sub(t.dnsStart).Milliseconds())
+	}
+	if !t.connStart.IsZero() && !t.connDone.IsZero() {
+		attrs = append(attrs, "connect_ms", t.connDone.Sub(t.connStart).Milliseconds())
+	}
+	if !t.connDone.IsZero() && !t.tlsDone.IsZero() {
+		attrs = append(attrs, "tls_ms", t.tlsDone.Sub(t.connDone).Milliseconds())
+	}
+	if !t.firstByte.IsZero() && !t.start.IsZero() {
+		attrs = append(attrs, "first_byte_ms", t.firstByte.Sub(t.start).Milliseconds())
+	}
+	return attrs
 }
 
 // classifyTransportError buckets a transport failure for diagnostics
@@ -149,7 +194,9 @@ func (c *HTTPReplayChecker) Check(ctx context.Context, token, audience, operatio
 			case <-time.After(backoff):
 			}
 		}
-		req, err := http.NewRequestWithContext(deadlineCtx, http.MethodPost,
+		trace := &attemptTrace{start: time.Now()}
+		reqCtx := httptrace.WithClientTrace(deadlineCtx, trace.trace())
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost,
 			c.CoreURL+"/internal/service-token/consume", bytes.NewReader(raw))
 		if err != nil {
 			return err
@@ -160,9 +207,11 @@ func (c *HTTPReplayChecker) Check(ctx context.Context, token, audience, operatio
 		resp, err := c.Client.Do(req)
 		if err != nil {
 			slog.Warn("replay check attempt failed",
-				"operation", operation, "attempt", attempt+1,
-				"outcome_class", classifyTransportError(err), "http_status", 0,
-				"elapsed_ms", time.Since(attemptStart).Milliseconds())
+				append([]any{
+					"operation", operation, "attempt", attempt + 1,
+					"outcome_class", classifyTransportError(err), "http_status", 0,
+					"elapsed_ms", time.Since(attemptStart).Milliseconds(),
+				}, trace.phaseAttrs()...)...)
 			lastErr = fmt.Errorf("%w: transport", ErrReplayUnavailable)
 			continue
 		}
@@ -179,9 +228,11 @@ func (c *HTTPReplayChecker) Check(ctx context.Context, token, audience, operatio
 			return nil
 		case status == http.StatusTooManyRequests || status >= 500:
 			slog.Warn("replay check attempt failed",
-				"operation", operation, "attempt", attempt+1,
-				"outcome_class", "http_retryable", "http_status", status,
-				"elapsed_ms", time.Since(attemptStart).Milliseconds())
+				append([]any{
+					"operation", operation, "attempt", attempt + 1,
+					"outcome_class", "http_retryable", "http_status", status,
+					"elapsed_ms", time.Since(attemptStart).Milliseconds(),
+				}, trace.phaseAttrs()...)...)
 			lastErr = fmt.Errorf("%w: HTTP %d", ErrReplayUnavailable, status)
 			continue
 		default:

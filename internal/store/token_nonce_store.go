@@ -34,9 +34,6 @@ func ConsumeServiceTokenInvocation(ctx context.Context, pool *pgxpool.Pool, tena
 	}
 	candidate := hex.EncodeToString(receiptBytes[:])
 	err = InTenantTx(ctx, pool, tenant, func(db DB) error {
-		if _, err := db.Exec(ctx, `DELETE FROM chase_service_token_consumptions WHERE expires_at < now()`); err != nil {
-			return err
-		}
 		var inserted string
 		err := db.QueryRow(ctx, `
 INSERT INTO chase_service_token_consumptions
@@ -82,9 +79,6 @@ func ConsumeCoreTokenNonce(ctx context.Context, pool *pgxpool.Pool, tenant, jti,
 	}
 	var fresh bool
 	err := InTenantTx(ctx, pool, tenant, func(db DB) error {
-		if _, err := db.Exec(ctx, `DELETE FROM chase_token_nonces WHERE expires_at < now()`); err != nil {
-			return err
-		}
 		n, err := db.Exec(ctx, `
 INSERT INTO chase_token_nonces (tenant_id, jti, audience, operation, expires_at)
 VALUES ($1, $2, $3, $4, $5)
@@ -96,4 +90,16 @@ ON CONFLICT (tenant_id, jti, operation) DO NOTHING`, tenant, jti, audience, oper
 		return nil
 	})
 	return fresh, err
+}
+
+// DeleteExpiredTokenConsumptions removes expired consumption rows.
+// Called periodically by the host sweep, NOT on the consume hot path
+// (a DELETE round-trip per consume dominated cross-region latency;
+// JTIs are never reused, so expired rows are inert until swept).
+func DeleteExpiredTokenConsumptions(ctx context.Context, e Execer) error {
+	if _, err := e.Exec(ctx, `DELETE FROM chase_service_token_consumptions WHERE expires_at < now()`); err != nil {
+		return err
+	}
+	_, err := e.Exec(ctx, `DELETE FROM chase_token_nonces WHERE expires_at < now()`)
+	return err
 }

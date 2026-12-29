@@ -593,6 +593,14 @@ func (h *Host) SweepStaleGmailAttempts(ctx context.Context, olderThan time.Time)
 	}
 	updated := 0
 
+	// Phase 0: expired token consumption cleanup (best-effort;
+	// rows are inert after expiry and JTIs are never reused).
+	if err := store.InTenantTx(ctx, h.Pool, tenantID, func(db store.DB) error {
+		return store.DeleteExpiredTokenConsumptions(ctx, db)
+	}); err != nil {
+		slog.Warn("expired token consumption cleanup failed", "error", err.Error())
+	}
+
 	// Phase 1+2: pending actions with aged attempts.
 	var pendingIDs []string
 	if err := store.InTenantReadTx(ctx, h.Pool, tenantID, func(db store.DB) error {
