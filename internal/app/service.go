@@ -161,8 +161,15 @@ func (s *Service) Dashboard(ctx context.Context, q store.Queryer, tenantID, invo
 		return out, nil
 	}
 	if action != nil && action.Status == domain.ActionApplied && action.ProviderRef != "" {
-		out.UIState = "completed"
-		return out, nil
+		// A run created after this applied send supersedes it: fall
+		// through to the normal derivation (running / needs_approval /
+		// blocked on the newer run) instead of locking the case in
+		// completed forever. Unknown-outcome precedence below is
+		// unaffected (it applies to the latest action).
+		if run == nil || !run.CreatedAt.After(action.UpdatedAt) {
+			out.UIState = "completed"
+			return out, nil
+		}
 	}
 	if action != nil && action.Status == domain.ActionUnknown {
 		out.UIState = "blocked"

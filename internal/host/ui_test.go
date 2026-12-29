@@ -38,8 +38,8 @@ func TestEmbeddedUIHasFourStatesAndSixBlockedReasons(t *testing.T) {
 	if !strings.Contains(all, "reason !== 'paused' && reason !== 'gmail_outcome_unknown'") {
 		t.Error("UI blocked state lacks guarded Start review retry")
 	}
-	if n := strings.Count(all, "request_id: newRequestID()"); n != 2 {
-		t.Errorf("UI Start review handlers send request_id %d times, want 2 (ready + blocked)", n)
+	if n := strings.Count(all, "request_id: newRequestID()"); n != 3 {
+		t.Errorf("UI Start review handlers send request_id %d times, want 3 (ready + blocked + completed)", n)
 	}
 	for _, forbidden := range []string{"gmail.googleapis.com", "api.box.com", "api.stripe.com", "api.resend.com", "pinecone.io"} {
 		if strings.Contains(all, forbidden) {

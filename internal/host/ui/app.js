@@ -254,6 +254,11 @@ function render(d) {
     c.appendChild(el('div', 'muted', `Recorded: ${d.action?.updated_at || ''}`));
     root.appendChild(c);
     root.appendChild(el('p', 'muted', 'The page reflects the latest saved case state. Refresh to reload it.'));
+    const rerun = el('div', 'actions');
+    const btn = el('button', 'primary', 'Start review');
+    btn.onclick = async () => { btn.disabled = true; try { await post('/api/run-agent', {invoice_id: d.invoice.id, request_id: newRequestID()}); await refresh(); } catch (e) { showError(e); btn.disabled = false; } };
+    rerun.appendChild(btn);
+    root.appendChild(rerun);
     return;
   }
   // Blocked
