@@ -80,8 +80,8 @@ type EmailDeliveryResponse struct {
 	// AcceptedAt is RFC3339 text (the capability response must stay
 	// a closed wire projection; time.Time would be opaque).
 	AcceptedAt string `json:"accepted_at,omitempty"`
-	Diagnostic        string       `json:"diagnostic,omitempty"`
-	Reconciled        bool         `json:"reconciled,omitempty"`
+	Diagnostic string `json:"diagnostic,omitempty"`
+	Reconciled bool   `json:"reconciled,omitempty"`
 }
 
 // ReconcileRef identifies an existing logical effect for lookup
