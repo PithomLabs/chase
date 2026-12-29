@@ -766,6 +766,19 @@ func (h *Host) sweepLegacyUnknown(ctx context.Context, tenantID, actionID string
 	if err != nil {
 		return 0, err
 	}
+	via := "message-id search"
+	if !found {
+		// Gmail rewrites caller-supplied Message-IDs on send, so
+		// pre-E1 sends are permanently invisible to rfc822msgid
+		// search. Fall back to sent-mail evidence: recipient +
+		// subject + exact recorded-body verification (unique
+		// match only; see LegacyGmailReconciler).
+		providerRef, threadID, found, err = reconciler.SearchSentByRecipientSubject(ctx, tenantID, ac.clientEmail, ac.subject, ac.body)
+		if err != nil {
+			return 0, err
+		}
+		via = "sent search"
+	}
 	if !found {
 		// Inconclusive (including eventual-consistency absence):
 		// remains UNKNOWN; a later sweep searches again.
@@ -782,7 +795,7 @@ func (h *Host) sweepLegacyUnknown(ctx context.Context, tenantID, actionID string
 	}); err != nil {
 		return 0, err
 	}
-	slog.Info("sweep legacy reconciled unknown send", "action_id", actionID, "provider_message_id", providerRef)
+	slog.Info("sweep legacy reconciled unknown send", "action_id", actionID, "provider_message_id", providerRef, "via", via)
 	return 1, nil
 }
 

@@ -112,30 +112,228 @@ func (r *LegacyGmailReconciler) SearchByMessageID(ctx context.Context, tenantID,
 // gmailSearchByMessageID runs the documented rfc822msgid: search and
 // returns the single matching message's Gmail IDs when present.
 func gmailSearchByMessageID(ctx context.Context, transport *GmailTransport, headers map[string]string, messageID string) (providerRef, threadID string, found bool, err error) {
-	resp, err := transport.do(ctx, http.MethodGet, "/gmail/v1/users/me/messages",
-		"q="+url.QueryEscape("rfc822msgid:"+messageID), headers, nil)
+	bare := strings.Trim(strings.TrimSpace(messageID), "<>")
+	if bare == "" {
+		return "", "", false, fmt.Errorf("legacy gmail reconciler: message-id required")
+	}
+	hits, err := gmailListMessages(ctx, transport, headers, "rfc822msgid:<"+bare+">")
 	if err != nil {
 		return "", "", false, err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", "", false, &ProviderHTTPError{Op: "gmail.reconcile", Status: resp.StatusCode, Body: truncateBody(resp.Body)}
+	if len(hits) == 1 && hits[0].ID != "" && hits[0].ThreadID != "" {
+		return hits[0].ID, hits[0].ThreadID, true, nil
 	}
-	var parsed struct {
-		Messages []struct {
-			ID       string `json:"id"`
-			ThreadID string `json:"threadId"`
-		} `json:"messages"`
-	}
-	if err := json.Unmarshal(resp.Body, &parsed); err != nil {
-		return "", "", false, err
-	}
-	if len(parsed.Messages) == 1 && parsed.Messages[0].ID != "" && parsed.Messages[0].ThreadID != "" {
-		return parsed.Messages[0].ID, parsed.Messages[0].ThreadID, true, nil
-	}
-	if len(parsed.Messages) > 1 {
-		return "", "", false, fmt.Errorf("legacy gmail reconciler: ambiguous message-id search (%d hits)", len(parsed.Messages))
+	if len(hits) > 1 {
+		return "", "", false, fmt.Errorf("legacy gmail reconciler: ambiguous message-id search (%d hits)", len(hits))
 	}
 	return "", "", false, nil
+}
+
+type gmailMessageRef struct {
+	ID       string `json:"id"`
+	ThreadID string `json:"threadId"`
+}
+
+// gmailListMessages paginates a Gmail list query to completion.
+// Uniqueness judgments are only sound over the full result set,
+// so hitting the page cap without exhausting nextPageToken is an
+// inconclusive error, never a partial result.
+func gmailListMessages(ctx context.Context, transport *GmailTransport, headers map[string]string, query string) ([]gmailMessageRef, error) {
+	const maxPages = 20
+	var out []gmailMessageRef
+	pageToken := ""
+	for page := 0; page < maxPages; page++ {
+		q := "q=" + url.QueryEscape(query) + "&maxResults=100"
+		if pageToken != "" {
+			q += "&pageToken=" + url.QueryEscape(pageToken)
+		}
+		resp, err := transport.do(ctx, http.MethodGet, "/gmail/v1/users/me/messages", q, headers, nil)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, &ProviderHTTPError{Op: "gmail.reconcile", Status: resp.StatusCode, Body: truncateBody(resp.Body)}
+		}
+		var parsed struct {
+			Messages      []gmailMessageRef `json:"messages"`
+			NextPageToken string            `json:"nextPageToken"`
+		}
+		if err := json.Unmarshal(resp.Body, &parsed); err != nil {
+			return nil, err
+		}
+		out = append(out, parsed.Messages...)
+		pageToken = parsed.NextPageToken
+		if pageToken == "" {
+			return out, nil
+		}
+	}
+	return nil, fmt.Errorf("legacy gmail reconciler: message search exceeded %d pages without exhausting results (inconclusive)", maxPages)
+}
+
+// SearchSentByRecipientSubject is the fallback legacy evidence
+// search for sends whose Message-ID Gmail rewrote (Gmail assigns
+// its own Message-ID on send, so rfc822msgid searches for the
+// caller-supplied ID miss forever). It paginates the Sent search
+// to completion and verifies each candidate's recipient, subject,
+// and normalized plain-text body against the recorded send. Only
+// exactly one verified match counts as found; zero matches are
+// inconclusive and multiple verified matches are ambiguous —
+// callers must leave the outcome UNKNOWN in both cases.
+func (r *LegacyGmailReconciler) SearchSentByRecipientSubject(ctx context.Context, tenantID, recipient, subject, body string) (providerRef, threadID string, found bool, err error) {
+	if r == nil || r.Transport == nil {
+		return "", "", false, fmt.Errorf("legacy gmail reconciler: transport unavailable")
+	}
+	recipient = strings.TrimSpace(recipient)
+	subject = strings.TrimSpace(subject)
+	if recipient == "" || subject == "" || strings.TrimSpace(body) == "" {
+		return "", "", false, fmt.Errorf("legacy gmail reconciler: recipient, subject, and recorded body are all required for sent-search evidence")
+	}
+	headers, err := gmailAuthHeaders(ctx, r.AccessToken, tenantID)
+	if err != nil {
+		return "", "", false, err
+	}
+	querySubject := strings.ReplaceAll(subject, `"`, "")
+	query := fmt.Sprintf("in:sent to:%s subject:%s", recipient, querySubject)
+	candidates, err := gmailListMessages(ctx, r.Transport, headers, query)
+	if err != nil {
+		return "", "", false, err
+	}
+	wantBody := normalizeMailBody(body)
+	var verified []gmailMessageRef
+	for _, c := range candidates {
+		msg, ferr := gmailFetchMessage(ctx, r.Transport, headers, c.ID)
+		if ferr != nil {
+			return "", "", false, ferr
+		}
+		if !strings.EqualFold(mailboxAddress(msg.To), recipient) {
+			continue
+		}
+		if strings.TrimSpace(msg.Subject) != subject {
+			continue
+		}
+		if normalizeMailBody(msg.Body) != wantBody {
+			continue
+		}
+		verified = append(verified, gmailMessageRef{ID: msg.ID, ThreadID: msg.ThreadID})
+	}
+	if len(verified) == 1 && verified[0].ID != "" && verified[0].ThreadID != "" {
+		return verified[0].ID, verified[0].ThreadID, true, nil
+	}
+	if len(verified) > 1 {
+		return "", "", false, fmt.Errorf("legacy gmail reconciler: ambiguous sent-search evidence (%d body-verified matches)", len(verified))
+	}
+	return "", "", false, nil
+}
+
+func normalizeMailBody(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.TrimSpace(s)
+}
+
+// mailboxAddress extracts the addr-spec from a To header value
+// ("Name <a@b>" or bare "a@b").
+func mailboxAddress(v string) string {
+	v = strings.TrimSpace(v)
+	if i := strings.Index(v, "<"); i >= 0 {
+		if j := strings.Index(v[i:], ">"); j >= 0 {
+			return strings.TrimSpace(v[i+1 : i+j])
+		}
+	}
+	if i := strings.Index(v, ","); i >= 0 {
+		v = strings.TrimSpace(v[:i])
+	}
+	return v
+}
+
+type gmailFetchedMessage struct {
+	ID       string
+	ThreadID string
+	To       string
+	Subject  string
+	Body     string
+}
+
+func gmailFetchMessage(ctx context.Context, transport *GmailTransport, headers map[string]string, id string) (gmailFetchedMessage, error) {
+	resp, err := transport.do(ctx, http.MethodGet, "/gmail/v1/users/me/messages/"+url.PathEscape(id), "format=full", headers, nil)
+	if err != nil {
+		return gmailFetchedMessage{}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return gmailFetchedMessage{}, &ProviderHTTPError{Op: "gmail.reconcile", Status: resp.StatusCode, Body: truncateBody(resp.Body)}
+	}
+	var doc struct {
+		ID       string `json:"id"`
+		ThreadID string `json:"threadId"`
+		Payload  struct {
+			Headers []struct {
+				Name  string `json:"name"`
+				Value string `json:"value"`
+			} `json:"headers"`
+			Body struct {
+				Data string `json:"data"`
+			} `json:"body"`
+			Parts []gmailPart `json:"parts"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal(resp.Body, &doc); err != nil {
+		return gmailFetchedMessage{}, err
+	}
+	out := gmailFetchedMessage{ID: doc.ID, ThreadID: doc.ThreadID}
+	for _, h := range doc.Payload.Headers {
+		switch {
+		case strings.EqualFold(h.Name, "To"):
+			out.To = h.Value
+		case strings.EqualFold(h.Name, "Subject"):
+			out.Subject = h.Value
+		}
+	}
+	out.Body = decodeGmailPart(doc.Payload.Body.Data)
+	if out.Body == "" {
+		for _, p := range doc.Payload.Parts {
+			if b := firstTextPlain(p); b != "" {
+				out.Body = b
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+type gmailPart struct {
+	MimeType string `json:"mimeType"`
+	Body     struct {
+		Data string `json:"data"`
+	} `json:"body"`
+	Parts []gmailPart `json:"parts"`
+}
+
+func firstTextPlain(p gmailPart) string {
+	if strings.EqualFold(p.MimeType, "text/plain") {
+		if b := decodeGmailPart(p.Body.Data); b != "" {
+			return b
+		}
+	}
+	for _, sub := range p.Parts {
+		if b := firstTextPlain(sub); b != "" {
+			return b
+		}
+	}
+	return ""
+}
+
+func decodeGmailPart(data string) string {
+	data = strings.TrimSpace(data)
+	if data == "" {
+		return ""
+	}
+	if raw, err := base64.RawURLEncoding.DecodeString(data); err == nil {
+		return string(raw)
+	}
+	if raw, err := base64.URLEncoding.DecodeString(data); err == nil {
+		return string(raw)
+	}
+	return ""
 }
 
 func gmailAuthHeaders(ctx context.Context, accessToken func(context.Context, string) (string, error), tenantID string) (map[string]string, error) {

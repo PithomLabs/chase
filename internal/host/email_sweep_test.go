@@ -461,3 +461,66 @@ WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, actionID); err != nil {
 		t.Fatalf("role-runtime workflow status = %v, want canceled (RUNNING->CANCELED CAS fence under restricted role)", wf.Status)
 	}
 }
+
+// Gmail rewrites caller-supplied Message-IDs on send, so a legacy
+// UNKNOWN whose wire Message-ID was act_<proposal>@chase.local is
+// invisible to rfc822msgid search. The sweep must fall back to
+// sent-mail evidence (recipient + subject + exact body) and
+// finalize only the unique verified match.
+func TestSweepLegacyReconcileViaSentSearchFallback(t *testing.T) {
+	gw := newGoldenWorld(t)
+	sess, approval := gw.driveRole2AToApproval(t)
+	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
+		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
+	}, nil); code != http.StatusOK {
+		t.Fatalf("approve HTTP %d", code)
+	}
+	state := waitDashboardState(t, gw, sess, "completed", "")
+	actionID := state.Action.ID
+	ctx := context.Background()
+	if _, err := gw.host.Pool.Exec(ctx, `
+UPDATE chase_external_actions
+SET status='unknown', provider='gmail', effect_id='eff-fallback',
+    provider_ref='', thread_id='', rfc822_message_id=''
+WHERE tenant_id=$1 AND id=$2`, DemoTenantID, actionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gw.host.Pool.Exec(ctx, `
+UPDATE chase_gmail_send_attempts
+SET outcome='unknown', effect_id='eff-fallback', provider_message_id='', thread_id=''
+WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, actionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gw.host.Pool.Exec(ctx, `DELETE FROM chase_send_receipts WHERE tenant_id=$1 AND id=$2`,
+		DemoTenantID, "rcpt_"+actionID); err != nil {
+		t.Fatal(err)
+	}
+	// Recorded proposal subject/body are the fallback evidence.
+	var subject, body string
+	if err := gw.host.Pool.QueryRow(ctx, `SELECT subject, body FROM chase_proposals
+WHERE tenant_id=$1 ORDER BY created_at DESC LIMIT 1`, DemoTenantID).Scan(&subject, &body); err != nil {
+		t.Fatal(err)
+	}
+	gw.gmailMu.Lock()
+	gw.gmailRead = []providers.GmailMessage{{
+		ID: "gm-fallback", ThreadID: "th-fallback",
+		From: gw.host.Cfg.OwnerEmail, To: "billing@acme.test",
+		Subject: subject, Body: body,
+		// Gmail-rewritten Message-ID: rfc822msgid search for the
+		// caller-supplied act_...@chase.local must miss.
+		RFC822MessageID: "CAKrewritten123@mail.gmail.com",
+		ReceivedAt:      time.Now().UTC(),
+	}}
+	gw.gmailMu.Unlock()
+	gw.host.legacyReconciler = &providers.LegacyGmailReconciler{
+		Transport: providers.NewGmailTransport(gw.gmail.URL, gw.gmail.Client()),
+	}
+	if _, err := gw.host.SweepStaleGmailAttempts(ctx, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	final := waitDashboardState(t, gw, sess, "completed", "")
+	if final.Action == nil || final.Action.Status != domain.ActionApplied ||
+		final.Action.ProviderRef != "gm-fallback" || final.Action.ThreadID != "th-fallback" {
+		t.Fatalf("fallback-reconciled action = %+v, want applied gm-fallback/th-fallback", final.Action)
+	}
+}

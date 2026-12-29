@@ -237,8 +237,25 @@ func newGoldenWorldWithScenario(t *testing.T, scenario *benchmark.Scenario, muta
 			}
 			gw.gmailMu.Lock()
 			gw.gmailAuth = append(gw.gmailAuth, r.Header.Get("Authorization"))
+			q := r.URL.Query().Get("q")
+			// rfc822msgid searches filter on recorded RFC822MessageID
+			// evidence when entries carry it (rewritten-ID shapes);
+			// entries without evidence keep the legacy return-all.
+			anyEvidence := false
+			for _, m := range gw.gmailRead {
+				if m.RFC822MessageID != "" {
+					anyEvidence = true
+					break
+				}
+			}
 			msgs := make([]map[string]string, 0, len(gw.gmailRead))
 			for _, m := range gw.gmailRead {
+				if anyEvidence && strings.HasPrefix(q, "rfc822msgid:") {
+					want := strings.Trim(strings.TrimPrefix(q, "rfc822msgid:"), "<>")
+					if !strings.EqualFold(strings.Trim(m.RFC822MessageID, "<>"), want) {
+						continue
+					}
+				}
 				msgs = append(msgs, map[string]string{"id": m.ID, "threadId": m.ThreadID})
 			}
 			gw.gmailMu.Unlock()
