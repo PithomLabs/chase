@@ -16,6 +16,11 @@ func TestDashboardNewerRunSupersedesApplied(t *testing.T) {
 	gw := newGoldenWorld(t)
 	sess, approval := gw.driveRole2AToApproval(t)
 	seedLegacyAction(t, gw, approval.ID, domain.ActionApplied, "eff-v1-applied", "gmail-sent-1", "gmail-thread-sent-1")
+	// Legacy completion also consumed the approval itself.
+	if _, err := gw.host.Pool.Exec(context.Background(), `UPDATE chase_approvals SET status='applied', consumed_at=now()
+WHERE tenant_id=$1 AND id=$2`, DemoTenantID, approval.ID); err != nil {
+		t.Fatal(err)
+	}
 	state := waitDashboardState(t, gw, sess, "completed", "")
 	if state.Action == nil {
 		t.Fatal("completed state without action")
