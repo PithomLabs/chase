@@ -8,89 +8,18 @@ import (
 	"fmt"
 	"net/mail"
 	"strings"
-	"time"
 
 	sdk "github.com/PithomLabs/miniapp-studio/sdk"
 )
 
 // ResendAdapterVersion/LocalAdapterVersion are declared in types.go.
 
-// customerEmailTransport is the Core-side transport to the
-// Notification Worker customer-send operation (implemented by
-// NotificationClient). The Resend credential itself never leaves
-// the worker.
+// customerEmailTransport is the Core-side read-only transport to
+// the Notification Worker for legacy reconcile lookups (implemented
+// by NotificationClient). No customer-send operation exists in
+// v0.1.0 (D8).
 type customerEmailTransport interface {
-	SendCustomerEmail(ctx context.Context, req EmailDeliveryRequest) (EmailDeliveryResponse, error)
 	RetrieveCustomerEmail(ctx context.Context, tenantID, providerMessageID string) (EmailDeliveryResponse, error)
-}
-
-// ResendEmailAdapter executes sends through the Notification Worker.
-// It declares Resend's actual guarantees, including the 24-hour
-// idempotency retention window: after it expires the provider may
-// treat a reused key as a new send, so CHASE must not retry then
-// (enforced by the capability before dispatch).
-type ResendEmailAdapter struct {
-	Client customerEmailTransport
-}
-
-func NewResendEmailAdapter(client customerEmailTransport) *ResendEmailAdapter {
-	return &ResendEmailAdapter{Client: client}
-}
-
-func (a *ResendEmailAdapter) Guarantees() AdapterGuarantees {
-	return AdapterGuarantees{
-		Provider:              "resend",
-		Version:               ResendAdapterVersion,
-		IdempotencyRetention:  24 * time.Hour,
-		ReconcileByProviderID: true,
-		ReconcileByMessageID:  false,
-		SupportsCustomHeaders: true,
-		// Resend generates its own Message-ID; a caller-supplied
-		// header is best-effort only and never guaranteed.
-		SupportsMessageIDInput: false,
-		ClassificationDoc:      "resend: 400/401/403/404/422/429 known rejections -> not_applied; 409 (concurrent or key-reuse) and 5xx/unclassified -> unknown",
-	}
-}
-
-func (a *ResendEmailAdapter) Send(ctx any, _ sdk.Connection, req EmailDeliveryRequest, _ string) (EmailDeliveryResponse, error) {
-	cctx, ok := ctx.(context.Context)
-	if !ok || cctx == nil {
-		cctx = context.Background()
-	}
-	if a.Client == nil {
-		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: "worker_transport_unavailable"}, fmt.Errorf("resend adapter: notification client unavailable")
-	}
-	resp, err := a.Client.SendCustomerEmail(cctx, req)
-	if resp.Provider == "" {
-		resp.Provider = "resend"
-	}
-	if err != nil {
-		if resp.Outcome == "" {
-			resp.Outcome = EmailUnknown
-		}
-		if resp.Diagnostic == "" {
-			resp.Diagnostic = "worker_transport_error"
-		}
-		return resp, err
-	}
-	return resp, nil
-}
-
-func (a *ResendEmailAdapter) Reconcile(ctx any, _ sdk.Connection, ref ReconcileRef) (EmailDeliveryResponse, error) {
-	cctx, ok := ctx.(context.Context)
-	if !ok || cctx == nil {
-		cctx = context.Background()
-	}
-	if a.Client == nil || strings.TrimSpace(ref.ProviderMessageID) == "" {
-		// Without a provider ID Resend offers no authoritative
-		// lookup by idempotency key or Message-ID: inconclusive.
-		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: "reconcile_unsupported_without_provider_id"}, ErrReconcileInconclusive
-	}
-	resp, err := a.Client.RetrieveCustomerEmail(cctx, ref.TenantID, ref.ProviderMessageID)
-	if resp.Provider == "" {
-		resp.Provider = "resend"
-	}
-	return resp, err
 }
 
 // LocalEmailAdapter is the in-process/local-mode adapter. It speaks

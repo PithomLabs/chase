@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -81,15 +80,12 @@ func (gw *goldenWorld) driveRole2AToApproval(t *testing.T) (string, domain.Appro
 	}
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		var bindings int
-		if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM miniapp_approval_bindings WHERE tenant_id=$1`, DemoTenantID).Scan(&bindings); err != nil {
-			t.Fatal(err)
-		}
-		if bindings == 1 {
+		state := gw.dashboardHTTP(t, sess)
+		if state.UIState == "needs_approval" && state.Approval != nil {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("approval not parked after 15s (bindings=%d)", bindings)
+			t.Fatalf("approval not prepared after 15s (state=%s)", state.UIState)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -169,82 +165,53 @@ func TestOwnerAPIRoutesRequireMembershipAndGrants(t *testing.T) {
 	}
 }
 
-func TestGmailSendDisabledBlocksApproval(t *testing.T) {
+// P0 regression (D8, v0.1.0): approvals are prepared for Owner
+// inspection only. There is no approve/send route, no external
+// action is created, and the provider is never called.
+func TestCustomerDeliveryUnavailablePreparedState(t *testing.T) {
 	gw := newGoldenWorld(t)
-	h := gw.host
-	h.Service.GmailSendEnabled = false
 	sess, approval := gw.driveRole2AToApproval(t)
-	var state domain.DashboardState
-	if code, body := gw.coreGet(t, "/api/dashboard", sess); code != 200 {
-		t.Fatalf("dashboard HTTP %d: %s", code, body)
-	} else if err := json.Unmarshal(body, &state); err != nil {
-		t.Fatal(err)
+	state := gw.dashboardHTTP(t, sess)
+	if state.UIState != "needs_approval" || state.Approval == nil || state.Proposal == nil {
+		t.Fatalf("prepared state = %+v", state.UIState)
 	}
-	if state.UIState != "blocked" || state.BlockedReason != domain.BlockedGmailDecisionPending {
-		t.Fatalf("disabled Gmail state = %+v", state)
+	if !strings.Contains(state.Proposal.Body, "Amount: 6000.00 USD") {
+		t.Fatalf("prepared proposal body lost exact payload: %q", state.Proposal.Body)
 	}
 	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
 		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
 	}, nil); code == http.StatusOK {
-		t.Fatal("approval succeeded while Gmail send decision is pending")
+		t.Fatal("approve route unexpectedly succeeded; customer delivery must be unavailable")
 	}
 	if gw.gmailHits.Load() != 0 {
-		t.Fatalf("Gmail hits = %d, want 0 while disabled", gw.gmailHits.Load())
+		t.Fatalf("Gmail hits = %d, want 0 (no send execution)", gw.gmailHits.Load())
+	}
+	var status string
+	var actions int
+	ctx := context.Background()
+	if err := gw.host.Pool.QueryRow(ctx, `SELECT status FROM chase_approvals WHERE tenant_id=$1 AND id=$2`, DemoTenantID, approval.ID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.host.Pool.QueryRow(ctx, `SELECT count(*) FROM chase_external_actions WHERE tenant_id=$1 AND approval_id=$2`, DemoTenantID, approval.ID).Scan(&actions); err != nil {
+		t.Fatal(err)
+	}
+	if status != domain.ApprovalPending || actions != 0 {
+		t.Fatalf("approval status=%q actions=%d, want pending/0 (prepared only)", status, actions)
 	}
 }
 
+// Legacy UNKNOWN outcomes (pre-removal actions) still block the UI:
+// the case derivation must surface them instead of needs_approval.
 func TestGmailUnknownOutcomePersistsAndBlocksUI(t *testing.T) {
 	gw := newGoldenWorld(t)
-	gw.gmailSendStatus = http.StatusOK
-	gw.gmailSendBody = `{"unexpected":"malformed success"}`
 	sess, approval := gw.driveRole2AToApproval(t)
-	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
-		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("approve HTTP %d", code)
+	seedLegacyAction(t, gw, approval.ID, domain.ActionUnknown, "eff-legacy-unknown", "", "")
+	state := waitDashboardState(t, gw, sess, "blocked", domain.BlockedGmailOutcomeUnknown)
+	if state.BlockedMessage != "Gmail send outcome UNKNOWN — do not retry automatically." {
+		t.Fatalf("blocked message = %q", state.BlockedMessage)
 	}
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		code, body := gw.coreGet(t, "/api/dashboard", sess)
-		if code == 200 {
-			var state domain.DashboardState
-			if err := json.Unmarshal(body, &state); err != nil {
-				t.Fatal(err)
-			}
-			if state.UIState == "blocked" && state.BlockedReason == domain.BlockedGmailOutcomeUnknown {
-				if state.BlockedMessage != "Gmail send outcome UNKNOWN — do not retry automatically." {
-					t.Fatalf("blocked message = %q", state.BlockedMessage)
-				}
-				break
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("dashboard did not surface Gmail UNKNOWN: %s", body)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if gw.gmailHits.Load() != 1 {
-		t.Fatalf("Gmail hits = %d, want exactly 1", gw.gmailHits.Load())
-	}
-	reconcileDeadline := time.Now().Add(5 * time.Second)
-	for gw.gmailReconcileHits.Load() == 0 {
-		if time.Now().After(reconcileDeadline) {
-			t.Fatal("malformed Gmail success never attempted authoritative reconciliation")
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	time.Sleep(600 * time.Millisecond)
-	if gw.gmailHits.Load() != 1 {
-		t.Fatalf("Gmail was retried after UNKNOWN: hits=%d", gw.gmailHits.Load())
-	}
-	var actionStatus, actionEffect string
-	if err := gw.host.Pool.QueryRow(context.Background(),
-		`SELECT status, effect_id FROM chase_external_actions WHERE tenant_id=$1 AND approval_id=$2`,
-		DemoTenantID, approval.ID).Scan(&actionStatus, &actionEffect); err != nil {
-		t.Fatal(err)
-	}
-	if actionStatus != domain.ActionUnknown || actionEffect == "" {
-		t.Fatalf("external action = %q effect=%q, want unknown with effect_id", actionStatus, actionEffect)
+	if gw.gmailHits.Load() != 0 {
+		t.Fatalf("Gmail hits = %d, want 0 (no send execution in v0.1.0)", gw.gmailHits.Load())
 	}
 }
 

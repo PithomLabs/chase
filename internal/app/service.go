@@ -33,13 +33,12 @@ var (
 )
 
 type Service struct {
-	Providers        *providers.ProviderClient
-	Notifications    *providers.NotificationClient
-	Inference        *providers.InferenceClient
-	Gmail            providers.GmailReader
-	FetchGmail       func(ctx context.Context, tenantID, clientID, invoiceID string) (int, error)
-	SyncGmail        func(ctx context.Context, tenantID string) (int, error)
-	GmailSendEnabled bool
+	Providers     *providers.ProviderClient
+	Notifications *providers.NotificationClient
+	Inference     *providers.InferenceClient
+	Gmail         providers.GmailReader
+	FetchGmail    func(ctx context.Context, tenantID, clientID, invoiceID string) (int, error)
+	SyncGmail     func(ctx context.Context, tenantID string) (int, error)
 	// Delivery is the validated sender/provider binding derived from
 	// host configuration; every approval-payload derivation uses it
 	// so post-approval configuration drift invalidates the approval.
@@ -73,20 +72,6 @@ func payloadFromSendInput(in GmailSendInput, owner, action string, inv domain.In
 
 // sendInputFromPayload snapshots the approved delivery intent into the
 // durable flow input.
-func sendInputFromPayload(tenantID string, inv domain.Invoice, proposalID, approvalID string, p domain.ApprovalPayload, digest string) GmailSendInput {
-	return GmailSendInput{
-		TenantID: tenantID, InvoiceID: inv.ID, ProposalID: proposalID,
-		ApprovalID: approvalID, ActionID: "act_" + proposalID,
-		Recipient: p.Recipient, Subject: p.Subject, Body: p.Body,
-		PayloadDigest: digest, MessageID: p.MessageID,
-		Owner: p.Owner, InvoiceNumber: p.InvoiceNumber, InvoiceRevision: p.InvoiceRevision,
-		Action: p.Action,
-		From:   p.From, Provider: p.Provider, Mode: p.Mode,
-		ProviderVersion: p.ProviderVersion, Cc: p.Cc, Bcc: p.Bcc,
-		HtmlBody: p.HtmlBody, InReplyTo: p.InReplyTo, References: p.References,
-	}
-}
-
 func angleMessageID(id string) string {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -289,12 +274,6 @@ func (s *Service) Dashboard(ctx context.Context, q store.Queryer, tenantID, invo
 			return out, nil
 		}
 		if now.Before(out.Approval.ExpiresAt) {
-			if !s.GmailSendEnabled {
-				out.UIState = "blocked"
-				out.BlockedReason = domain.BlockedGmailDecisionPending
-				out.BlockedMessage = domain.BlockedMessage(domain.BlockedGmailDecisionPending)
-				return out, nil
-			}
 			out.UIState = "needs_approval"
 			return out, nil
 		}
@@ -1227,15 +1206,6 @@ func (s *Service) recordedProposalOutput(ctx context.Context, q store.Queryer, t
 	}
 	if approval != nil {
 		out.ApprovalID = approval.ID
-		out.ExecRef = approval.FlowExecRef
-		if inv2, ierr := store.GetInvoice(ctx, q, tenantID, existing.InvoiceID); ierr == nil {
-			if client2, cerr := store.GetClient(ctx, q, tenantID, inv2.ClientID); cerr == nil {
-				payload := s.buildApprovalPayload(tenantID, approval.Owner, inv2, client2,
-					existing.Action, existing.Subject, existing.Body, existing.ID,
-					approval.InReplyTo, approval.References)
-				out.SendInput = sendInputFromPayload(tenantID, inv2, existing.ID, approval.ID, payload, existing.Digest)
-			}
-		}
 	}
 	return out, true, nil
 }
@@ -1485,7 +1455,6 @@ func (s *Service) PersistProposal(ctx context.Context, db store.DB, tenantID, ru
 	return ProposalSubmitOutput{
 		ProposalID: proposal.ID, ApprovalID: approval.ID,
 		PayloadDigest: proposal.Digest, ShortDigest: domain.ShortDigest(proposal.Digest),
-		SendInput: sendInputFromPayload(tenantID, inv, proposal.ID, approval.ID, prep.Payload, proposal.Digest),
 	}, nil
 }
 
@@ -1574,7 +1543,9 @@ func (s *Service) BindGmailThread(ctx context.Context, db store.DB, tenantID, pr
 }
 
 // ApplyApprovalForWriter applies the exact-payload approval transition through
-// the single hardened transaction implementation.
+// the single hardened transaction implementation. Retained for legacy
+// pre-removal action finalization (sweep/reconcile); v0.1.0 exposes no
+// customer-send execution through it.
 func (s *Service) ApplyApprovalForWriter(ctx context.Context, db store.DB, in GmailSendInput) error {
 	_, err := applyApprovalTx(ctx, db, in)
 	return err

@@ -10,28 +10,23 @@ import (
 const (
 	AppName = "chase"
 
-	ApprovalSignalName = "chase.send.approval"
-
-	OpDashboardGet      = "chase.dashboard.get"
-	OpProposalGet       = "chase.proposal.get"
-	OpRunRequest        = "chase.agent.run.request"
-	OpProposalSubmit    = "chase.agent.proposal.submit"
-	OpProposalPersist   = "chase.agent.proposal.persist"
-	OpApprovalFlowStart = "chase.approval.flow.start"
-	OpApprovalDecide    = "chase.approval.decide"
-	OpEscalate          = "chase.case.escalate"
-	OpGmailSendFlow     = "chase.gmail.send.flow"
-	OpGmailSync         = "chase.gmail.sync"
-	OpGmailBindThread   = "chase.gmail.bind.thread"
-	OpStripeCheckout    = "chase.stripe.checkout"
-	OpNotificationSend  = "chase.notification.approval"
+	OpDashboardGet     = "chase.dashboard.get"
+	OpProposalGet      = "chase.proposal.get"
+	OpRunRequest       = "chase.agent.run.request"
+	OpProposalSubmit   = "chase.agent.proposal.submit"
+	OpProposalPersist  = "chase.agent.proposal.persist"
+	OpApprovalDecide   = "chase.approval.decide"
+	OpEscalate         = "chase.case.escalate"
+	OpGmailSync        = "chase.gmail.sync"
+	OpGmailBindThread  = "chase.gmail.bind.thread"
+	OpStripeCheckout   = "chase.stripe.checkout"
+	OpNotificationSend = "chase.notification.approval"
 
 	PermDashboard      = "chase.case.read"
 	PermRunRequest     = "chase.run.request"
 	PermProposalSubmit = "chase.proposal.submit"
 	PermApprovalDecide = "chase.approval.decide"
 	PermEscalate       = "chase.case.escalate"
-	PermGmailSend      = "chase.gmail.send"
 	PermGmailSync      = "chase.gmail.sync"
 	PermGmailBind      = "chase.gmail.bind"
 	PermStripeCheckout = "chase.stripe.checkout"
@@ -81,53 +76,18 @@ type ProposalPersistInput struct {
 	Prepared *PreparedProposal `json:"prepared"`
 }
 
-// StartApprovalFlowInput retries/resumes approval-flow startup for an
-// already persisted proposal, idempotently.
-type StartApprovalFlowInput struct {
-	ApprovalID string         `json:"approval_id"`
-	SendInput  GmailSendInput `json:"send_input"`
-}
-
-type StartApprovalFlowOutput struct {
-	ExecRef        string `json:"exec_ref"`
-	AlreadyStarted bool   `json:"already_started"`
-}
-
 type ProposalSubmitOutput struct {
-	ProposalID      string         `json:"proposal_id"`
-	ApprovalID      string         `json:"approval_id"`
-	PayloadDigest   string         `json:"payload_digest"`
-	ShortDigest     string         `json:"short_digest"`
-	ExecRef         string         `json:"exec_ref,omitempty"`
-	AlreadyRecorded bool           `json:"-"`
-	SendInput       GmailSendInput `json:"-"`
-}
-
-type ApprovalDecision struct {
-	Decision      string `json:"decision"` // approve | reject
-	Owner         string `json:"owner"`
-	PayloadDigest string `json:"payload_digest"`
-	Reason        string `json:"reason,omitempty"`
-}
-
-type ApprovalView struct {
-	ApprovalID    string `json:"approval_id"`
-	InvoiceID     string `json:"invoice_id"`
-	InvoiceNumber string `json:"invoice_number"`
-	Recipient     string `json:"recipient"`
-	Subject       string `json:"subject"`
-	Body          string `json:"body"`
-	PayloadDigest string `json:"payload_digest"`
-	ExpiresAt     string `json:"expires_at"`
-	From          string `json:"from,omitempty"`
-	Provider      string `json:"provider,omitempty"`
-	Mode          string `json:"mode,omitempty"`
+	ProposalID      string `json:"proposal_id"`
+	ApprovalID      string `json:"approval_id"`
+	PayloadDigest   string `json:"payload_digest"`
+	ShortDigest     string `json:"short_digest"`
+	AlreadyRecorded bool   `json:"-"`
 }
 
 type ApprovalDecisionInput struct {
 	InvoiceID     string `json:"invoice_id"`
 	ApprovalID    string `json:"approval_id"`
-	Decision      string `json:"decision"` // approve | reject | escalate
+	Decision      string `json:"decision"` // reject | escalate (approve/send removed in v0.1.0 per D8)
 	Reason        string `json:"reason,omitempty"`
 	PayloadDigest string `json:"payload_digest,omitempty"`
 }
@@ -177,6 +137,8 @@ type GmailSendInput struct {
 	References      string   `json:"references,omitempty"`
 }
 
+// GmailSendOutput is the legacy send-outcome record shape retained
+// for reconciling pre-removal actions; no new sends are executed.
 type GmailSendOutput struct {
 	Status            string `json:"status"`
 	ProviderMessageID string `json:"provider_message_id,omitempty"`

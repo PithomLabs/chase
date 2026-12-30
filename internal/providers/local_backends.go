@@ -251,12 +251,7 @@ func (LocalStripeOps) CreateCheckout(_ context.Context, req StripeCheckoutReques
 type LocalResendOps struct {
 	mu   sync.Mutex
 	Sent []ResendMessage
-	// CustomerSent records customer-send requests in order.
-	CustomerSent []EmailDeliveryRequest
-	byID         map[string]EmailDeliveryRequest
-	// CustomerStatus, when non-zero, simulates a provider HTTP status
-	// for SendCustomerEmail (409 conflict, 400 rejection, 500, ...).
-	CustomerStatus int
+	byID map[string]EmailDeliveryRequest
 }
 
 func NewLocalResendOps() *LocalResendOps { return &LocalResendOps{} }
@@ -267,41 +262,6 @@ func (r *LocalResendOps) SendApprovalNeeded(_ context.Context, req ResendMessage
 	r.Sent = append(r.Sent, req)
 	sum := sha256.Sum256([]byte(req.TenantID + "|" + req.To + "|" + req.Subject))
 	return ResendResponse{ProviderID: "local-resend-" + hex.EncodeToString(sum[:6])}, nil
-}
-
-func (r *LocalResendOps) SendCustomerEmail(_ context.Context, req EmailDeliveryRequest) (EmailDeliveryResponse, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.CustomerSent = append(r.CustomerSent, req)
-	if r.byID == nil {
-		r.byID = map[string]EmailDeliveryRequest{}
-	}
-	sum := sha256.Sum256([]byte(req.ActionID + "|" + req.PayloadDigest))
-	id := "local-resend-" + hex.EncodeToString(sum[:6])
-	sim := r.CustomerStatus
-	if sim == 409 {
-		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: "resend_idempotency_conflict_409"}, nil
-	}
-	if sim == 400 || sim == 422 {
-		return EmailDeliveryResponse{Outcome: EmailNotApplied, Provider: "resend", Diagnostic: "resend_rejected"}, nil
-	}
-	if sim >= 500 {
-		return EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: "resend_http_5xx"}, nil
-	}
-	r.byID[id] = req
-	return EmailDeliveryResponse{
-		Outcome: EmailApplied, Provider: "resend",
-		ProviderMessageID: id, MessageID: req.MessageID,
-	}, nil
-}
-
-// CustomerSends returns a copy of recorded customer-send requests.
-func (r *LocalResendOps) CustomerSends() []EmailDeliveryRequest {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make([]EmailDeliveryRequest, len(r.CustomerSent))
-	copy(out, r.CustomerSent)
-	return out
 }
 
 func (r *LocalResendOps) RetrieveCustomerEmail(_ context.Context, providerMessageID string) (EmailDeliveryResponse, error) {

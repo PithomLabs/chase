@@ -210,27 +210,25 @@ func Build(ctx context.Context, cfg Config) (*Host, error) {
 // it, so changing sender, provider, mode, or adapter version after
 // approval invalidates the approval digest.
 func (h *Host) deliveryBinding() domain.DeliveryBinding {
-	switch h.Cfg.GmailSendMode {
-	case "resend":
-		return domain.DeliveryBinding{
-			From: h.Cfg.DeliveryFrom, Provider: "resend", Mode: "resend",
-			ProviderVersion: providers.ResendAdapterVersion,
-		}
-	case "local":
+	// v0.1.0 (D8): no customer-send provider exists. Prepared
+	// approval payloads bind the display sender only; delivery is
+	// unavailable and no provider/mode selection is possible.
+	if h.Cfg.GmailSendMode == "local" {
 		return domain.DeliveryBinding{
 			From: "chase@chase.local", Provider: "local", Mode: "local",
 			ProviderVersion: providers.LocalAdapterVersion,
 		}
-	case "option-a":
-		return domain.DeliveryBinding{
-			From: h.Cfg.OwnerEmail, Provider: "gmail", Mode: "option-a",
-			ProviderVersion: providers.GmailAdapterVersion,
-		}
-	default:
-		return domain.DeliveryBinding{
-			From: "chase@chase.local", Provider: "local", Mode: h.Cfg.GmailSendMode,
-			ProviderVersion: providers.LocalAdapterVersion,
-		}
+	}
+	from := strings.TrimSpace(h.Cfg.DeliveryFrom)
+	if from == "" {
+		from = strings.TrimSpace(h.Cfg.OwnerEmail)
+	}
+	if from == "" {
+		from = "chase@chase.local"
+	}
+	return domain.DeliveryBinding{
+		From: from, Provider: "none", Mode: "disabled",
+		ProviderVersion: "prepared-v1",
 	}
 }
 
@@ -355,7 +353,6 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 		}
 		return n, nil
 	}
-	svc.GmailSendEnabled = h.Cfg.GmailSendMode == "local" || h.Cfg.GmailSendMode == "resend"
 	svc.Delivery = h.deliveryBinding()
 	tokenFor := func(audience, subject string) providers.TokenResolver {
 		return func(ctx context.Context, tenant, operation string) (string, error) {
@@ -403,32 +400,13 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 	}
 	h.Bundle = bundle
 
-	// Durable approval Flow and its human approval binding.
-	if err := execb.BindFlow(host, bundle.App, execb.FlowBinding[app.GmailSendInput, app.GmailSendOutput]{
-		Ref: bundle.GmailSendFlowRef, Spec: bundle.GmailSendFlowSpec,
-		Manifest: bundle.GmailSendFlowManifest, Handler: bundle.GmailSendFlowHandler,
-	}); err != nil {
-		return fmt.Errorf("bind approval flow: %w", err)
-	}
-	if err := execb.BindApproval(host, app.OpGmailSendFlow, execb.ApprovalBinding[app.GmailSendInput, app.ApprovalDecision, app.ApprovalView]{
-		Name: app.ApprovalSignalName, Permission: app.PermApprovalDecide,
-		Binder: app.BindApproval, Expiry: 24 * time.Hour,
-	}); err != nil {
-		return fmt.Errorf("bind approval signal: %w", err)
-	}
-
-	// EmailDelivery capability: one provider-neutral mutating effect.
-	// Resend executes only in the Notification Worker; local mode
-	// uses the in-process fake adapter. Gmail is never a customer
-	// send adapter (legacy reconciliation + corpus fixture only).
-	var emailAdapter providers.EmailAdapter
+	// EmailDelivery capability: retained only for legacy
+	// reconciliation and local-mode tests. There is no customer-send
+	// execution in v0.1.0 (D8); the Resend customer-send adapter was
+	// removed. Resend remains the Notification Worker's own
+	// transactional-notification channel.
+	emailAdapter := providers.NewLocalEmailAdapter()
 	capConnBase := h.Cfg.GmailBaseURL
-	if h.Cfg.GmailSendMode == "resend" {
-		emailAdapter = providers.NewResendEmailAdapter(svc.Notifications)
-		capConnBase = h.Cfg.NotificationWorkerURL
-	} else {
-		emailAdapter = providers.NewLocalEmailAdapter()
-	}
 	if capConnBase == "" {
 		capConnBase = "https://gmail.googleapis.com"
 	}
@@ -518,18 +496,7 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 		return fmt.Errorf("execa: %w", err)
 	}
 	h.Exec = ex
-	if err := execa.BindFlow(ex, bundle.GmailSendFlowRef, bundle.GmailSendFlowSpec); err != nil {
-		return fmt.Errorf("bind flow start target: %w", err)
-	}
 	host.BindCommander(ex)
-
-	def, err := host.DefinitionFor(app.OpGmailSendFlow)
-	if err != nil {
-		return fmt.Errorf("flow definition: %w", err)
-	}
-	if err := flowRT.Register(def); err != nil {
-		return fmt.Errorf("flow register: %w", err)
-	}
 
 	h.Sessions = store.NewSessionStore(h.Pool)
 	h.OIDC = h.Cfg.OIDCVerifier
@@ -551,21 +518,17 @@ func (h *Host) wire(ctx context.Context, endpointPolicy dbenv.EndpointPolicy) er
 		}
 		h.Vault = vault
 	}
-	// Send-mode allowlist: option-a (direct Gmail customer sends) is
-	// removed. Gmail OAuth remains only for reading correspondence,
-	// legacy reconciliation, and corpus fixture generation.
+	// Send-mode allowlist (v0.1.0, D8): customer-facing delivery is
+	// unavailable. "resend" and "option-a" customer-send modes were
+	// removed and are rejected explicitly; Gmail OAuth remains only
+	// for reading correspondence, legacy reconciliation, and corpus
+	// fixture generation. "local" exists for local development/tests.
 	switch h.Cfg.GmailSendMode {
-	case "", "resend", "local", "disabled": // empty normalizes to disabled
+	case "", "local", "disabled": // empty normalizes to disabled
+	case "resend", "option-a":
+		return fmt.Errorf("CHASE_GMAIL_SEND_MODE=%q removed in v0.1.0 (D8): customer delivery unavailable; use disabled", h.Cfg.GmailSendMode)
 	default:
-		return fmt.Errorf("CHASE_GMAIL_SEND_MODE %q is not a supported send mode (use resend, local, or disabled)", h.Cfg.GmailSendMode)
-	}
-	if h.Cfg.GmailSendMode == "resend" {
-		if strings.TrimSpace(h.Cfg.DeliveryFrom) == "" {
-			return fmt.Errorf("CHASE_GMAIL_SEND_MODE=resend requires CHASE_DELIVERY_FROM")
-		}
-		if strings.TrimSpace(h.Cfg.NotificationWorkerURL) == "" {
-			return fmt.Errorf("CHASE_GMAIL_SEND_MODE=resend requires CHASE_NOTIFICATION_WORKER_URL")
-		}
+		return fmt.Errorf("CHASE_GMAIL_SEND_MODE %q is not a supported send mode (use local, or disabled)", h.Cfg.GmailSendMode)
 	}
 	h.HTTP = httpbound.NewServer(httpbound.Config{
 		ReadTimeout: 15 * time.Second, WriteTimeout: 60 * time.Second,

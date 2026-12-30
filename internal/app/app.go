@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/PithomLabs/miniapp-studio/flowtranslate"
 	"github.com/PithomLabs/miniapp-studio/runtime/execa"
 	sdk "github.com/PithomLabs/miniapp-studio/sdk"
 
@@ -20,22 +19,16 @@ type Bundle struct {
 	App     *sdk.App
 	Service *Service
 
-	DashboardOp         execa.QueryOp[DashboardInput, domain.DashboardState]
-	ProposalGetOp       execa.QueryOp[ProposalInput, domain.Proposal]
-	RunRequestOp        execa.CommandOp[RunRequestInput, RunRequestOutput]
-	SubmitProposalOp    execa.CommandOp[ProposalSubmitInput, ProposalSubmitOutput]
-	PersistProposalOp   execa.CommandOp[ProposalPersistInput, ProposalSubmitOutput]
-	StartApprovalFlowOp execa.CommandOp[StartApprovalFlowInput, StartApprovalFlowOutput]
-	DecideApprovalOp    execa.CommandOp[ApprovalDecisionInput, ApprovalDecisionOutput]
-	EscalateOp          execa.CommandOp[EscalationInput, EscalationOutput]
-	GmailSyncOp         execa.CommandOp[GmailSyncInput, GmailSyncOutput]
-	GmailBindThreadOp   execa.CommandOp[GmailBindThreadInput, GmailBindThreadOutput]
-	StripeCheckoutOp    execa.CommandOp[StripeCheckoutInput, StripeCheckoutOutput]
-
-	GmailSendFlowRef      sdk.AsyncOperationRef[GmailSendInput]
-	GmailSendFlowSpec     sdk.Spec[GmailSendInput]
-	GmailSendFlowManifest flowtranslate.Manifest
-	GmailSendFlowHandler  func(sdk.Run, GmailSendInput) (GmailSendOutput, error)
+	DashboardOp       execa.QueryOp[DashboardInput, domain.DashboardState]
+	ProposalGetOp     execa.QueryOp[ProposalInput, domain.Proposal]
+	RunRequestOp      execa.CommandOp[RunRequestInput, RunRequestOutput]
+	SubmitProposalOp  execa.CommandOp[ProposalSubmitInput, ProposalSubmitOutput]
+	PersistProposalOp execa.CommandOp[ProposalPersistInput, ProposalSubmitOutput]
+	DecideApprovalOp  execa.CommandOp[ApprovalDecisionInput, ApprovalDecisionOutput]
+	EscalateOp        execa.CommandOp[EscalationInput, EscalationOutput]
+	GmailSyncOp       execa.CommandOp[GmailSyncInput, GmailSyncOutput]
+	GmailBindThreadOp execa.CommandOp[GmailBindThreadInput, GmailBindThreadOutput]
+	StripeCheckoutOp  execa.CommandOp[StripeCheckoutInput, StripeCheckoutOutput]
 }
 
 // Build creates the CHASE app registrations. The package-level flow service is
@@ -140,17 +133,6 @@ func Build(svc *Service) (*Bundle, error) {
 		if err != nil {
 			return ProposalSubmitOutput{}, err
 		}
-		if out.AlreadyRecorded && out.ExecRef != "" {
-			return out, nil
-		}
-		execRef, err := sdk.Start(ctx, "start_approval_flow", b.GmailSendFlowRef, out.SendInput)
-		if err != nil {
-			return ProposalSubmitOutput{}, err
-		}
-		if err := store.SetApprovalFlowExecRef(ctx.Context(), db, tenant, out.ApprovalID, execRef); err != nil {
-			return ProposalSubmitOutput{}, err
-		}
-		out.ExecRef = execRef
 		return out, nil
 	}
 	b.SubmitProposalOp = execa.CommandOp[ProposalSubmitInput, ProposalSubmitOutput]{
@@ -172,34 +154,6 @@ func Build(svc *Service) (*Bundle, error) {
 		Spec: persistSpec, Handler: persistHandler,
 	}
 
-	startFlowSpec := sdk.Spec[StartApprovalFlowInput]{
-		Permission: PermProposalSubmit,
-		LogicalKey: func(in StartApprovalFlowInput) string { return "approval-flow:" + in.ApprovalID },
-	}
-	startFlowHandler := func(ctx sdk.Writer, in StartApprovalFlowInput) (StartApprovalFlowOutput, error) {
-		db := store.FromSDKWrite(ctx.DB())
-		tenant := ctx.Identity().Tenant
-		approval, err := store.GetApproval(ctx.Context(), db, tenant, in.ApprovalID)
-		if err != nil {
-			return StartApprovalFlowOutput{}, wrapProposalStage("flow_ref_persist", err)
-		}
-		if approval != nil && approval.FlowExecRef != "" {
-			return StartApprovalFlowOutput{ExecRef: approval.FlowExecRef, AlreadyStarted: true}, nil
-		}
-		execRef, err := sdk.Start(ctx, "start_approval_flow", b.GmailSendFlowRef, in.SendInput)
-		if err != nil {
-			return StartApprovalFlowOutput{}, wrapProposalStage("flow_start", err)
-		}
-		if err := store.SetApprovalFlowExecRef(ctx.Context(), db, tenant, in.ApprovalID, execRef); err != nil {
-			return StartApprovalFlowOutput{}, wrapProposalStage("flow_ref_persist", err)
-		}
-		return StartApprovalFlowOutput{ExecRef: execRef}, nil
-	}
-	b.StartApprovalFlowOp = execa.CommandOp[StartApprovalFlowInput, StartApprovalFlowOutput]{
-		Ref:  sdk.Command[StartApprovalFlowInput, StartApprovalFlowOutput](b.App, OpApprovalFlowStart, startFlowSpec, startFlowHandler),
-		Spec: startFlowSpec, Handler: startFlowHandler,
-	}
-
 	decideSpec := sdk.Spec[ApprovalDecisionInput]{
 		Permission: PermApprovalDecide,
 		LogicalKey: func(in ApprovalDecisionInput) string { return "decision:" + in.ApprovalID },
@@ -215,26 +169,6 @@ func Build(svc *Service) (*Bundle, error) {
 			return ApprovalDecisionOutput{}, store.ErrNotFound
 		}
 		switch in.Decision {
-		case "approve":
-			if !svc.GmailSendEnabled {
-				return ApprovalDecisionOutput{}, fmt.Errorf("Gmail sending is disabled pending Owner Gmail Option A/B decision")
-			}
-			if in.PayloadDigest != "" && in.PayloadDigest != approval.PayloadDigest {
-				return ApprovalDecisionOutput{}, domain.ErrApprovalPayloadChanged
-			}
-			if err := svc.validateCurrentApproval(ctx.Context(), db, tenant, approval); err != nil {
-				return ApprovalDecisionOutput{}, err
-			}
-			if approval.FlowExecRef == "" {
-				return ApprovalDecisionOutput{}, fmt.Errorf("approval has no flow execution reference")
-			}
-			if err := sdk.Deliver(ctx, approval.FlowExecRef, "deliver_approval",
-				sdk.Signal[ApprovalDecision]{Name: ApprovalSignalName},
-				ApprovalDecision{Decision: "approve", Owner: ctx.Identity().Principal,
-					PayloadDigest: approval.PayloadDigest}); err != nil {
-				return ApprovalDecisionOutput{}, err
-			}
-			return ApprovalDecisionOutput{ApprovalID: approval.ID, Status: "delivered"}, nil
 		case "reject":
 			if err := store.SetApprovalStatus(ctx.Context(), db, tenant, approval.ID, domain.ApprovalRejected); err != nil {
 				return ApprovalDecisionOutput{}, err
@@ -350,10 +284,6 @@ func Build(svc *Service) (*Bundle, error) {
 		Spec: stripeSpec, Handler: stripeHandler,
 	}
 
-	// --- Flow ---
-	b.GmailSendFlowSpec, b.GmailSendFlowRef = registerApprovalFlow(b.App)
-	b.GmailSendFlowHandler = chaseApprovalFlowHandler
-	b.GmailSendFlowManifest = chaseFlowManifest()
 	return b, nil
 }
 

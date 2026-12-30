@@ -402,7 +402,7 @@ func (gw *goldenWorld) dashboardHTTP(t *testing.T, token string) domain.Dashboar
 	return state
 }
 
-func TestGoldenPathRole2AAgentApprovalGmailSend(t *testing.T) {
+func TestGoldenPathRole2AAgentApprovalPrepared(t *testing.T) {
 	gw := newGoldenWorld(t)
 	h := gw.host
 	sess, err := h.CreateSession(context.Background(), DemoTenantID, h.Cfg.OwnerEmail, time.Hour)
@@ -448,106 +448,61 @@ func TestGoldenPathRole2AAgentApprovalGmailSend(t *testing.T) {
 		t.Fatalf("proposal result = %+v", execResult.Proposal)
 	}
 
-	// Wait for the Flow worker to create the durable workflow and park at Wait.
-	var approval domain.Approval
 	proposalID := execResult.Proposal.ProposalID
+	var decisionOut app.ApprovalDecisionOutput
+
+	// P0 (v0.1.0, D8): the proposal is prepared and persisted for
+	// Owner inspection. No send flow exists, no provider is called,
+	// and there is no approve/send route.
 	deadline := time.Now().Add(15 * time.Second)
+	var state domain.DashboardState
 	for {
-		var bindings int
-		if err := h.Pool.QueryRow(context.Background(),
-			`SELECT count(*) FROM miniapp_approval_bindings WHERE tenant_id = $1`, DemoTenantID).Scan(&bindings); err != nil {
-			t.Fatal(err)
-		}
-		if bindings == 1 {
+		state = gw.dashboardHTTP(t, sess)
+		if state.UIState == "needs_approval" && state.Approval != nil && state.Proposal != nil {
 			break
 		}
 		if time.Now().After(deadline) {
-			var jobState string
-			_ = h.Pool.QueryRow(context.Background(), `SELECT state FROM river_job ORDER BY id DESC LIMIT 1`).Scan(&jobState)
-			t.Fatalf("flow did not park at approval wait (approval bindings=%d, river state=%q)", bindings, jobState)
+			t.Fatalf("dashboard did not reach needs_approval: %+v", state.UIState)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	state := gw.dashboardHTTP(t, sess)
-	if state.UIState != "needs_approval" || state.Approval == nil || state.Proposal == nil {
-		t.Fatalf("dashboard did not reach needs_approval: %+v", state)
-	}
-	approval = *state.Approval
+	approval := *state.Approval
 	if state.Proposal.ID != proposalID {
 		t.Fatalf("dashboard proposal %q, want %q", state.Proposal.ID, proposalID)
 	}
 	if approval.PayloadDigest != execResult.Proposal.PayloadDigest {
 		t.Fatalf("approval digest %q != proposal digest %q", approval.PayloadDigest, execResult.Proposal.PayloadDigest)
 	}
-	if approval.FlowExecRef == "" {
-		t.Fatal("approval flow exec ref not recorded")
+	if !strings.Contains(state.Proposal.Body, "Amount: 6000.00 USD") ||
+		!strings.Contains(state.Proposal.Body, "specific item(s) you dispute") {
+		t.Fatalf("prepared proposal lost exact payload: %q", state.Proposal.Body)
 	}
-
-	// Approve through the API v3 Command; this delivers the signal to the
-	// Flow, which consumes it via TxApproval and runs the Gmail Effect.
-	var decisionOut app.ApprovalDecisionOutput
-	status = gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
-		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID,
-		PayloadDigest: approval.PayloadDigest,
-	}, &decisionOut)
-	if status != http.StatusOK || decisionOut.Status != "delivered" {
-		t.Fatalf("POST /api/approve = %d %+v", status, decisionOut)
+	if gw.gmailHits.Load() != 0 {
+		t.Fatalf("Gmail provider hits = %d, want 0 (no send execution)", gw.gmailHits.Load())
 	}
-
-	deadline = time.Now().Add(30 * time.Second)
-	var final domain.DashboardState
-	for {
-		final = gw.dashboardHTTP(t, sess)
-		if final.UIState == "completed" && final.Action != nil && final.Action.ProviderRef != "" {
-			break
+	var actions int
+	if err := h.Pool.QueryRow(context.Background(), `SELECT count(*) FROM chase_external_actions WHERE tenant_id=$1 AND approval_id=$2`, DemoTenantID, approval.ID).Scan(&actions); err != nil {
+		t.Fatal(err)
+	}
+	if actions != 0 {
+		t.Fatalf("external actions = %d, want 0 (prepared only)", actions)
+	}
+	// The approve/send route was removed in v0.1.0 (D8): every
+	// decision attempt is refused and still nothing is sent.
+	for _, digest := range []string{approval.PayloadDigest, "different-payload-digest"} {
+		status = gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
+			InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: digest,
+		}, &decisionOut)
+		if status == http.StatusOK {
+			t.Fatalf("POST /api/approve unexpectedly succeeded for digest %q", digest)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("golden path did not complete: %+v", final)
-		}
-		time.Sleep(50 * time.Millisecond)
 	}
-	if gw.gmailHits.Load() != 1 {
-		t.Fatalf("Gmail provider hits = %d, want exactly 1", gw.gmailHits.Load())
+	if gw.gmailHits.Load() != 0 {
+		t.Fatalf("Gmail provider hits after approve attempts = %d, want 0", gw.gmailHits.Load())
 	}
-	gw.gmailMu.Lock()
-	sentRaw := append([]string(nil), gw.gmailSent...)
-	gw.gmailMu.Unlock()
-	decoded, _ := base64.RawURLEncoding.DecodeString(sentRaw[0])
-	mailText := string(decoded)
-	if !strings.Contains(mailText, "To: billing@acme.test") ||
-		!strings.Contains(mailText, "Subject: Re: Invoice INV-001") ||
-		!strings.Contains(mailText, "Amount: 6000.00 USD") ||
-		!strings.Contains(mailText, "specific item(s) you dispute") {
-		t.Fatalf("sent Gmail message did not carry exact approved payload: %s", mailText)
-	}
-	if final.Action.Status != domain.ActionApplied ||
-		final.Action.ProviderRef != "gmail-sent-1" ||
-		final.Action.ThreadID != "gmail-thread-sent-1" {
-		t.Fatalf("final action = %+v", final.Action)
+	final := gw.dashboardHTTP(t, sess)
+	if final.UIState != "needs_approval" {
+		t.Fatalf("state after refused approve = %q, want needs_approval (prepared, unconsumed)", final.UIState)
 	}
 
-	// A second identical approval request may replay the recorded command
-	// result, but it must never consume the approval or send again.
-	status = gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
-		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID,
-		PayloadDigest: approval.PayloadDigest,
-	}, &decisionOut)
-	if status == http.StatusOK && decisionOut.Status == "" {
-		t.Fatalf("second approval returned an empty status: %+v", decisionOut)
-	}
-	if gw.gmailHits.Load() != 1 {
-		t.Fatalf("Gmail provider hits after duplicate approval = %d, want 1", gw.gmailHits.Load())
-	}
-	// A conflicting payload for an already-consumed approval must be
-	// rejected rather than produce another send.
-	status = gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
-		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID,
-		PayloadDigest: "different-payload-digest",
-	}, &decisionOut)
-	if status == http.StatusOK {
-		t.Fatalf("conflicting approval payload unexpectedly succeeded: %+v", decisionOut)
-	}
-	if gw.gmailHits.Load() != 1 {
-		t.Fatalf("Gmail provider hits after conflicting approval = %d, want 1", gw.gmailHits.Load())
-	}
 }

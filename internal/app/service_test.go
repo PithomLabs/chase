@@ -73,7 +73,7 @@ func newEvidenceServiceForTest(t *testing.T) (*Service, map[string]domain.Docume
 				ExpiresAt: time.Now().Add(time.Minute).Unix(),
 			})
 		})
-	return &Service{Providers: client, GmailSendEnabled: true}, docs
+	return &Service{Providers: client}, docs
 }
 
 func TestVerifyEvidenceRejectsTampering(t *testing.T) {

@@ -205,17 +205,11 @@ WHERE tenant_id=$1 AND id = ANY($2)`, tenant, clearIDs); err != nil {
 		{owner, app.OpRunRequest, app.PermRunRequest},
 		{owner, app.OpApprovalDecide, app.PermApprovalDecide},
 		{owner, app.OpEscalate, app.PermEscalate},
-		{owner, app.OpGmailSendFlow, app.PermGmailSend},
-		{owner, app.OpGmailSendFlow, app.PermApprovalDecide},
 		{owner, app.OpStripeCheckout, app.PermStripeCheckout},
 		{owner, app.OpGmailSync, app.PermGmailSync},
 		{owner, app.OpGmailBindThread, app.PermGmailBind},
 		{DemoOwnerPrincipal, app.OpProposalSubmit, app.PermProposalSubmit},
 		{DemoOwnerPrincipal, app.OpProposalPersist, app.PermProposalSubmit},
-		{DemoOwnerPrincipal, app.OpApprovalFlowStart, app.PermProposalSubmit},
-		{DemoOwnerPrincipal, app.OpGmailSendFlow, "start"},
-		{DemoOwnerPrincipal, app.OpGmailSendFlow, app.PermGmailSend},
-		{DemoOwnerPrincipal, app.OpGmailSendFlow, app.PermApprovalDecide},
 	}
 	for _, g := range grants {
 		if err := h.Grants.Grant(ctx, tenant, g.principal, "op:"+g.op, g.perm); err != nil {

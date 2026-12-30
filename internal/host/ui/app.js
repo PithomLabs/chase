@@ -221,8 +221,8 @@ function render(d) {
     card.appendChild(el('h3', '', 'Message awaiting approval'));
     card.appendChild(el('div', '', `To: ${approval.recipient || ''}`));
     card.appendChild(el('div', '', `From: ${d.delivery_from || ''}`));
-    card.appendChild(el('div', '', `Via: ${d.delivery_provider || ''}${d.delivery_mode ? ' · ' + d.delivery_mode : ''}`));
     card.appendChild(el('div', '', `Subject: ${approval.subject || ''}`));
+    card.appendChild(el('div', 'approval-warning', 'Prepared — awaiting owner review. Customer delivery unavailable in v0.1.0.'));
     const msg = el('pre', 'msg', d.proposal ? d.proposal.body : '');
     card.appendChild(msg);
     const warn = el('div', 'approval-warning', 'You are approving this exact recipient and message. Any change requires new approval.');
@@ -232,8 +232,6 @@ function render(d) {
     digest.appendChild(el('span', 'muted', ` (expires ${approval.expires_at || ''})`));
     card.appendChild(digest);
     const actions = el('div', 'actions');
-    const approve = el('button', 'primary', 'Approve & Send');
-    approve.onclick = async () => { approve.disabled = true; try { await post('/api/approve', {invoice_id: d.invoice.id, approval_id: approval.id, payload_digest: approval.payload_digest, decision: 'approve'}); await refresh(); } catch (e) { showError(e); approve.disabled = false; } };
     const reject = el('button', 'secondary', 'Reject');
     reject.onclick = async () => { reject.disabled = true; try { await post('/api/reject', {invoice_id: d.invoice.id, approval_id: approval.id, payload_digest: approval.payload_digest, decision: 'reject'}); await refresh(); } catch (e) { showError(e); reject.disabled = false; } };
     const escBtn = el('button', 'danger', 'Escalate');
@@ -243,7 +241,7 @@ function render(d) {
       escBtn.disabled = true;
       try { await post('/api/escalate', {invoice_id: d.invoice.id, reason: reason.trim()}); await refresh(); } catch (e) { showError(e); escBtn.disabled = false; }
     };
-    actions.append(approve, reject, escBtn);
+    actions.append(reject, escBtn);
     card.appendChild(actions);
     root.appendChild(card);
     return;

@@ -2,7 +2,6 @@ package providers
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -14,77 +13,13 @@ import (
 
 	sdk "github.com/PithomLabs/miniapp-studio/sdk"
 
-	"github.com/pithomlabs/chase/internal/domain"
-	"github.com/pithomlabs/chase/internal/security"
 )
-
-// fakeCustomerTransport scripts Notification Worker responses for
-// the Resend adapter conformance checks.
-type fakeCustomerTransport struct {
-	sendResp  EmailDeliveryResponse
-	sendErr   error
-	retrResp  EmailDeliveryResponse
-	retrErr   error
-	sendCalls atomic.Int32
-}
-
-func (f *fakeCustomerTransport) SendCustomerEmail(_ context.Context, _ EmailDeliveryRequest) (EmailDeliveryResponse, error) {
-	f.sendCalls.Add(1)
-	return f.sendResp, f.sendErr
-}
-
-func (f *fakeCustomerTransport) RetrieveCustomerEmail(_ context.Context, _, _ string) (EmailDeliveryResponse, error) {
-	return f.retrResp, f.retrErr
-}
 
 func conformanceRequest() EmailDeliveryRequest {
 	return EmailDeliveryRequest{
 		TenantID: "t1", ActionID: "act_p1", To: "billing@acme.test",
 		Subject: "Re: Invoice", TextBody: "Hello",
 		MessageID: "chase-prop1@resend.dev", Provider: "resend", Mode: "resend",
-	}
-}
-
-func TestResendAdapterConformance(t *testing.T) {
-	ctx := context.Background()
-	// Applied passthrough with provider identity preserved.
-	ft := &fakeCustomerTransport{sendResp: EmailDeliveryResponse{Outcome: EmailApplied, Provider: "resend", ProviderMessageID: "re_1", MessageID: "chase-prop1@resend.dev"}}
-	adapter := NewResendEmailAdapter(ft)
-	resp, err := adapter.Send(ctx, nil, conformanceRequest(), "eff-1")
-	if err != nil || resp.Outcome != EmailApplied || resp.ProviderMessageID != "re_1" {
-		t.Fatalf("applied: %+v %v", resp, err)
-	}
-	// 409 idempotency conflict (transport reports unknown) stays unknown.
-	ft.sendResp = EmailDeliveryResponse{Outcome: EmailUnknown, Provider: "resend", Diagnostic: "resend_idempotency_conflict_409"}
-	resp, _ = adapter.Send(ctx, nil, conformanceRequest(), "eff-1")
-	if resp.Outcome != EmailUnknown {
-		t.Fatalf("409: %+v, want unknown", resp)
-	}
-	// Transport failure is unknown with the error preserved.
-	ft.sendResp = EmailDeliveryResponse{}
-	ft.sendErr = errors.New("conn reset")
-	resp, err = adapter.Send(ctx, nil, conformanceRequest(), "eff-1")
-	if err == nil || resp.Outcome != EmailUnknown {
-		t.Fatalf("transport: %+v %v, want unknown+err", resp, err)
-	}
-	ft.sendErr = nil
-	// Reconcile without a provider ID is inconclusive, never simulated.
-	if _, err := adapter.Reconcile(ctx, nil, ReconcileRef{TenantID: "t1"}); !errors.Is(err, ErrReconcileInconclusive) {
-		t.Fatalf("reconcile no-id err = %v, want inconclusive", err)
-	}
-	ft.retrResp = EmailDeliveryResponse{Outcome: EmailApplied, Provider: "resend", ProviderMessageID: "re_1"}
-	resp, err = adapter.Reconcile(ctx, nil, ReconcileRef{TenantID: "t1", ProviderMessageID: "re_1"})
-	if err != nil || resp.Outcome != EmailApplied {
-		t.Fatalf("reconcile hit: %+v %v", resp, err)
-	}
-	ft.retrResp = EmailDeliveryResponse{Outcome: EmailNotApplied, Provider: "resend", Diagnostic: "resend_rejected_404"}
-	resp, err = adapter.Reconcile(ctx, nil, ReconcileRef{TenantID: "t1", ProviderMessageID: "re_missing"})
-	if err != nil || resp.Outcome != EmailNotApplied {
-		t.Fatalf("reconcile authoritative absence: %+v %v", resp, err)
-	}
-	g := adapter.Guarantees()
-	if g.IdempotencyRetention != 24*time.Hour || !g.ReconcileByProviderID || g.ReconcileByMessageID || g.SupportsMessageIDInput {
-		t.Fatalf("resend guarantees = %+v, want declared 24h retention, provider-id lookup only, no Message-ID guarantee", g)
 	}
 }
 
@@ -300,169 +235,55 @@ func TestIdempotencyKeyStability(t *testing.T) {
 	}
 }
 
-func validCustomerRequest(t *testing.T) EmailDeliveryRequest {
-	t.Helper()
-	binding := domain.DeliveryBinding{From: "CHASE <onboarding@resend.dev>", Provider: "resend", Mode: "resend", ProviderVersion: ResendAdapterVersion}
-	inv := domain.Invoice{ID: "inv1", TenantID: "t1", ClientID: "c1", Number: "INV-1", Revision: 1}
-	client := domain.Client{ID: "c1", TenantID: "t1", ContactEmail: "billing@acme.test"}
-	payload := domain.ApprovalPayloadFor("t1", "owner@acme.test", inv, client, "send_email", "Re: INV-1", "Hello", binding, domain.MessageIDFor("prop1", binding.From), "", "")
-	digest, err := domain.ComputeApprovalDigest(payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return EmailDeliveryRequest{
-		TenantID: "t1", Owner: "owner@acme.test", ProposalID: "prop1", ApprovalID: "appr1",
-		ActionID: "act_prop1", Action: "send_email", InvoiceID: "inv1",
-		InvoiceNumber: "INV-1", InvoiceRevision: 1,
-		From: binding.From, Provider: "resend", Mode: "resend", ProviderVersion: ResendAdapterVersion,
-		To: "billing@acme.test", Subject: "Re: INV-1", TextBody: "Hello",
-		MessageID: payload.MessageID, PayloadDigest: digest,
-		IdempotencyKey: IdempotencyKeyFor("act_prop1", digest),
-	}
-}
-
-func TestNotificationWorkerCustomerSendGuards(t *testing.T) {
-	iss, ver := testCoreTokens(t)
+// P0 regression (D8, v0.1.0): the customer-send route was removed
+// from the Notification Worker. Resend remains available only for
+// CHASE transactional notifications (approval-needed, reconcile).
+func TestNotificationWorkerCustomerSendRouteRemoved(t *testing.T) {
 	resend := NewLocalResendOps()
+	_, ver := testCoreTokens(t)
 	ts := httptest.NewServer((&NotificationServer{
 		Tokens: ver, Replay: AllowAllReplay{}, Resend: resend,
-		OwnerEmail: "owner@acme.test", ResendFrom: "CHASE <onboarding@resend.dev>",
-		CustomerAdapterVersion: ResendAdapterVersion,
+		OwnerEmail: "owner@acme.test",
 	}).Handler())
 	defer ts.Close()
-	post := func(t *testing.T, op string, req EmailDeliveryRequest) int {
-		t.Helper()
-		tok, err := iss.Sign(security.CoreTokenClaims{
-			Audience: NotificationAudience, Subject: security.ComponentNotification,
-			Tenant: "t1", Operations: []string{op},
-			ExpiresAt: time.Now().Add(time.Minute).Unix(),
-		})
+	for _, tc := range []struct{ path, method string }{
+		{"/v1/resend/customer-send", http.MethodPost},
+	} {
+		req, _ := http.NewRequest(tc.method, ts.URL+tc.path, strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, _ := json.Marshal(req)
-		httpReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/resend/customer-send", strings.NewReader(string(raw)))
-		httpReq.Header.Set("Content-Type", "application/json")
-		httpReq.Header.Set(ServiceHeader, tok)
-		resp, err := http.DefaultClient.Do(httpReq)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
 		_, _ = io.Copy(io.Discard, resp.Body)
-		return resp.StatusCode
-	}
-	valid := validCustomerRequest(t)
-	if code := post(t, "customer.send", valid); code != 200 {
-		t.Fatalf("valid send HTTP %d, want 200", code)
-	}
-	if n := len(resend.CustomerSends()); n != 1 {
-		t.Fatalf("provider sends = %d, want 1", n)
-	}
-	// Wrong From is rejected before the provider adapter runs.
-	bad := valid
-	bad.From = "CHASE <other@resend.dev>"
-	bad.PayloadDigest = valid.PayloadDigest
-	if code := post(t, "customer.send", bad); code == 200 {
-		t.Fatal("From mismatch accepted")
-	}
-	// Tampered body breaks the digest.
-	bad = valid
-	bad.TextBody = "Tampered"
-	if code := post(t, "customer.send", bad); code == 200 {
-		t.Fatal("digest mismatch accepted")
-	}
-	// Wrong idempotency key is rejected.
-	bad = valid
-	bad.IdempotencyKey = "chase-deadbeef"
-	if code := post(t, "customer.send", bad); code == 200 {
-		t.Fatal("idempotency mismatch accepted")
-	}
-	// Approved-version mismatch (digest valid for that version)
-	// is rejected by the version check before the adapter runs.
-	{
-		binding := domain.DeliveryBinding{From: "CHASE <onboarding@resend.dev>", Provider: "resend", Mode: "resend", ProviderVersion: "resend:v999"}
-		inv := domain.Invoice{ID: "inv1", TenantID: "t1", ClientID: "c1", Number: "INV-1", Revision: 1}
-		client := domain.Client{ID: "c1", TenantID: "t1", ContactEmail: "billing@acme.test"}
-		payload := domain.ApprovalPayloadFor("t1", "owner@acme.test", inv, client, "send_email", "Re: INV-1", "Hello", binding, domain.MessageIDFor("prop1", binding.From), "", "")
-		d999, err := domain.ComputeApprovalDigest(payload)
-		if err != nil {
-			t.Fatal(err)
-		}
-		badVer := valid
-		badVer.ProviderVersion = "resend:v999"
-		badVer.PayloadDigest = d999
-		badVer.IdempotencyKey = IdempotencyKeyFor(badVer.ActionID, d999)
-		if code := post(t, "customer.send", badVer); code == 200 {
-			t.Fatal("provider version mismatch accepted")
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s %s = %d, want 404 (route removed)", tc.method, tc.path, resp.StatusCode)
 		}
 	}
-	// Wrong operation token cannot call customer.send.
-	if code := post(t, "resend.approval-needed", valid); code == 200 {
-		t.Fatal("wrong-operation token accepted for customer.send")
-	}
-	if n := len(resend.CustomerSends()); n != 1 {
-		t.Fatalf("provider sends after rejections = %d, want still 1", n)
+	if len(resend.Sent) != 0 {
+		t.Fatalf("provider invoked for removed customer-send route: %d sends", len(resend.Sent))
 	}
 }
 
-func TestLiveResendOpsCustomerClassification(t *testing.T) {
-	var gotIdemKey, gotFrom string
-	var status atomic.Int32
-	status.Store(200)
+// Legacy reconcile lookup only: SendCustomerEmail was removed in
+// v0.1.0 (D8); RetrieveCustomerEmail remains for pre-removal effects.
+func TestLiveResendOpsRetrieveClassification(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodGet {
-			_, _ = w.Write([]byte(`{"id":"re_1","headers":{"Message-ID":"<provider-mid@resend.dev>"}}`))
-			return
-		}
-		gotIdemKey = r.Header.Get("Idempotency-Key")
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		if v, ok := body["from"].(string); ok {
-			gotFrom = v
-		}
-		w.WriteHeader(int(status.Load()))
-		_, _ = w.Write([]byte(`{"id":"re_1"}`))
+		_, _ = w.Write([]byte(`{"id":"re_1","headers":{"Message-ID":"<provider-mid@resend.dev>"}}`))
 	}))
 	defer ts.Close()
 	ops, err := NewLiveResendOpsWithBase("test-key", "CHASE <onboarding@resend.dev>", ts.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := validCustomerRequest(t)
-	resp, err := ops.SendCustomerEmail(context.Background(), req)
-	if err != nil || resp.Outcome != EmailApplied || resp.ProviderMessageID != "re_1" {
-		t.Fatalf("applied: %+v %v", resp, err)
-	}
-	if gotIdemKey != req.IdempotencyKey {
-		t.Fatalf("Idempotency-Key header = %q, want %q", gotIdemKey, req.IdempotencyKey)
-	}
-	if gotFrom != "CHASE <onboarding@resend.dev>" {
-		t.Fatalf("from = %q", gotFrom)
+	resp, err := ops.RetrieveCustomerEmail(context.Background(), "re_1")
+	if err != nil || resp.Outcome != EmailApplied || !resp.Reconciled {
+		t.Fatalf("retrieve: %+v %v", resp, err)
 	}
 	if resp.MessageID != "<provider-mid@resend.dev>" {
 		t.Fatalf("retrieved Message-ID = %q, want provider value", resp.MessageID)
-	}
-	for _, tc := range []struct {
-		status int
-		want   EmailOutcome
-	}{
-		{409, EmailUnknown},
-		{422, EmailNotApplied},
-		{500, EmailUnknown},
-	} {
-		status.Store(int32(tc.status))
-		resp, err = ops.SendCustomerEmail(context.Background(), req)
-		if err != nil || resp.Outcome != tc.want {
-			t.Fatalf("status %d: %+v %v, want %s", tc.status, resp, err, tc.want)
-		}
-	}
-	// Retrieve: found -> applied/reconciled; the fake returns 200 here.
-	status.Store(200)
-	resp, err = ops.RetrieveCustomerEmail(context.Background(), "re_1")
-	if err != nil || resp.Outcome != EmailApplied || !resp.Reconciled {
-		t.Fatalf("retrieve: %+v %v", resp, err)
 	}
 }
 

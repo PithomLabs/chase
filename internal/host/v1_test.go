@@ -2,11 +2,9 @@ package host
 
 import (
 	"context"
-	"net/http"
 	"testing"
 	"time"
 
-	"github.com/pithomlabs/chase/internal/app"
 	"github.com/pithomlabs/chase/internal/domain"
 )
 
@@ -17,11 +15,7 @@ import (
 func TestDashboardNewerRunSupersedesApplied(t *testing.T) {
 	gw := newGoldenWorld(t)
 	sess, approval := gw.driveRole2AToApproval(t)
-	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
-		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("approve HTTP %d", code)
-	}
+	seedLegacyAction(t, gw, approval.ID, domain.ActionApplied, "eff-v1-applied", "gmail-sent-1", "gmail-thread-sent-1")
 	state := waitDashboardState(t, gw, sess, "completed", "")
 	if state.Action == nil {
 		t.Fatal("completed state without action")

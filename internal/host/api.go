@@ -104,7 +104,6 @@ func (h *Host) registerRoutes() {
 	mux.HandleFunc("GET /static/app.js", h.handleJS)
 	mux.HandleFunc("GET /api/dashboard", h.handleDashboard)
 	mux.HandleFunc("POST /api/run-agent", h.handleRunAgent)
-	mux.HandleFunc("POST /api/approve", h.handleDecision("approve"))
 	mux.HandleFunc("POST /api/reject", h.handleDecision("reject"))
 	mux.HandleFunc("POST /api/escalate", h.handleEscalate)
 	mux.HandleFunc("POST /api/stripe/checkout", h.handleStripeCheckout)
@@ -1132,14 +1131,6 @@ func (h *Host) submitProposalOrchestrated(r *http.Request, claims security.CoreT
 		} else if err != nil {
 			return zero, err
 		}
-	}
-	if out.ExecRef == "" && out.ApprovalID != "" {
-		startOut, serr := execa.InvokeCommand(r.Context(), h.Exec, h.Bundle.StartApprovalFlowOp,
-			claims.Tenant, claims.Subject, app.StartApprovalFlowInput{ApprovalID: out.ApprovalID, SendInput: out.SendInput})
-		if serr != nil {
-			return zero, serr
-		}
-		out.ExecRef = startOut.ExecRef
 	}
 	return out, nil
 }

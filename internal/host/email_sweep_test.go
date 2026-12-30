@@ -3,7 +3,6 @@ package host
 import (
 	"context"
 	"errors"
-	"net/http"
 	"net/url"
 	"testing"
 	"time"
@@ -11,7 +10,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/pithomlabs/chase/internal/app"
 	"github.com/pithomlabs/chase/internal/domain"
 	"github.com/pithomlabs/chase/internal/providers"
 	"github.com/pithomlabs/chase/internal/store"
@@ -25,29 +23,12 @@ import (
 func TestSweepFinalizesLostReceiptWithoutProviderRecall(t *testing.T) {
 	gw := newGoldenWorld(t)
 	sess, approval := gw.driveRole2AToApproval(t)
-	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
-		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("approve HTTP %d", code)
-	}
-	state := waitDashboardState(t, gw, sess, "completed", "")
-	actionID := state.Action.ID
+	// Legacy pre-removal shape: pending action, provider_applied
+	// attempt evidence intact and aged, receipt lost.
+	actionID := seedLegacyAction(t, gw, approval.ID, domain.ActionPending, "eff-legacy-lost", "gmail-sent-1", "gmail-thread-sent-1")
+	seedLegacyAttempt(t, gw, actionID, "eff-legacy-lost", "provider_applied", "gmail-sent-1", "gmail-thread-sent-1", true)
 	hitsBefore := gw.gmailHits.Load()
 	ctx := context.Background()
-	// Simulate the lost receipt: action back to pending, receipt gone,
-	// provider_applied attempt evidence intact and aged.
-	if _, err := gw.host.Pool.Exec(ctx, `UPDATE chase_external_actions SET status='pending'
-WHERE tenant_id=$1 AND id=$2`, DemoTenantID, actionID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := gw.host.Pool.Exec(ctx, `DELETE FROM chase_send_receipts WHERE tenant_id=$1 AND id=$2`,
-		DemoTenantID, "rcpt_"+actionID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := gw.host.Pool.Exec(ctx, `UPDATE chase_gmail_send_attempts SET updated_at=now()-interval '2 minutes'
-WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, actionID); err != nil {
-		t.Fatal(err)
-	}
 	n, err := gw.host.SweepStaleGmailAttempts(ctx, time.Now().UTC().Add(-30*time.Second))
 	if err != nil || n < 1 {
 		t.Fatalf("sweep updated=%d err=%v, want >=1", n, err)
@@ -68,38 +49,11 @@ WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, actionID); err != nil {
 func TestSweepLegacyReconcileFinalizesStepZeroShape(t *testing.T) {
 	gw := newGoldenWorld(t)
 	sess, approval := gw.driveRole2AToApproval(t)
-	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
-		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("approve HTTP %d", code)
-	}
-	state := waitDashboardState(t, gw, sess, "completed", "")
-	actionID := state.Action.ID
 	ctx := context.Background()
-	if _, err := gw.host.Pool.Exec(ctx, `
-UPDATE chase_external_actions
-SET status='unknown', provider='gmail', effect_id='eff-step0',
-    provider_ref='', thread_id='', rfc822_message_id=''
-WHERE tenant_id=$1 AND id=$2`, DemoTenantID, actionID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := gw.host.Pool.Exec(ctx, `
-UPDATE chase_gmail_send_attempts
-SET outcome='unknown', effect_id='eff-step0', provider_message_id='', thread_id=''
-WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, actionID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := gw.host.Pool.Exec(ctx, `DELETE FROM chase_send_receipts WHERE tenant_id=$1 AND id=$2`,
-		DemoTenantID, "rcpt_"+actionID); err != nil {
-		t.Fatal(err)
-	}
-	// Keep the real flow_exec_ref: the completed workflow is terminal,
-	// so the sweep's fence confirms (idempotent nil) and proceeds.
-	var execRef string
-	if err := gw.host.Pool.QueryRow(ctx, `SELECT flow_exec_ref FROM chase_approvals WHERE tenant_id=$1 AND id=$2`,
-		DemoTenantID, approval.ID).Scan(&execRef); err != nil || execRef == "" {
-		t.Fatalf("flow_exec_ref = %q err=%v, want the real workflow ref", execRef, err)
-	}
+	// Legacy Step 0 shape seeded directly (no send execution exists
+	// in v0.1.0): unknown action + attempt, provider IDs clobbered.
+	actionID := seedLegacyAction(t, gw, approval.ID, domain.ActionUnknown, "eff-step0", "", "")
+	seedLegacyAttempt(t, gw, actionID, "eff-step0", "unknown", "", "", false)
 	gw.gmailMu.Lock()
 	gw.gmailRead = []providers.GmailMessage{{
 		ID: "gm-step0", ThreadID: "th-step0",
@@ -125,17 +79,8 @@ WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, actionID); err != nil {
 	if got := gw.gmailHits.Load(); got != hitsBefore {
 		t.Fatalf("provider send recalled during reconcile: hits %d -> %d", hitsBefore, got)
 	}
-	// The real workflow is terminal (completed; fence confirmed).
-	var wfStatus string
-	if err := gw.host.Pool.QueryRow(ctx, `
-SELECT w.status FROM durable_workflows w
-JOIN miniapp_exec_refs r ON r.tenant_id = w.tenant_id AND r.logical_key = w.id
-WHERE r.exec_ref = $1 AND r.tenant_id = $2`, execRef, DemoTenantID).Scan(&wfStatus); err != nil {
-		t.Fatalf("get workflow status: %v", err)
-	}
-	if !tdurable.Status(wfStatus).Terminal() {
-		t.Fatalf("workflow status = %q, want terminal after sweep fence", wfStatus)
-	}
+	// No workflow exists for the prepared approval (flow removed in
+	// v0.1.0); the sweep fence is a no-op for empty exec refs.
 	// A second sweep is a no-op for the finalized action.
 	if _, err := gw.host.SweepStaleGmailAttempts(ctx, time.Now().UTC()); err != nil {
 		t.Fatal(err)
@@ -155,14 +100,9 @@ func TestGmailSendAttemptUpsertPreservesProviderIDs(t *testing.T) {
 	// Reuse the golden action by driving to approval quickly via the
 	// existing harness is unnecessary: insert against a real action
 	// created through apply. Simpler: drive to completed, then upsert.
-	sess, approval := gw.driveRole2AToApproval(t)
-	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
-		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("approve HTTP %d", code)
-	}
-	state := waitDashboardState(t, gw, sess, "completed", "")
-	actionID := state.Action.ID
+	_, approval := gw.driveRole2AToApproval(t)
+	actionID := seedLegacyAction(t, gw, approval.ID, domain.ActionPending, "eff-keep", "gm-keep", "th-keep")
+	seedLegacyAttempt(t, gw, actionID, "eff-keep", "provider_applied", "gm-keep", "th-keep", false)
 	if err := store.InTenantTx(ctx, gw.host.Pool, tenantID, func(db store.DB) error {
 		return store.UpsertGmailSendAttempt(ctx, db, store.GmailSendAttempt{
 			TenantID: tenantID, ActionID: actionID, EffectID: "eff-keep",
@@ -189,28 +129,10 @@ func TestGmailSendAttemptUpsertPreservesProviderIDs(t *testing.T) {
 // an error to the sweep caller (River retry).
 func TestSweepCancelFailureBlocksLegacyReconcile(t *testing.T) {
 	gw := newGoldenWorld(t)
-	sess, approval := gw.driveRole2AToApproval(t)
-	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
-		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("approve HTTP %d", code)
-	}
-	state := waitDashboardState(t, gw, sess, "completed", "")
-	actionID := state.Action.ID
+	_, approval := gw.driveRole2AToApproval(t)
 	ctx := context.Background()
-	if _, err := gw.host.Pool.Exec(ctx, `
-UPDATE chase_external_actions
-SET status='unknown', provider='gmail', effect_id='eff-step0',
-    provider_ref='', thread_id='', rfc822_message_id=''
-WHERE tenant_id=$1 AND id=$2`, DemoTenantID, actionID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := gw.host.Pool.Exec(ctx, `
-UPDATE chase_gmail_send_attempts
-SET outcome='unknown', effect_id='eff-step0', provider_message_id='', thread_id=''
-WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, actionID); err != nil {
-		t.Fatal(err)
-	}
+	actionID := seedLegacyAction(t, gw, approval.ID, domain.ActionUnknown, "eff-step0", "", "")
+	seedLegacyAttempt(t, gw, actionID, "eff-step0", "unknown", "", "", false)
 	if _, err := gw.host.Pool.Exec(ctx, `
 UPDATE chase_approvals SET flow_exec_ref='wf-bogus-nonexistent'
 WHERE tenant_id=$1 AND id=$2`, DemoTenantID, approval.ID); err != nil {
@@ -247,27 +169,10 @@ WHERE tenant_id=$1 AND id=$2`, DemoTenantID, approval.ID); err != nil {
 // C2 on the finalize path: unfenced provider_applied must not finalize.
 func TestSweepCancelFailureBlocksFinalize(t *testing.T) {
 	gw := newGoldenWorld(t)
-	sess, approval := gw.driveRole2AToApproval(t)
-	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
-		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("approve HTTP %d", code)
-	}
-	state := waitDashboardState(t, gw, sess, "completed", "")
-	actionID := state.Action.ID
+	_, approval := gw.driveRole2AToApproval(t)
 	ctx := context.Background()
-	if _, err := gw.host.Pool.Exec(ctx, `UPDATE chase_external_actions SET status='pending'
-WHERE tenant_id=$1 AND id=$2`, DemoTenantID, actionID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := gw.host.Pool.Exec(ctx, `DELETE FROM chase_send_receipts WHERE tenant_id=$1 AND id=$2`,
-		DemoTenantID, "rcpt_"+actionID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := gw.host.Pool.Exec(ctx, `UPDATE chase_gmail_send_attempts SET updated_at=now()-interval '2 minutes'
-WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, actionID); err != nil {
-		t.Fatal(err)
-	}
+	actionID := seedLegacyAction(t, gw, approval.ID, domain.ActionPending, "eff-legacy-lost", "gmail-sent-1", "gmail-thread-sent-1")
+	seedLegacyAttempt(t, gw, actionID, "eff-legacy-lost", "provider_applied", "gmail-sent-1", "gmail-thread-sent-1", true)
 	if _, err := gw.host.Pool.Exec(ctx, `
 UPDATE chase_approvals SET flow_exec_ref='wf-bogus-nonexistent'
 WHERE tenant_id=$1 AND id=$2`, DemoTenantID, approval.ID); err != nil {
@@ -301,14 +206,9 @@ WHERE tenant_id=$1 AND id=$2`, DemoTenantID, approval.ID); err != nil {
 // the row would be invisible without tenant context.
 func TestSweepExecRefResolutionUnderRLSRole(t *testing.T) {
 	gw := newGoldenWorld(t)
-	sess, approval := gw.driveRole2AToApproval(t)
-	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
-		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("approve HTTP %d", code)
-	}
-	state := waitDashboardState(t, gw, sess, "completed", "")
-	actionID := state.Action.ID
+	_, approval := gw.driveRole2AToApproval(t)
+	actionID := seedLegacyAction(t, gw, approval.ID, domain.ActionUnknown, "eff-step0", "", "")
+	seedLegacyAttempt(t, gw, actionID, "eff-step0", "unknown", "", "", false)
 	ctx := context.Background()
 	superPool := gw.host.Pool
 
@@ -470,31 +370,9 @@ WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, actionID); err != nil {
 func TestSweepLegacyReconcileViaSentSearchFallback(t *testing.T) {
 	gw := newGoldenWorld(t)
 	sess, approval := gw.driveRole2AToApproval(t)
-	if code := gw.corePost(t, "/api/approve", sess, app.ApprovalDecisionInput{
-		InvoiceID: DemoInvoiceID, ApprovalID: approval.ID, PayloadDigest: approval.PayloadDigest,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("approve HTTP %d", code)
-	}
-	state := waitDashboardState(t, gw, sess, "completed", "")
-	actionID := state.Action.ID
 	ctx := context.Background()
-	if _, err := gw.host.Pool.Exec(ctx, `
-UPDATE chase_external_actions
-SET status='unknown', provider='gmail', effect_id='eff-fallback',
-    provider_ref='', thread_id='', rfc822_message_id=''
-WHERE tenant_id=$1 AND id=$2`, DemoTenantID, actionID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := gw.host.Pool.Exec(ctx, `
-UPDATE chase_gmail_send_attempts
-SET outcome='unknown', effect_id='eff-fallback', provider_message_id='', thread_id=''
-WHERE tenant_id=$1 AND action_id=$2`, DemoTenantID, actionID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := gw.host.Pool.Exec(ctx, `DELETE FROM chase_send_receipts WHERE tenant_id=$1 AND id=$2`,
-		DemoTenantID, "rcpt_"+actionID); err != nil {
-		t.Fatal(err)
-	}
+	actionID := seedLegacyAction(t, gw, approval.ID, domain.ActionUnknown, "eff-fallback", "", "")
+	seedLegacyAttempt(t, gw, actionID, "eff-fallback", "unknown", "", "", false)
 	// Recorded proposal subject/body are the fallback evidence.
 	var subject, body string
 	if err := gw.host.Pool.QueryRow(ctx, `SELECT subject, body FROM chase_proposals

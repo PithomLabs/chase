@@ -38,10 +38,6 @@ type StripeOps interface {
 
 type ResendOps interface {
 	SendApprovalNeeded(ctx context.Context, req ResendMessage) (ResendResponse, error)
-	// SendCustomerEmail executes one approved customer email. It
-	// returns explicit neutral outcomes for provider responses and a
-	// non-nil error only for infrastructure failure.
-	SendCustomerEmail(ctx context.Context, req EmailDeliveryRequest) (EmailDeliveryResponse, error)
 	// RetrieveCustomerEmail looks up a previously accepted message
 	// by provider ID without sending anything.
 	RetrieveCustomerEmail(ctx context.Context, providerMessageID string) (EmailDeliveryResponse, error)
@@ -646,70 +642,6 @@ func (s *NotificationServer) Handler() http.Handler {
 			writeProviderError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, out)
-	})
-	mux.HandleFunc("/v1/resend/customer-send", func(w http.ResponseWriter, r *http.Request) {
-		var req EmailDeliveryRequest
-		raw, ok := readWorkerBody(w, r)
-		if !ok {
-			return
-		}
-		claims, err := serviceClaims(r, s.Tokens, s.Replay, NotificationAudience, "customer.send", raw)
-		if err != nil {
-			writeWorkerAuthError(w, err)
-			return
-		}
-		if !decodeWorkerBody(w, raw, &req) {
-			return
-		}
-		if rejectTenantMismatch(w, req.TenantID, claims.Tenant) {
-			return
-		}
-		req.TenantID = claims.Tenant
-		start := time.Now()
-		diag := workerDiag{Operation: "customer.send", Transport: transportOf(s.Resend), Start: start}
-		if s.Resend == nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "resend backend unavailable"})
-			return
-		}
-		if strings.TrimSpace(s.ResendFrom) == "" {
-			writeWorkerError(w, http.StatusServiceUnavailable, "internal_error")
-			return
-		}
-		if req.Provider != "resend" || req.Mode != "resend" {
-			writeWorkerError(w, http.StatusUnprocessableEntity, "provider_mismatch")
-			return
-		}
-		if strings.TrimSpace(s.CustomerAdapterVersion) == "" {
-			writeWorkerError(w, http.StatusServiceUnavailable, "internal_error")
-			return
-		}
-		if req.ProviderVersion != s.CustomerAdapterVersion {
-			writeWorkerError(w, http.StatusUnprocessableEntity, "provider_version_mismatch")
-			return
-		}
-		if req.From != s.ResendFrom {
-			writeWorkerError(w, http.StatusUnprocessableEntity, "from_mismatch")
-			return
-		}
-		digest, derr := domain.ComputeApprovalDigest(payloadFromEmailRequest(req))
-		if derr != nil || digest != req.PayloadDigest {
-			writeWorkerError(w, http.StatusUnprocessableEntity, "digest_mismatch")
-			return
-		}
-		if req.IdempotencyKey != IdempotencyKeyFor(req.ActionID, req.PayloadDigest) {
-			writeWorkerError(w, http.StatusUnprocessableEntity, "idempotency_mismatch")
-			return
-		}
-		out, err := s.Resend.SendCustomerEmail(r.Context(), req)
-		if err != nil {
-			writeProviderErrorDiag(w, err, diag)
-			return
-		}
-		slog.Info("provider worker operation completed", "operation", "customer.send",
-			"action_id", req.ActionID, "outcome", string(out.Outcome),
-			"provider_message_id", out.ProviderMessageID, "diagnostic", out.Diagnostic,
-			"duration_ms", time.Since(start).Milliseconds())
 		writeJSON(w, http.StatusOK, out)
 	})
 	mux.HandleFunc("/v1/resend/customer-reconcile", func(w http.ResponseWriter, r *http.Request) {

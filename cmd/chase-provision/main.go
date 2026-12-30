@@ -90,27 +90,22 @@ func buildDeploymentPlan(m *ownerconfig.Manifest, manifestPath string, values ma
 		return ownerapproval.Plan{}, err
 	}
 	seedActions = append(seedActions, bindings...)
-	// Sender binding (F3): this release's live plan exists only for
-	// resend mode. The exact runtime-normalized (trimmed) mode and
-	// sender-identity values are bound into the digest via
-	// PublicConfig; any other mode, a missing sender, or a
-	// Core/worker sender mismatch rejects plan generation.
+	// Send-mode binding (v0.1.0, D8): live plans require customer
+	// delivery disabled. The removed resend/option-a customer-send
+	// modes (and local) are rejected explicitly rather than silently
+	// falling back; the exact mode is bound into the digest.
 	mode := strings.TrimSpace(values["CHASE_GMAIL_SEND_MODE"])
-	if mode != "resend" {
-		return ownerapproval.Plan{}, fmt.Errorf("deployment plan requires CHASE_GMAIL_SEND_MODE=resend, got %q", mode)
-	}
-	deliveryFrom := strings.TrimSpace(values["CHASE_DELIVERY_FROM"])
-	resendFrom := strings.TrimSpace(values["RESEND_FROM"])
-	if deliveryFrom == "" || resendFrom == "" {
-		return ownerapproval.Plan{}, fmt.Errorf("deployment plan requires non-empty CHASE_DELIVERY_FROM and RESEND_FROM in resend mode")
-	}
-	if deliveryFrom != resendFrom {
-		return ownerapproval.Plan{}, fmt.Errorf("deployment plan sender mismatch: CHASE_DELIVERY_FROM must equal RESEND_FROM")
+	switch mode {
+	case "disabled":
+	case "resend", "option-a":
+		return ownerapproval.Plan{}, fmt.Errorf("deployment plan rejects CHASE_GMAIL_SEND_MODE=%q: removed in v0.1.0 (D8), customer delivery unavailable", mode)
+	default:
+		return ownerapproval.Plan{}, fmt.Errorf("deployment plan requires CHASE_GMAIL_SEND_MODE=disabled, got %q", mode)
 	}
 	publicConfig := map[string]string{
 		"CHASE_GMAIL_SEND_MODE": mode,
-		"CHASE_DELIVERY_FROM":   deliveryFrom,
-		"RESEND_FROM":           resendFrom,
+		"CHASE_DELIVERY_FROM":   strings.TrimSpace(values["CHASE_DELIVERY_FROM"]),
+		"RESEND_FROM":           strings.TrimSpace(values["RESEND_FROM"]),
 	}
 	return ownerapproval.NormalizePlan(ownerapproval.Plan{
 		Version: ownerapproval.PlanVersion, Profile: "live",
