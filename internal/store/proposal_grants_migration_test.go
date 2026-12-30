@@ -105,7 +105,17 @@ func TestProposalOpGrantsMigration000012(t *testing.T) {
 	// role (chase_migration_owner) carries rolbypassrls=t (verified
 	// live against pg_roles), so the test role mirrors it; a separate
 	// non-bypass probe role proves the FORCE RLS policy itself.
-	if _, err := pool.Exec(ctx, `CREATE ROLE migowner LOGIN PASSWORD 'migpw' BYPASSRLS`); err != nil {
+	// Passwords are per-test random (never literals, never logged).
+	var pwBytes [16]byte
+	if _, err := rand.Read(pwBytes[:]); err != nil {
+		t.Fatal(err)
+	}
+	migPW := hex.EncodeToString(pwBytes[:])
+	if _, err := rand.Read(pwBytes[:]); err != nil {
+		t.Fatal(err)
+	}
+	probePW := hex.EncodeToString(pwBytes[:])
+	if _, err := pool.Exec(ctx, fmt.Sprintf(`CREATE ROLE migowner LOGIN PASSWORD '%s' BYPASSRLS`, migPW)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `ALTER TABLE miniapp_effect_grants OWNER TO migowner`); err != nil {
@@ -114,7 +124,7 @@ func TestProposalOpGrantsMigration000012(t *testing.T) {
 	if _, err := pool.Exec(ctx, `GRANT SELECT ON chase_tenants TO migowner`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `CREATE ROLE rlsprobe LOGIN PASSWORD 'probepw'`); err != nil {
+	if _, err := pool.Exec(ctx, fmt.Sprintf(`CREATE ROLE rlsprobe LOGIN PASSWORD '%s'`, probePW)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `GRANT SELECT ON miniapp_effect_grants TO rlsprobe`); err != nil {
@@ -124,7 +134,7 @@ func TestProposalOpGrantsMigration000012(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u.User = url.UserPassword("migowner", "migpw")
+	u.User = url.UserPassword("migowner", migPW)
 	migPool, err := pgxpool.New(ctx, u.String())
 	if err != nil {
 		t.Fatal(err)
@@ -172,7 +182,7 @@ func TestProposalOpGrantsMigration000012(t *testing.T) {
 	// RLS proof as the non-bypass probe role: without tenant GUC
 	// nothing is visible; with t-a GUC only t-a rows.
 	probeURL := *u
-	probeURL.User = url.UserPassword("rlsprobe", "probepw")
+	probeURL.User = url.UserPassword("rlsprobe", probePW)
 	probePool, err := pgxpool.New(ctx, probeURL.String())
 	if err != nil {
 		t.Fatal(err)

@@ -55,8 +55,13 @@ func setupLiveSim(t *testing.T) liveSim {
 	if _, err := maint.Exec(ctx, "CREATE DATABASE "+dbName); err != nil {
 		t.Fatalf("create sim database: %v", err)
 	}
+	simPWBytes := make([]byte, 16)
+	if _, err := rand.Read(simPWBytes); err != nil {
+		t.Fatal(err)
+	}
+	simPW := hex.EncodeToString(simPWBytes)
 	if _, err := maint.Exec(ctx, fmt.Sprintf(
-		"CREATE ROLE %s WITH LOGIN NOBYPASSRLS PASSWORD 'live-sim-test-pw'", runtimeRole)); err != nil {
+		"CREATE ROLE %s WITH LOGIN NOBYPASSRLS PASSWORD '%s'", runtimeRole, simPW)); err != nil {
 		t.Fatalf("create runtime role: %v", err)
 	}
 	rewrite := func(user, pass string) string {
@@ -72,7 +77,7 @@ func setupLiveSim(t *testing.T) liveSim {
 	}
 	return liveSim{
 		migDSN:      rewrite("", ""),
-		runtimeDSN:  rewrite(runtimeRole, "live-sim-test-pw"),
+		runtimeDSN:  rewrite(runtimeRole, simPW),
 		runtimeRole: runtimeRole,
 	}
 }
@@ -164,4 +169,85 @@ func TestLiveLikeMigrateAfterDirtyReceiptsReset(t *testing.T) {
 		t.Fatalf("live-like MigrateOnly after dirty reset: %v", err)
 	}
 	sim.assertPrerequisites(t)
+}
+
+// TestMigrateOnlyOrdersFrameworkGrantsBeforeChase000012 proves the
+// production migration ORDERING (not a hand-recreated sequence):
+// Host.MigrateOnly — the same orchestration chase-provision migrate
+// runs — establishes the framework grants table with FORCE RLS
+// before chase migration 000012 executes. Phase 1 runs the full
+// orchestration on a fresh database; phase 2 stages the production
+// precondition (tenant + a deliberately revoked grant row existed
+// before 000012 was deployed) by rewinding only the chase schema
+// version to 11, then re-runs the same orchestration so 000012
+// itself performs the seeding. The chase-only absent-table scope
+// remains covered separately by store.Migrate tests.
+func TestMigrateOnlyOrdersFrameworkGrantsBeforeChase000012(t *testing.T) {
+	sim := setupLiveSim(t)
+	ctx := context.Background()
+	if err := MigrateOnly(ctx, sim.migrateConfig(t)); err != nil {
+		t.Fatalf("phase1 MigrateOnly: %v", err)
+	}
+	maint, err := pgxpool.New(ctx, sim.migDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer maint.Close()
+	var rls, forceRLS bool
+	if err := maint.QueryRow(ctx, `SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname='miniapp_effect_grants'`).Scan(&rls, &forceRLS); err != nil {
+		t.Fatalf("grants table RLS state: %v", err)
+	}
+	if !rls || !forceRLS {
+		t.Fatalf("miniapp_effect_grants RLS=%v FORCE=%v, want both true after MigrateOnly", rls, forceRLS)
+	}
+	var policies int
+	if err := maint.QueryRow(ctx, `SELECT count(*) FROM pg_policies WHERE tablename='miniapp_effect_grants' AND policyname='tenant_isolation'`).Scan(&policies); err != nil {
+		t.Fatal(err)
+	}
+	if policies != 1 {
+		t.Fatalf("tenant_isolation policies = %d, want 1", policies)
+	}
+	var version int
+	if err := maint.QueryRow(ctx, `SELECT version FROM chase_schema_migrations`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 12 {
+		t.Fatalf("chase schema version after phase1 = %d, want 12", version)
+	}
+	// Production precondition staging: tenant exists, one deliberate
+	// revocation exists. Rewind chase version so the SAME
+	// orchestration re-executes 000012 against this state.
+	if _, err := maint.Exec(ctx, `INSERT INTO chase_tenants (id, name, owner_email) VALUES ('t-ord','G','o@example.test')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := maint.Exec(ctx, `INSERT INTO miniapp_effect_grants (tenant, subject, object, operation, version, revoked_at)
+VALUES ('t-ord','chase-agent','op:chase.approval.flow.start','chase.proposal.submit',2,now())`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := maint.Exec(ctx, `UPDATE chase_schema_migrations SET version=11, dirty=false`); err != nil {
+		t.Fatal(err)
+	}
+	if err := MigrateOnly(ctx, sim.migrateConfig(t)); err != nil {
+		t.Fatalf("phase2 MigrateOnly (000012): %v", err)
+	}
+	var persistVersion, flowVersion int
+	var flowRevoked bool
+	if err := maint.QueryRow(ctx, `SELECT version FROM miniapp_effect_grants WHERE tenant='t-ord' AND object='op:chase.agent.proposal.persist'`).Scan(&persistVersion); err != nil {
+		t.Fatalf("persist grant seeded by orchestration: %v", err)
+	}
+	if err := maint.QueryRow(ctx, `SELECT version, revoked_at IS NOT NULL FROM miniapp_effect_grants WHERE tenant='t-ord' AND object='op:chase.approval.flow.start'`).Scan(&flowVersion, &flowRevoked); err != nil {
+		t.Fatal(err)
+	}
+	if persistVersion != 1 {
+		t.Fatalf("persist grant version = %d, want seeded v1", persistVersion)
+	}
+	if flowVersion != 2 || !flowRevoked {
+		t.Fatalf("revoked grant after 000012 = v%d revoked=%v, want v2 preserved revoked", flowVersion, flowRevoked)
+	}
+	if err := maint.QueryRow(ctx, `SELECT version FROM chase_schema_migrations`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 12 {
+		t.Fatalf("chase schema version after phase2 = %d, want 12", version)
+	}
 }
