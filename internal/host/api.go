@@ -972,7 +972,12 @@ func (h *Host) handleAgentDraft(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		inputs = app.DraftInputs{Invoice: inv, Client: client, Evidence: refs, Messages: msgs}
+		failedIDs, ferr := store.ListGmailSyncFailureIDs(r.Context(), db, claims.Tenant, 100)
+		if ferr != nil {
+			return ferr
+		}
+		inputs = app.DraftInputs{Invoice: inv, Client: client, Evidence: refs, Messages: msgs,
+			CorrespondenceIncomplete: len(failedIDs) > 0, CorrespondenceFailedCount: len(failedIDs)}
 		if err := store.AddRunEvent(r.Context(), db, claims.Tenant, claims.RunID, domain.StepProposalDrafting, "running", "preparing evidence-backed response"); err != nil {
 			return err
 		}

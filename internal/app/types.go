@@ -187,6 +187,12 @@ type AgentContextOutput struct {
 	Invoice  domain.Invoice           `json:"invoice"`
 	Client   domain.Client            `json:"client"`
 	Messages []providers.GmailMessage `json:"messages"`
+	// CorrespondenceIncomplete is true when unresolved per-message
+	// Gmail fetch failures are recorded for retry; the message set
+	// above may then be incomplete and must not be presented as
+	// complete.
+	CorrespondenceIncomplete  bool `json:"correspondence_incomplete"`
+	CorrespondenceFailedCount int  `json:"correspondence_failed_count"`
 	// DisputeFacts are Core-derived from correspondence sent by the
 	// verified client-role sender. The agent must submit these verbatim;
 	// Core recomputes and replaces them at proposal submission.

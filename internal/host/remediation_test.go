@@ -406,3 +406,37 @@ func TestFlowApplyHelperSingleUseAndIncompleteReceipt(t *testing.T) {
 		t.Fatal("incomplete Gmail receipt accepted")
 	}
 }
+
+// P2 regression: a partially failed Gmail sync (one message fetched,
+// one recorded failed and still failing on retry) must be flagged
+// everywhere the correspondence is presented — never silently
+// treated as complete — while the review still proceeds.
+func TestGmailPartialSyncFlagsIncomplete(t *testing.T) {
+	gw := newGoldenWorld(t)
+	h := gw.host
+	ctx := context.Background()
+	if err := store.InTenantTx(ctx, h.Pool, DemoTenantID, func(db store.DB) error {
+		return store.RecordGmailSyncFailure(ctx, db, DemoTenantID, "gm-missing-404", "http_404")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sess, _ := gw.driveRole2AToApproval(t)
+	state := gw.dashboardHTTP(t, sess)
+	if !state.CorrespondenceIncomplete {
+		t.Fatal("dashboard did not flag correspondence_incomplete after partial sync failure")
+	}
+	if state.Proposal == nil || !strings.Contains(state.Proposal.Limitations, "incomplete") {
+		t.Fatalf("proposal limitations = %q, want incompleteness disclosed", state.Proposal.Limitations)
+	}
+	// The failure stays recorded for retry (not cleared, not hidden).
+	var failed int
+	if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM chase_gmail_sync_failures WHERE tenant_id=$1 AND gmail_id='gm-missing-404'`, DemoTenantID).Scan(&failed); err != nil {
+		t.Fatal(err)
+	}
+	if failed != 1 {
+		t.Fatalf("unresolved sync failures = %d, want 1 (retry-eligible)", failed)
+	}
+	if gw.gmailHits.Load() != 0 {
+		t.Fatalf("Gmail send hits = %d, want 0", gw.gmailHits.Load())
+	}
+}

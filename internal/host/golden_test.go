@@ -473,6 +473,9 @@ func TestGoldenPathRole2AAgentApprovalPrepared(t *testing.T) {
 	if approval.PayloadDigest != execResult.Proposal.PayloadDigest {
 		t.Fatalf("approval digest %q != proposal digest %q", approval.PayloadDigest, execResult.Proposal.PayloadDigest)
 	}
+	if state.CorrespondenceIncomplete {
+		t.Fatal("complete-sync golden path must not flag correspondence incomplete")
+	}
 	if !strings.Contains(state.Proposal.Body, "Amount: 6000.00 USD") ||
 		!strings.Contains(state.Proposal.Body, "specific item(s) you dispute") {
 		t.Fatalf("prepared proposal lost exact payload: %q", state.Proposal.Body)

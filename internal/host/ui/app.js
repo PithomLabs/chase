@@ -197,6 +197,7 @@ function render(d) {
     if (d.dispute_messages && d.dispute_messages.length) {
       const ev = el('div');
       ev.appendChild(el('h3', '', 'Client correspondence'));
+      if (d.correspondence_incomplete) ev.appendChild(el('div', 'warning', 'Correspondence retrieval incomplete — some messages failed to fetch and are recorded for retry; the set shown may be incomplete.'));
       d.dispute_messages.slice(0,5).forEach(m => {
         const block = el('div', 'evidence');
         block.appendChild(el('div', '', `${m.subject} — ${m.from}`));

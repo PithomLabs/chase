@@ -374,6 +374,9 @@ type DashboardState struct {
 	UIState          string               `json:"ui_state"`
 	CSRFToken        string               `json:"csrf_token,omitempty"`
 	Corpus           *CorpusDashboard     `json:"corpus,omitempty"`
+	// CorrespondenceIncomplete mirrors unresolved Gmail fetch
+	// failures; the correspondence shown may be incomplete.
+	CorrespondenceIncomplete bool `json:"correspondence_incomplete,omitempty"`
 }
 
 // ScenarioIdentity is the canonical immutable identity of one scenario

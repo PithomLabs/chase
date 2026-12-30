@@ -112,6 +112,18 @@ func newRandomID(prefix string) string {
 	return prefix + hex.EncodeToString(b[:])
 }
 
+// correspondenceIncomplete reports unresolved per-message Gmail
+// fetch failures for the tenant (sync records them for retry).
+// Any unresolved failure means the retrieved correspondence set
+// may be missing messages and must be flagged as incomplete.
+func correspondenceIncomplete(ctx context.Context, q store.Queryer, tenantID string) (bool, int, error) {
+	ids, err := store.ListGmailSyncFailureIDs(ctx, q, tenantID, 100)
+	if err != nil {
+		return false, 0, err
+	}
+	return len(ids) > 0, len(ids), nil
+}
+
 func (s *Service) now() time.Time {
 	if s.Clock != nil {
 		return s.Clock().UTC()
@@ -157,6 +169,11 @@ func (s *Service) Dashboard(ctx context.Context, q store.Queryer, tenantID, invo
 		gmailConn = domain.GmailConnection{TenantID: tenantID, Status: "disconnected"}
 	}
 	out.GmailConnection = gmailConn
+	if incomplete, _, ferr := correspondenceIncomplete(ctx, q, tenantID); ferr != nil {
+		return out, ferr
+	} else {
+		out.CorrespondenceIncomplete = incomplete
+	}
 	out.DeliveryFrom = s.Delivery.From
 	out.DeliveryProvider = s.Delivery.Provider
 	out.DeliveryMode = s.Delivery.Mode
@@ -358,6 +375,12 @@ func (s *Service) AgentContext(ctx context.Context, db store.DB, tenantID, runID
 	if len(msgs) == 0 {
 		return out, ErrGmailNoCorrespondence
 	}
+	incomplete, failedCount, ferr := correspondenceIncomplete(ctx, db, tenantID)
+	if ferr != nil {
+		return out, ferr
+	}
+	out.CorrespondenceIncomplete = incomplete
+	out.CorrespondenceFailedCount = failedCount
 	out.RunID = runID
 	out.Invoice = inv
 	out.Client = client
@@ -368,7 +391,11 @@ func (s *Service) AgentContext(ctx context.Context, db store.DB, tenantID, runID
 			ReceivedAt: m.ReceivedAt,
 		})
 	}
-	if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepGmailRetrieving, "completed", fmt.Sprintf("%d messages", len(out.Messages))); err != nil {
+	retrievingDetail := fmt.Sprintf("%d messages", len(out.Messages))
+	if out.CorrespondenceIncomplete {
+		retrievingDetail += fmt.Sprintf(" (incomplete: %d fetch failure(s) recorded for retry)", out.CorrespondenceFailedCount)
+	}
+	if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepGmailRetrieving, "completed", retrievingDetail); err != nil {
 		return out, err
 	}
 	if err := store.AddRunEvent(ctx, db, tenantID, runID, domain.StepCorrespondencePreflight, "running", "checking authorized client correspondence"); err != nil {

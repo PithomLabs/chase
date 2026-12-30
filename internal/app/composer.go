@@ -21,6 +21,10 @@ type DraftInputs struct {
 	Client   domain.Client
 	Evidence []domain.EvidenceRef
 	Messages []store.GmailMessageFull
+	// CorrespondenceIncomplete flags unresolved Gmail fetch
+	// failures; the composer discloses it in Limitations.
+	CorrespondenceIncomplete  bool
+	CorrespondenceFailedCount int
 }
 
 const (
@@ -42,6 +46,9 @@ func ComposeDraft(in DraftInputs) providers.InferenceResponse {
 	limitations := "Draft composed deterministically from recorded invoice state, correspondence, and the quoted Box-verified passages above; no additional facts are asserted."
 	if truncated {
 		limitations += " Some passages are shown truncated (marked …)."
+	}
+	if in.CorrespondenceIncomplete {
+		limitations += fmt.Sprintf(" Correspondence retrieval was incomplete (%d message fetch(es) failed and are recorded for retry); the correspondence considered may be incomplete.", in.CorrespondenceFailedCount)
 	}
 	return providers.InferenceResponse{
 		Subject: subject, Body: body, Explanation: explanation, Limitations: limitations,
