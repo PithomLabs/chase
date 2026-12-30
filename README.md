@@ -19,6 +19,12 @@ delivery is unavailable in v0.1.0 (no Gmail send adapter; see Known limits),
 so the flow ends at the prepared approval artifact. Stripe checkout and
 Resend transactional notifications are separate supporting demonstrations.
 
+
+
+## Demo
+
+Watch the 76-second demonstration: [primary.webm](demo/primary.webm) (benchmark appendix: [appendix.webm](demo/appendix.webm)). See [docs/demo-reproducibility.md](docs/demo-reproducibility.md) for exactly how it was constructed and how to reproduce it.
+
 ## Architecture Overview
 
 ![CHASE Architecture](chase-architecture.png)
