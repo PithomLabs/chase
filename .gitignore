@@ -13,3 +13,4 @@ plans/evidence/raw/
 # Demo capture output (local only)
 demo-artifacts/
 scripts/demo-capture/node_modules/
+demo-artifacts-local/

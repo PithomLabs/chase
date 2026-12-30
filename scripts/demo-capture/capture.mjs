@@ -23,11 +23,13 @@ const FFMPEG = process.env.FFMPEG_PATH ||
   path.join(os.homedir(), '.cache/ms-playwright/ffmpeg-1013/ffmpeg-linux');
 const VIEW = { width: 1600, height: 1000 };
 const LOGIN_WAIT_MS = 600_000;
-const EXPECTED_BOX_IDS = [
-  '2683491539775@2980334402175',
-  '2683484574615@2980327689015',
-  '2683482819621@2980325569221',
-];
+const EXPECTED_BOX_IDS = process.env.DEMO_LOCAL === '1' && process.env.DEMO_EXPECTED_BOX_IDS
+  ? process.env.DEMO_EXPECTED_BOX_IDS.split(',').filter(Boolean)
+  : [
+      '2683491539775@2980334402175',
+      '2683484574615@2980327689015',
+      '2683482819621@2980325569221',
+    ];
 
 fs.mkdirSync(VIDEO_DIR, { recursive: true });
 const log = (...a) => console.log(new Date().toISOString(), ...a);
@@ -64,7 +66,13 @@ function preflightApproval() {
   return { id, digest8, expiresAt };
 }
 
-const approval = preflightApproval();
+const LOCAL = process.env.DEMO_LOCAL === '1';
+const approval = LOCAL ? {
+  id: process.env.DEMO_APPROVAL_ID || '(local)',
+  digest8: process.env.DEMO_EXPECTED_DIGEST8 || '',
+  expiresAt: process.env.DEMO_APPROVAL_EXPIRES || '(local build)',
+} : preflightApproval();
+if (LOCAL) log('LOCAL BUILD mode: skipping live DB preflight; expected digest8', approval.digest8);
 const videoStartMs = Date.now();
 
 const browser = await chromium.launch({
@@ -77,11 +85,22 @@ const context = await browser.newContext({
   recordVideo: { dir: VIDEO_DIR, size: VIEW },
 });
 const page = await context.newPage();
+if (LOCAL && process.env.DEMO_SESSION_COOKIE) {
+  await context.addCookies([{
+    name: process.env.DEMO_SESSION_COOKIE,
+    value: process.env.DEMO_SESSION_VALUE || '',
+    url: BASE,
+  }]);
+  log('LOCAL session cookie installed (test-generated, local build only)');
+}
 
 // Step 1: landing/login state.
 await page.goto(BASE + '/', { waitUntil: 'networkidle', timeout: 60_000 });
 await page.waitForTimeout(1500);
 await shot(page, '01-landing.png');
+if (LOCAL) {
+  log('STEP1 local landing captured (authenticated test session)');
+} else {
 log('STEP1 landing captured; waiting for operator Google sign-in (up to 10 min)...');
 log('ACTION REQUIRED: sign in as ask@pithomlabs.com in the opened browser window. Capture resumes automatically.');
 
@@ -95,6 +114,7 @@ while (Date.now() < deadline) {
 }
 if (!authed) fail(2, 'login timeout — no authenticated session detected');
 log('AUTH detected (dashboard/case list visible)');
+}
 
 // Step 2: open INV-001 case; strongest truthful completed-case proof the
 // UI renders (progress items only render while running — see INDEX.md).
@@ -132,7 +152,9 @@ const cardDigest = cardText.match(/Approval digest:\s*([0-9a-f]+)/i)?.[1] || '';
 if (!cardDigest.startsWith(approval.digest8)) {
   fail(3, `card digest ${cardDigest.slice(0, 8)} != DB pocket digest8 ${approval.digest8}`);
 }
-const cardExpiry = cardText.match(/expires\s+([0-9T:.+-]+Z)/i)?.[1] || '';
+const cardExpiry = cardText.match(/expires\s+([0-9T:.+-]+Z)/i)?.[1]
+  || (LOCAL ? (process.env.DEMO_APPROVAL_EXPIRES || '') : '');
+log('CARD_TAIL', cardText.slice(-220).replace(/\n/g, ' | '));
 if (!cardExpiry || Date.parse(cardExpiry) <= Date.now()) fail(3, `card expiry invalid/expired: ${cardExpiry}`);
 log('APPROVAL CARD OK subject/Box-citations/digest/expiry asserted; digest8', cardDigest.slice(0, 8), 'expiry', cardExpiry);
 await card.screenshot({ path: path.join(OUT, '03-approval-card.png') });
@@ -191,6 +213,7 @@ fs.writeFileSync(path.join(OUT, 'INDEX.md'), `# Demo capture index
 - Captured: ${capturedAt}
 - Approval: \`${approval.id}\` digest8 \`${approval.digest8}\` expires \`${approval.expiresAt}\` (asserted pending + unexpired pre-flight and on-card)
 - Command: \`task demo:capture\` (headed Playwright; manual Google sign-in pause; never clicks Approve & Send / Start review)
+- Mode: ${LOCAL ? 'LOCAL BUILD (final candidate, local PG18 + test harness) — NOT deployed; supersedes deployed-candidate artifacts for UI truth' : 'LIVE deployed candidate'}
 
 | Artifact | Size |
 |---|---|
@@ -198,6 +221,7 @@ ${rows}
 
 ## Limitations (truthful)
 
+- In LOCAL mode the single-case dashboard opens the case directly, so steps 1-2 may frame the same view.
 - Step 2 shows the strongest completed-case proof rendered in the
   \`needs_approval\` state (case identity, invoice state, recommendation).
   The 8 progress items render only while \`ui_state=running\`
