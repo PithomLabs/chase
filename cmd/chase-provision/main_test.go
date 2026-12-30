@@ -41,7 +41,7 @@ func TestDeploymentPlanBindsStructuralTargetsAndKeyNames(t *testing.T) {
 		"NEON_BRANCH_NAME":              "main",
 		"CHASE_TENANT_ID":               "tenant-acme-demo",
 		"BOX_TENANT_ROOT_FOLDER_ID":     "box-root",
-		"CHASE_GMAIL_SEND_MODE":         "resend",
+		"CHASE_GMAIL_SEND_MODE":         "disabled",
 		"CHASE_DELIVERY_FROM":           "CHASE <onboarding@resend.dev>",
 		"RESEND_FROM":                   "CHASE <onboarding@resend.dev>",
 	}
@@ -123,7 +123,7 @@ func TestPlanBoundAuthorizationRejectsDriftAndReplay(t *testing.T) {
 {"name":"NEON_BRANCH_NAME","profiles":["live"],"required_for":[],"secret":false,"format":"identifier","destinations":["taskfile"],"acquisition":"generated"},
 {"name":"CHASE_TENANT_ID","profiles":["live"],"required_for":[],"secret":false,"format":"identifier","destinations":["core"],"acquisition":"generated"},
 {"name":"CHASE_DATABASE_URL","profiles":["live"],"required_for":[],"secret":true,"format":"postgres_url","destinations":["core","taskfile"],"acquisition":"generated"},
-{"name":"CHASE_GMAIL_SEND_MODE","profiles":["live"],"required_for":[],"secret":false,"format":"enum","enum":["disabled","local","resend"],"destinations":["core"],"acquisition":"generated"},
+{"name":"CHASE_GMAIL_SEND_MODE","profiles":["live"],"required_for":[],"secret":false,"format":"enum","enum":["disabled","local"],"destinations":["core"],"acquisition":"generated"},
 {"name":"CHASE_DELIVERY_FROM","profiles":["live"],"required_for":[],"secret":false,"format":"nonempty","destinations":["core"],"acquisition":"connector"},
 {"name":"RESEND_FROM","profiles":["live"],"required_for":[],"secret":false,"format":"nonempty","destinations":["notification-worker"],"acquisition":"connector"},
 {"name":"GOOGLE_CLIENT_SECRET","profiles":["live"],"required_for":[],"secret":true,"format":"nonempty","destinations":["core"],"acquisition":"generated"}
@@ -141,7 +141,7 @@ func TestPlanBoundAuthorizationRejectsDriftAndReplay(t *testing.T) {
 		"NEON_BRANCH_NAME":              "chase",
 		"CHASE_TENANT_ID":               "tenant-acme-demo",
 		"CHASE_DATABASE_URL":            "postgres://runtime:pw@db.example.test/chase?sslmode=verify-full",
-		"CHASE_GMAIL_SEND_MODE":         "resend",
+		"CHASE_GMAIL_SEND_MODE":         "disabled",
 		"CHASE_DELIVERY_FROM":           "CHASE <onboarding@resend.dev>",
 		"RESEND_FROM":                   "CHASE <onboarding@resend.dev>",
 		"GOOGLE_CLIENT_SECRET":          "sentinel-secret-must-never-appear",
@@ -179,7 +179,7 @@ func TestPlanBoundAuthorizationRejectsDriftAndReplay(t *testing.T) {
 	if strings.Contains(string(planBytes), "sentinel-secret-must-never-appear") {
 		t.Fatal("secret value leaked into signed plan")
 	}
-	if saved.PublicConfig["CHASE_GMAIL_SEND_MODE"] != "resend" || saved.PublicConfig["CHASE_DELIVERY_FROM"] == "" {
+	if saved.PublicConfig["CHASE_GMAIL_SEND_MODE"] != "disabled" || saved.PublicConfig["CHASE_DELIVERY_FROM"] == "" {
 		t.Fatalf("public sender config not bound into plan: %+v", saved.PublicConfig)
 	}
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -251,7 +251,7 @@ func TestCanaryPassedGate(t *testing.T) {
 	}
 }
 
-func TestDeploymentPlanRequiresResendSenderBinding(t *testing.T) {
+func TestDeploymentPlanRequiresDisabledMode(t *testing.T) {
 	manifestPath := filepath.Join("..", "..", "config", "chase-config.json")
 	m, err := ownerconfig.LoadManifest(manifestPath)
 	if err != nil {
@@ -269,38 +269,27 @@ func TestDeploymentPlanRequiresResendSenderBinding(t *testing.T) {
 			"NEON_BRANCH_NAME":              "main",
 			"CHASE_TENANT_ID":               "tenant-acme-demo",
 			"BOX_TENANT_ROOT_FOLDER_ID":     "box-root",
-			"CHASE_GMAIL_SEND_MODE":         "resend",
+			"CHASE_GMAIL_SEND_MODE":         "disabled",
 			"CHASE_DELIVERY_FROM":           "CHASE <onboarding@resend.dev>",
 			"RESEND_FROM":                   "CHASE <onboarding@resend.dev>",
 		}
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	// Non-resend modes cannot produce this release's live plan.
-	for _, mode := range []string{"local", "disabled", ""} {
+	// Removed/unsupported modes cannot produce a live plan (D8).
+	for _, mode := range []string{"resend", "option-a", "local", ""} {
 		v := base()
 		v["CHASE_GMAIL_SEND_MODE"] = mode
 		if _, err := buildDeploymentPlan(m, manifestPath, v, now, now.Add(time.Hour)); err == nil {
-			t.Fatalf("mode %q accepted into deployment plan, want resend-only rejection", mode)
+			t.Fatalf("mode %q accepted into deployment plan, want disabled-only rejection", mode)
 		}
 	}
-	// Sender mismatch rejects.
-	v := base()
-	v["RESEND_FROM"] = "CHASE <other@resend.dev>"
-	if _, err := buildDeploymentPlan(m, manifestPath, v, now, now.Add(time.Hour)); err == nil {
-		t.Fatal("sender mismatch accepted into deployment plan")
-	}
-	// Missing sender rejects.
-	v = base()
-	delete(v, "CHASE_DELIVERY_FROM")
-	if _, err := buildDeploymentPlan(m, manifestPath, v, now, now.Add(time.Hour)); err == nil {
-		t.Fatal("missing CHASE_DELIVERY_FROM accepted into deployment plan")
-	}
-	// Bound values change the digest; trimmed duplicates do not.
+	// Sender display values are bound trimmed; mismatch no longer
+	// rejects (there is no customer-send sender to mismatch).
 	p1, err := buildDeploymentPlan(m, manifestPath, base(), now, now.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
-	v = base()
+	v := base()
 	v["CHASE_DELIVERY_FROM"] = "CHASE <onboarding@resend.dev> "
 	v["RESEND_FROM"] = " CHASE <onboarding@resend.dev>"
 	p2, err := buildDeploymentPlan(m, manifestPath, v, now, now.Add(time.Hour))
@@ -310,18 +299,7 @@ func TestDeploymentPlanRequiresResendSenderBinding(t *testing.T) {
 	d1, _ := p1.ComputeDigest()
 	d2, _ := p2.ComputeDigest()
 	if d1 != d2 {
-		t.Fatalf("trim-equal sender values drifted digest: %s != %s", d1, d2)
-	}
-	v = base()
-	v["CHASE_DELIVERY_FROM"] = "CHASE <onboarding@pithomlabs.com>"
-	v["RESEND_FROM"] = "CHASE <onboarding@pithomlabs.com>"
-	p3, err := buildDeploymentPlan(m, manifestPath, v, now, now.Add(time.Hour))
-	if err != nil {
-		t.Fatal(err)
-	}
-	d3, _ := p3.ComputeDigest()
-	if d3 == d1 {
-		t.Fatal("sender value change did not change digest (not bound)")
+		t.Fatalf("trimmed sender duplicates changed digest: p1 %s p2 %s", d1, d2)
 	}
 }
 
@@ -341,7 +319,7 @@ func TestBuildDeploymentPlanRejectsEnvSnapshotOverride(t *testing.T) {
 		"CHASE_INFERENCE_WORKER_APP":    "chase-inference",
 		"NEON_PROJECT_ID":               "proj-1",
 		"NEON_BRANCH_NAME":              "main",
-		"CHASE_GMAIL_SEND_MODE":         "resend",
+		"CHASE_GMAIL_SEND_MODE":         "disabled",
 		"CHASE_DELIVERY_FROM":           "CHASE <onboarding@resend.dev>",
 		"RESEND_FROM":                   "CHASE <onboarding@resend.dev>",
 	}

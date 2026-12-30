@@ -258,8 +258,7 @@
       "format": "enum",
       "enum": [
         "disabled",
-        "local",
-        "resend"
+        "local"
       ],
       "destinations": [
         "core"
