@@ -57,23 +57,14 @@ async function main() {
     });
     await page.getByText('You are approving this exact recipient and message.').waitFor({ timeout: 10000 });
     await page.getByText('Approval digest:').waitFor({ timeout: 10000 });
-    await page.getByRole('button', { name: 'Approve & Send' }).click();
-    const deadline = Date.now() + 30000;
-    let completed = false;
-    while (Date.now() < deadline) {
-      await page.waitForTimeout(500);
-      await page.reload({ waitUntil: 'domcontentloaded' });
-      if (await page.getByText('Completed').count() > 0) { completed = true; break; }
-      if (await page.getByText('Needs attention').count() > 0) {
-        const msg = await page.locator('body').innerText();
-        throw new Error('workflow blocked instead of completed: ' + msg.slice(0, 1000));
-      }
+    // v0.1.0 (D8): prepared state only. No approve/send affordance
+    // exists; customer delivery is unavailable in this build.
+    await page.getByText('Prepared — awaiting owner review. Customer delivery unavailable in v0.1.0.').waitFor({ timeout: 10000 });
+    if (await page.getByRole('button', { name: 'Approve & Send' }).count() !== 0) {
+      throw new Error('Approve & Send affordance present in v0.1.0 prepared state');
     }
-    if (!completed) throw new Error('workflow did not reach Completed within timeout');
-    await page.getByText('Email receipt:').waitFor({ timeout: 10000 });
     await page.reload({ waitUntil: 'domcontentloaded' });
-    await page.getByText('Completed').waitFor({ timeout: 15000 });
-    await page.getByText('Email receipt:').waitFor({ timeout: 10000 });
+    await page.getByText('Prepared — awaiting owner review. Customer delivery unavailable in v0.1.0.').waitFor({ timeout: 15000 });
     console.log('BROWSER_DRYRUN_FULL: PASS');
   } catch (err) {
     try {

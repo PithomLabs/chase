@@ -105,7 +105,7 @@ func runBrowserDryRunScript(t *testing.T, coreURL, mode string) string {
 
 func TestBrowserDryRunRealCoreFullLocalFlow(t *testing.T) {
 	gw := newGoldenWorldWithConfig(t, func(c *Config) {
-		c.GmailSendMode = "local" // local adapter exercises the Gmail wire fake
+		c.GmailSendMode = "local" // local delivery binding only; no send executes in v0.1.0
 	})
 	configureLocalBrowserOAuth(t, gw)
 	h := gw.host
@@ -131,15 +131,14 @@ func TestBrowserDryRunRealCoreFullLocalFlow(t *testing.T) {
 	go func() { _ = ag.Run(agentCtx) }()
 	base := strings.Replace(gw.core.URL, "127.0.0.1", "localhost", 1)
 	runBrowserDryRunScript(t, base, "full")
-	if gw.gmailHits.Load() != 1 {
-		t.Fatalf("Gmail provider sends = %d, want 1", gw.gmailHits.Load())
+	if gw.gmailHits.Load() != 0 {
+		t.Fatalf("Gmail provider sends = %d, want 0 (v0.1.0 prepared state, no delivery)", gw.gmailHits.Load())
 	}
 	gw.gmailMu.Lock()
 	auth := append([]string(nil), gw.gmailSendAuth...)
 	gw.gmailMu.Unlock()
-	// Local-mode adapter sends carry no Gmail OAuth header; assert none leaked.
-	if len(auth) != 1 || auth[0] != "" {
-		t.Fatalf("local browser send auth = %q, want one unauthenticated local send", auth)
+	if len(auth) != 0 {
+		t.Fatalf("local browser send auth = %q, want no sends at all", auth)
 	}
 	if err := store.InTenantReadTx(ctx, h.Pool, DemoTenantID, func(db store.DB) error {
 		b, err := store.GetGmailThreadBinding(ctx, db, DemoTenantID, "browser-stranger-thread")
@@ -161,8 +160,8 @@ func TestBrowserDryRunRealCoreFullLocalFlow(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if state.UIState != "completed" || state.Action == nil || state.Action.Status != domain.ActionApplied {
-		t.Fatalf("browser dry run final state = %+v", state)
+	if state.UIState != "needs_approval" || state.Proposal == nil || state.Approval == nil {
+		t.Fatalf("browser dry run final state = %+v, want prepared needs_approval", state.UIState)
 	}
 }
 
