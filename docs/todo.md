@@ -67,7 +67,7 @@ add duplicate lines (the parser rejects duplicate keys).
 
 | Variable | Current value | Required value |
 |---|---|---|
-| `CHASE_GMAIL_SEND_MODE` | `disabled` | Change to `option-a` to enable the selected Option A live Gmail send path. Sending still requires the Owner's final exact-payload approval in the CHASE UI. |
+| `CHASE_GMAIL_SEND_MODE` | `disabled` | Keep `disabled`. `resend` and `option-a` customer-send modes were removed in v0.1.0 (D8) and are rejected explicitly; customer delivery is unavailable. |
 | `INFERENCE_MODEL` | `gpt-4o-mini` | Leave as is if your endpoint serves `gpt-4o-mini`; otherwise change it to the exact model identifier used by your inference endpoint. |
 
 ## Complete set for the live demo
@@ -76,7 +76,7 @@ That is the complete manual input set:
 
 1. Add: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`,
    `CHASE_CLIENT_SENDER_EMAILS`, `INFERENCE_BASE_URL`, `INFERENCE_API_KEY`.
-2. Change: `CHASE_GMAIL_SEND_MODE` to `option-a`.
+2. Keep: `CHASE_GMAIL_SEND_MODE=disabled` (resend/option-a are rejected).
 3. Change only if needed: `INFERENCE_MODEL` from `gpt-4o-mini` to your actual
    model ID.
 

@@ -5,12 +5,19 @@
 CHASE is a Go-native Miniapp built on **Miniapp Studio v0.2.12** under module
 path `github.com/pithomlabs/chase`.
 
-The January 1 demonstration is one coherent business transaction: a client
-disputes invoice INV-001; CHASE resolves the single governing SOW, finds and
-verifies the controlling evidence in Box through Pinecone discovery, drafts a
-contextual response through the constrained Inference Worker, obtains the
-Owner's exact-payload approval in a durable API v3 Flow, and records the
-approved Gmail send. Stripe and Resend are separate supporting demonstrations.
+The January 1 demonstration is one coherent business transaction over a
+seeded demo corpus (14 controlled messages, 3 Box documents, 1 invoice —
+there is no general invoice discovery or ingestion): a client disputes
+invoice INV-001; CHASE resolves the single active verified SOW, finds and
+verifies the controlling evidence in Box (Pinecone is used for evidence-chunk
+discovery, with exact Box source/version/hash verification before use),
+selects evidence facts through Role 2a and the constrained Inference
+Worker, drafts the customer response with Core's deterministic,
+dispute-aware composer-v1 (no LLM wording in the customer-facing draft),
+and prepares the exact payload for the Owner's approval. Customer email
+delivery is unavailable in v0.1.0 (no Gmail send adapter; see Known limits),
+so the flow ends at the prepared approval artifact. Stripe checkout and
+Resend transactional notifications are separate supporting demonstrations.
 
 ## Governing status
 
@@ -144,18 +151,25 @@ DSN.
 ## Known limits
 
 - The Owner is browser/chat-only; Taskfile commands are coding-agent operations. No Owner CLI or secret entry is copied manually.
-- Fly CLI auth, Neon CLI auth (PG18 project), and existing Fly Sprite connector grants for Box/Pinecone/Stripe/Resend were discovered read-only in this workspace. Live provisioning/deployment is **BLOCKED** pending required settings acquired through authorized mechanisms (notably Google OAuth client credentials, inference connector settings, controlled sender emails) and genuine Owner plan approval; no live mutation occurred.
-- Option A bounded Core-owned Gmail OAuth transport is implemented and locally
-  tested (including 429, redirect/endpoint safety, UNKNOWN/reconcile/recovery,
-  and real-Core local browser flow); live send remains disabled until local
-  gates, live Google OAuth/Gmail verification, deployment authorization, and
-  exact-payload UI approval pass.
-- Gmail send is wired through the API v3 `sdk.Flow` + `sdk.TxApprovalAs` +
-  `sdk.Effect` path. Option A uses the isolated bounded Core-owned Gmail OAuth
-  transport adapter because Miniapp Studio's generic `fx.Conn` intentionally
-  rejects caller-supplied Authorization headers. Gmail retrieval remains a
-  Core-owned extension (`internal/host/gmail.go`). Option B is only a truthful
-  fallback if Option A fails readiness gates, never an automatic switch.
+- Live status (2026-12-29): candidate `2cf3e81` was deployed under Owner
+  plan approval (migrate, secrets, deploy, verify all passed) and one live
+  Start review completed the golden path to the exact-payload approval
+  screen. That approval expired 24h later (`blocked/approval_expired`).
+- Customer email delivery is **unavailable in v0.1.0** (D8): there is no
+  Gmail EmailDelivery send adapter, the Resend customer-send route/mode
+  was removed, and `CHASE_GMAIL_SEND_MODE=resend|option-a` are rejected at
+  startup and plan generation. Gmail remains read/reconcile-only
+  (correspondence retrieval, corpus, legacy UNKNOWN reconciliation);
+  Resend is restricted to CHASE transactional notifications. Approvals
+  are prepared artifacts for Owner inspection ("Prepared — awaiting
+  owner review. Customer delivery unavailable in v0.1.0.").
+- Gmail correspondence sync is partial-aware: per-message fetch failures
+  are recorded for retry and flagged as incomplete in agent context,
+  proposal limitations, dashboard, and UI — never silently treated as a
+  complete set.
+- The deterministic composer-v1 drafts from verified facts without an
+  LLM. The Inference Worker (LLM) assists Role 2a evidence/fact
+  selection only; it does not write the customer-facing response.
 - Provider workers reuse existing Fly connectors via `sprite.internal`
   gateways inside the Sprite; no provider credential is copied into CHASE
   configuration. The local worker backends are explicitly labelled local
@@ -164,6 +178,6 @@ DSN.
   `store` package; `go mod tidy -e` is used to resolve the module graph without
   modifying Miniapp Studio.
 - Local Flow recovery evidence and limitations are recorded in `docs/recovery.md`
-  and `docs/plan6.3-verification.md`; live Fly/Neon recovery, deployment, corpus
-  delivery, live send, and provider verification remain `BLOCKED`/`NOT RUN`
-  until the missing prerequisites and Owner approvals exist.
+  and `docs/plan6.3-verification.md`. Live deployment and one live golden-path
+  review were verified 2026-12-29 (above); live customer delivery does not
+  exist in v0.1.0 and live recovery drills remain NOT RUN.

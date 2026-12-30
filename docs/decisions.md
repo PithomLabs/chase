@@ -19,7 +19,10 @@ restricted to CHASE notifications; exact-payload Owner approval
 required before any customer send. Note: no Gmail EmailDelivery
 send adapter is currently implemented (adapters: Resend, Local),
 so customer sending is unavailable until a future candidate
-implements and separately authorizes that path. The superseded
+implements and separately authorizes that path. The customer-send
+execution path (endpoint, adapter selection, approval flow, approve
+route, resend/option-a modes) was subsequently removed from code
+under prompt23 P0. The superseded
 text follows for historical reference only — do not rely on it:
 
 Decision D8 ("no customer email through the Notification Worker")

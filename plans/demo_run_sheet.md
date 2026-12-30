@@ -38,6 +38,10 @@ click Start review once in the dashboard to regenerate the artifact
 5. **STOP.** Do not click Approve & Send / Reject / Escalate.
    End the capture on the approval card.
 
+If an "incomplete" correspondence warning is visible on screen, the
+presenter says so plainly: retrieval was partial, flagged everywhere,
+and never presented as complete.
+
 ## What judges should take away
 
 - Unpaid invoice discovered (`INV-001`, 6,000 USD, disputed).
