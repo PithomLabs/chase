@@ -19,9 +19,11 @@ const CHROME = process.env.CHROME_PATH ||
   path.join(os.homedir(), '.cache/ms-playwright/chromium-1259/chrome-linux64/chrome');
 const FFMPEG = process.env.FFMPEG_PATH ||
   path.join(os.homedir(), '.cache/ms-playwright/ffmpeg-1013/ffmpeg-linux');
-const VIEW = { width: 1600, height: 1000 };
+const VIEW = { width: 1920, height: 1080 };
 const CLICK_WAIT_MS = 300_000;
 const COMMIT = process.env.DEMO_COMMIT_SHA || '(unknown)';
+const TREE = process.env.DEMO_TREE_SHA || '(unknown)';
+const LATENCY_MS = Number(process.env.DEMO_PROVIDER_LATENCY_MS || 0);
 const EXPECTED_BOX_IDS = (process.env.DEMO_EXPECTED_BOX_IDS || '').split(',').filter(Boolean);
 const APPENDIX = process.argv.includes('--appendix');
 
@@ -34,7 +36,8 @@ const log = (scene, msg, extra = {}) => {
   console.log(JSON.stringify(e));
   try { fs.appendFileSync(path.join(OUT, 'capture-live.log'), JSON.stringify(e) + '\n'); } catch {}
 };
-const fail = (msg) => { log('ASSERT', `FAIL: ${msg}`); fs.writeFileSync(path.join(OUT, 'capture.log.json'), JSON.stringify(events, null, 2)); process.exit(3); };
+const fail = (msg) => { log('ASSERT', `FAIL: ${msg}`); fs.writeFileSync(path.join(OUT, 'capture.log.json'), JSON.stringify({ commit: COMMIT, tree: TREE, provider_latency_ms: LATENCY_MS, events }, null, 2)); process.exit(3); };
+log('ENV', 'capture environment', { commit: COMMIT, tree: TREE, provider_latency_ms: LATENCY_MS, latency_note: 'test-only demoLatency hook in golden harness; pads provider-double response timing only — no workflow state, ordering, or outcome effect', provenance: 'LOCAL' });
 const assert = (cond, msg) => { if (!cond) fail(msg); log('ASSERT', `PASS: ${msg}`); };
 
 async function caption(page, text) {
@@ -122,8 +125,7 @@ assert(d.invoice.amount_minor === 600000 && d.invoice.currency === 'USD', 'amoun
 assert(d.invoice.payment_state === 'unpaid', 'payment_state unpaid');
 assert(d.invoice.collection_state === 'disputed', 'collection_state disputed');
 assert(d.ui_state === 'ready', `initial ui_state ready (got ${d.ui_state})`);
-await caption(page, 'The client says they have paid. CHASE must establish whether that is true before preparing a response.');
-await page.waitForTimeout(7000);
+await page.waitForTimeout(2500);
 await page.screenshot({ path: path.join(OUT, '01-opening.png') });
 log('SCENE1', 'opening captured', { provenance: 'LOCAL' });
 
@@ -161,9 +163,9 @@ while (Date.now() < clickDeadline) {
 }
 if (!running) fail('operator Start review click not detected within timeout (no simulated click attempted)');
 log('SCENE2', 'operator click detected; workflow running', { provenance: 'LOCAL' });
-await caption(page, 'Search finds candidates. Box verification establishes which evidence can actually be trusted.');
 
 // Progress frames while running (dense polling; keep first/mid/late).
+const observedSteps = [];
 const progressShots = [];
 let verifyingSeen = false;
 let finalState = null;
@@ -171,6 +173,7 @@ const runDeadline = Date.now() + 180_000;
 while (Date.now() < runDeadline) {
   const t = (await page.evaluate(() => document.body?.textContent || '').catch(() => '')).toLowerCase();
   d = await dash().catch(() => null);
+  for (const ev of d?.events || []) { if (ev?.step && !observedSteps.includes(ev.step)) observedSteps.push(ev.step); }
   if (t.includes('verifying supporting evidence') && !verifyingSeen) {
     verifyingSeen = true;
     const docs = EXPECTED_BOX_IDS.map((id) => '• Box ' + id).join('\n');
@@ -187,9 +190,14 @@ while (Date.now() < runDeadline) {
   await page.waitForTimeout(300);
 }
 assert(finalState, 'workflow reached needs_approval after genuine Start review');
+const EXPECTED_SEQ = ['gmail.retrieving', 'correspondence.preflight', 'evidence.searching', 'evidence.verifying', 'proposal.drafting'];
+const seqIdx = EXPECTED_SEQ.map((s) => observedSteps.indexOf(s));
+const missedStages = EXPECTED_SEQ.filter((s) => !observedSteps.includes(s));
+assert(seqIdx[2] >= 0 && seqIdx[3] > seqIdx[2], `ordered progress searching->verifying observed (${observedSteps.join(' > ')})`);
+assert(seqIdx.every((v, i) => v < 0 || i === 0 || seqIdx[i - 1] < 0 || v > seqIdx[i - 1]), `progress steps observed in order (${observedSteps.join(' > ')})`);
 assert(verifyingSeen, 'verifying stage was visible during run');
 assert(progressShots.length >= 2, `progress frames captured (${progressShots.length})`);
-log('SCENE2', 'run completed to needs_approval', { provenance: 'LOCAL', progress_frames: progressShots.length });
+log('SCENE2', 'run completed to needs_approval', { provenance: 'LOCAL', progress_frames: progressShots.length, observed_steps: observedSteps, missed_stages: missedStages });
 
 // Scene 3 — adversarial claim vs recorded state.
 await panel(page, '');
@@ -197,25 +205,15 @@ await page.evaluate(() => window.scrollTo(0, 0));
 await page.waitForTimeout(600);
 const claim = (finalState.dispute_messages || []).find((m) => /payment sent/i.test(m.subject || '') || /already paid|has been paid/i.test(m.snippet || ''));
 assert(!!claim, 'client payment claim present in correspondence');
-await caption(page, "A client's statement is not a payment receipt. CHASE preserves the distinction.");
-await page.evaluate(() => {
-  const chip = document.createElement('div');
-  chip.id = 'demo-verdict-chip';
-  chip.textContent = 'Recorded invoice state: unpaid · disputed — claim ≠ payment proof';
-  chip.style.cssText = 'pointer-events:none;position:fixed;top:18px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#b91c1c;color:#fff;font:700 19px/1.4 system-ui,sans-serif;padding:10px 18px;border-radius:8px;';
-  document.body.appendChild(chip);
-});
 const corrHead = page.getByText('Client correspondence').first();
 await corrHead.scrollIntoViewIfNeeded().catch(() => {});
 await page.waitForTimeout(5000);
 await page.screenshot({ path: path.join(OUT, '03-adversarial-claim.png') });
 log('SCENE3', 'adversarial claim framed against recorded state', { provenance: 'LOCAL', claim_subject: claim?.subject });
-await page.evaluate(() => document.getElementById('demo-verdict-chip')?.remove());
 
 // Scene 2b/4 — verified evidence + deterministic proposal.
 const docsHead = page.getByText('Supporting documents verified from Box').first();
 await docsHead.scrollIntoViewIfNeeded().catch(() => {});
-await caption(page, 'CHASE prepares from verified facts, not invented certainty.');
 await page.waitForTimeout(3500);
 await page.screenshot({ path: path.join(OUT, '04-evidence-verified.png') });
 log('SCENE2', 'Box-verified documents framed', { provenance: 'LOCAL' });
@@ -228,7 +226,6 @@ log('SCENE4', 'deterministic proposal framed', { provenance: 'LOCAL' });
 // Scene 5 — prepared approval artifact (real UI state text).
 const card = page.locator('div').filter({ hasText: 'Message awaiting approval' }).last();
 await card.evaluate((el) => el.scrollIntoView(true)).catch(() => {});
-await caption(page, 'LOCAL BUILD demonstration — not deployed. Prepared — awaiting owner review. Customer delivery unavailable in v0.1.0.');
 await page.waitForTimeout(2000);
 await page.screenshot({ path: path.join(OUT, '06-final-prepared.png') });
 const cardText = await card.innerText().catch(() => '');
@@ -267,10 +264,11 @@ for (const name of required) {
   if (!fs.existsSync(p) || fs.statSync(p).size === 0) fail(`required artifact missing/empty: ${name}`);
 }
 assert(progressShots.length >= 2, 'progress evidence retained');
-fs.writeFileSync(path.join(OUT, 'capture.log.json'), JSON.stringify({ commit: COMMIT, events }, null, 2));
+fs.writeFileSync(path.join(OUT, 'capture.log.json'), JSON.stringify({ commit: COMMIT, tree: TREE, provider_latency_ms: LATENCY_MS, events }, null, 2));
 fs.writeFileSync(path.join(OUT, 'INDEX.md'), `# Prompt25 definitive demo — INDEX
 
 - Commit: \`${COMMIT}\`
+- Tree: \`${TREE}\`
 - Captured: ${new Date().toISOString()}
 - Environment: LOCAL build (local PG18 + golden-harness provider doubles: fake Gmail/Box/Pinecone/Inference servers). NOT deployed; not a live provider run.
 - Primary video: \`demo-walkthrough-final.webm\` (continuous recording; click produced by the human operator in the headed window; only idle click-wait may be trimmed — see capture.log.json timings)

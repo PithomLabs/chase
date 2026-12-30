@@ -111,10 +111,11 @@ func TestDemoCaptureLocalStartReview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	outDir := filepath.Join(root, "demo-artifacts-final")
+	outDir := filepath.Join(root, "demo-artifacts-judge-ready", "raw")
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 	commitSHA, _ := exec.CommandContext(ctx, "git", "rev-parse", "HEAD").Output()
+	treeSHA, _ := exec.CommandContext(ctx, "git", "rev-parse", "HEAD^{tree}").Output()
 	panel := "inv900 assertions:\n" +
 		"  - abstained_with_reason: governing_evidence_missing\n" +
 		"  - invoice_state_equals: unpaid / disputed\n" +
@@ -128,6 +129,8 @@ func TestDemoCaptureLocalStartReview(t *testing.T) {
 		"DEMO_SESSION_COOKIE="+webauth.CookieName,
 		"DEMO_SESSION_VALUE="+sess,
 		"DEMO_COMMIT_SHA="+strings.TrimSpace(string(commitSHA)),
+		"DEMO_TREE_SHA="+strings.TrimSpace(string(treeSHA)),
+		"DEMO_PROVIDER_LATENCY_MS=700",
 		"DEMO_EXPECTED_BOX_IDS="+boxIDs(gw),
 		"DEMO_APPENDIX_PANEL="+panel,
 		"DEMO_APPENDIX_TEST_RESULT="+benchResult,
@@ -145,6 +148,10 @@ func TestDemoCaptureLocalStartReview(t *testing.T) {
 			t.Fatalf("capture %v failed: %v", args, err)
 		}
 	}
+	if len(gw.gmailSent) > 0 {
+		t.Fatalf("zero-send violated: %d customer messages sent by local double", len(gw.gmailSent))
+	}
+	t.Logf("zero customer sends confirmed (gmailSent=0)")
 	for _, name := range []string{"01-opening.png", "02-start-review.png", "03-adversarial-claim.png",
 		"04-evidence-verified.png", "05-proposal.png", "06-final-prepared.png", "07-approval-card.png",
 		"08-appendix-benchmark.png", "contact-sheet.png", "demo-walkthrough-final.webm", "appendix.webm",
