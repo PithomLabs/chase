@@ -19,6 +19,12 @@ delivery is unavailable in v0.1.0 (no Gmail send adapter; see Known limits),
 so the flow ends at the prepared approval artifact. Stripe checkout and
 Resend transactional notifications are separate supporting demonstrations.
 
+## Architecture Overview
+
+![CHASE Architecture](chase-architecture.png)
+
+Role 2a (Personal Agent) proposes work only, Role 2b (CHASE Core) owns authority, state, and execution, and isolated Provider, Notification, and Inference Workers hold credentials behind constrained boundaries separate from the agent.
+
 ## Governing status
 
 - G-01 (Miniapp Studio stale-`PENDING` ownership) is fixed in published
@@ -181,3 +187,8 @@ DSN.
   and `docs/plan6.3-verification.md`. Live deployment and one live golden-path
   review were verified 2026-12-29 (above); live customer delivery does not
   exist in v0.1.0 and live recovery drills remain NOT RUN.
+
+
+## License
+
+MIT
