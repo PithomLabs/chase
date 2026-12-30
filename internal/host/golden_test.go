@@ -30,6 +30,23 @@ import (
 	"github.com/pithomlabs/chase/internal/store"
 )
 
+// demoProviderLatency pads local provider-double responses when > 0.
+// Demo capture only: the genuine local workflow otherwise finishes in
+// <1s, faster than the UI's 1s refresh, so no progress stage ever
+// paints. Latency changes timing only, never outcomes; the capture
+// INDEX discloses it. Zero in every other test.
+var demoProviderLatency time.Duration
+
+func demoLatency(next http.Handler) http.Handler {
+	if demoProviderLatency <= 0 {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(demoProviderLatency)
+		next.ServeHTTP(w, r)
+	})
+}
+
 type goldenWorld struct {
 	scenario           *benchmark.Scenario
 	host               *Host
@@ -135,7 +152,7 @@ func newGoldenWorldWithScenario(t *testing.T, scenario *benchmark.Scenario, muta
 	providerServer := &providers.ProviderServer{
 		Tokens: keys.coreVerifier, Replay: providers.AllowAllReplay{}, Box: box, Pinecone: pine, Stripe: providers.NewLocalStripeOps(),
 	}
-	providerSrv := httptest.NewServer(providerServer.Handler())
+	providerSrv := httptest.NewServer(demoLatency(providerServer.Handler()))
 	t.Cleanup(providerSrv.Close)
 
 	notifyCfg := &providers.NotificationServer{
@@ -148,10 +165,10 @@ func newGoldenWorldWithScenario(t *testing.T, scenario *benchmark.Scenario, muta
 	inferHandler := (&providers.InferenceServer{
 		Tokens: keys.coreVerifier, Replay: providers.AllowAllReplay{}, Inference: providers.NewLocalInferenceOps(),
 	}).Handler()
-	inferSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	inferSrv := httptest.NewServer(demoLatency(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gw.inferHits.Add(1)
 		inferHandler.ServeHTTP(w, r)
-	}))
+	})))
 	t.Cleanup(inferSrv.Close)
 	gw.provider, gw.notify, gw.infer = providerSrv, notifySrv, inferSrv
 
