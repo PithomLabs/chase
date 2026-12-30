@@ -12,7 +12,6 @@ import (
 	"time"
 
 	sdk "github.com/PithomLabs/miniapp-studio/sdk"
-
 )
 
 func conformanceRequest() EmailDeliveryRequest {
