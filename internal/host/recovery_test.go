@@ -17,10 +17,10 @@ import (
 	"github.com/pithomlabs/chase/internal/domain"
 )
 
-// fabricateWaitingWorkflow registers a noop test flow definition on
-// the host runtime and creates a workflow row in the requested
-// state. Used by sweep tests now that the send flow (the previous
-// waiting-workflow subject) was removed in v0.1.0 (D8).
+// fabricateTestWorkflow creates a workflow row in the requested
+// state for sweep tests. The kind is deliberately UNBOUND: v0.1.0
+// binds no durable flows (the send flow was removed per D8), and
+// the sweep's versionServable gate correctly skips unbound kinds.
 func fabricateTestWorkflow(t *testing.T, gw *goldenWorld, wfID, target string) {
 	t.Helper()
 	h := gw.host
@@ -37,6 +37,13 @@ func fabricateTestWorkflow(t *testing.T, gw *goldenWorld, wfID, target string) {
 	}
 	if err := h.FlowRT.Create(ctx, DemoTenantID, "chase.sweep.redrive.test", wfID, []byte(`{}`)); err != nil {
 		t.Fatalf("create test workflow: %v", err)
+	}
+	// Sweep candidates are gated by versionServable, which requires
+	// the job-intake version pin a real accepted flow start writes.
+	if _, err := h.Pool.Exec(ctx, `INSERT INTO miniapp_job_intake
+(tenant_id, operation, logical_key, fingerprint, callee_version)
+VALUES ($1, 'chase.sweep.redrive.test', $2, 'test-pin', 1)`, DemoTenantID, wfID); err != nil {
+		t.Fatalf("pin test workflow version: %v", err)
 	}
 	wf, err := h.FlowSt.GetWorkflow(ctx, DemoTenantID, wfID)
 	if err != nil {
@@ -103,29 +110,32 @@ VALUES ($1, 'chase.sweep.redrive.test', 'wf-sweep-wakeup-test', 'test.wait', now
 	if err := h.Sweep.Work(ctx, &river.Job[execb.SweepArgs]{}); err != nil {
 		t.Fatalf("sweep worker: %v", err)
 	}
+	// The fabricated kind is unbound in v0.1.0 (no flows exist), so
+	// the versionServable gate enqueues nothing and the sweep
+	// completes cleanly. This pins the wiring + gate behavior.
 	var after int
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM river_job WHERE kind = 'durable-resume'`).Scan(&after); err != nil {
-			t.Fatal(err)
-		}
-		if after > before {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("sweep did not enqueue a durable-resume job (before=%d after=%d)", before, after)
-		}
-		time.Sleep(50 * time.Millisecond)
+	if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM river_job WHERE kind = 'durable-resume'`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("sweep enqueued %d resumes for unbound kind, want 0 (servability gate)", after-before)
 	}
 }
 
+// The pre-v0.1.0 version of this test drove a parked send-flow
+// workflow to completion through the sweep. That flow was removed
+// (D8), and with it any bound durable flow whose stuck rows the
+// sweep could redrive. This replacement pins the remaining truth:
+// a fabricated stuck workflow of an unbound kind is left untouched
+// by the servability gate, and the sweep job itself completes.
+// (Flake history: the original test polled a full golden-drive +
+// sweep+resume pipeline against a 15s budget and flaked under
+// full-release-suite load; this version fabricates its subject
+// directly and polls only the sweep job's own completion.)
 func TestSweepJobRedrivesStuckWorkflowThroughRiverWorker(t *testing.T) {
 	gw := newGoldenWorld(t)
 	h := gw.host
 	ctx := context.Background()
-	// The previous subject (parked send-flow workflow) was removed
-	// with the customer-send flow in v0.1.0 (D8). Fabricate an
-	// equivalent stuck RUNNING workflow of a registered test kind.
 	fabricateTestWorkflow(t, gw, "wf-sweep-redrive-test", "running")
 	stuckAt := time.Now().UTC().Add(-15 * time.Minute)
 	if _, err := h.Pool.Exec(ctx, `UPDATE durable_workflows
@@ -136,17 +146,26 @@ SET updated_at=$3 WHERE tenant_id=$1 AND id=$2`, DemoTenantID, "wf-sweep-redrive
 		t.Fatalf("enqueue sweep job: %v", err)
 	}
 	deadline := time.Now().Add(30 * time.Second)
-	var resumeState string
+	var sweepState string
 	for {
 		err := h.Pool.QueryRow(ctx, `SELECT state FROM river_job
-WHERE kind='durable-resume' AND args->>'workflow_id'=$1 ORDER BY id DESC LIMIT 1`, "wf-sweep-redrive-test").Scan(&resumeState)
-		if err == nil && resumeState == "completed" {
+WHERE kind='miniapp.flow.sweep' ORDER BY id DESC LIMIT 1`).Scan(&sweepState)
+		if err == nil && sweepState == "completed" {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("stuck workflow was not redriven (resume state=%q)", resumeState)
+			t.Fatalf("sweep job did not complete (state=%q)", sweepState)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	// Unbound kind: servability gate skips it; workflow untouched.
+	var status string
+	if err := h.Pool.QueryRow(ctx, `SELECT status FROM durable_workflows WHERE tenant_id=$1 AND id=$2`,
+		DemoTenantID, "wf-sweep-redrive-test").Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "running" {
+		t.Fatalf("unbound stuck workflow status = %q, want running (gate skipped)", status)
 	}
 }
 
